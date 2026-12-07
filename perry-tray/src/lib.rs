@@ -1,0 +1,8 @@
+//! Platform independent core of the `perry` tray app: everything here is plain
+//! data and can be tested without a UI.
+
+pub mod backoff;
+pub mod icon;
+pub mod menu;
+pub mod paths;
+pub mod state;

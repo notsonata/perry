@@ -1,0 +1,50 @@
+[package]
+name = "perry-tray"
+description = "menu bar / notification area app driving the lan-mouse daemon"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.92"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/notsonata/perry"
+publish = false
+
+[[bin]]
+name = "perry"
+path = "src/main.rs"
+
+[dependencies]
+lan-mouse-ipc = { path = "../lan-mouse-ipc", version = "0.3.0" }
+log = "0.4"
+
+# Everything that touches the desktop is limited to macOS and Windows, so that
+# upstream's Linux `--workspace` builds don't pull in GTK through tray-icon/tao.
+[target.'cfg(any(target_os = "macos", windows))'.dependencies]
+arboard = { version = "3.7", default-features = false }
+env_logger = "0.11"
+tao = { version = "0.38", default-features = false, features = ["rwh_06"] }
+tray-icon = { version = "0.28", default-features = false }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "NSApplication",
+    "NSResponder",
+] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "CFRunLoop",
+] }
+pollster = "1.0"
+rfd = { version = "0.18", default-features = false }
+signal-hook = "0.4"
+
+# same version as tray-icon, muda and tao's dependencies use
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }

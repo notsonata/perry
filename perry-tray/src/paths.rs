@@ -1,0 +1,138 @@
+//! File locations. `env` is injected so that every platform's logic is testable.
+
+use std::path::{Path, PathBuf};
+
+/// overrides the location of the daemon binary, for development
+pub const DAEMON_BIN_ENV: &str = "PERRY_LAN_MOUSE_BIN";
+
+/// The daemon's default config file. Mirrors `default_path` in the root crate's
+/// `src/config.rs`, including that `HOME` must be set even if
+/// `XDG_CONFIG_HOME` is.
+pub fn config_file(windows: bool, env: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    let path = if windows {
+        let fallback = format!("{}/.config", env("USERPROFILE")?);
+        let app_data = env("LOCALAPPDATA").unwrap_or(fallback);
+        format!("{app_data}\\lan-mouse\\config.toml")
+    } else {
+        let fallback = format!("{}/.config", env("HOME")?);
+        let config_home = env("XDG_CONFIG_HOME").unwrap_or(fallback);
+        format!("{config_home}/lan-mouse/config.toml")
+    };
+    Some(PathBuf::from(path))
+}
+
+/// Where the tray and the daemon it spawns write their logs:
+/// `~/Library/Logs/Perry` or `%LOCALAPPDATA%\Perry\logs`.
+pub fn log_dir(windows: bool, env: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    let path = if windows {
+        let app_data = env("LOCALAPPDATA")
+            .or_else(|| env("USERPROFILE").map(|p| format!("{p}\\AppData\\Local")))?;
+        format!("{app_data}\\Perry\\logs")
+    } else {
+        format!("{}/Library/Logs/Perry", env("HOME")?)
+    };
+    Some(PathBuf::from(path))
+}
+
+/// the macOS single-instance lock:
+/// `~/Library/Application Support/Perry/perry.lock`
+pub fn lock_file(env: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    Some(PathBuf::from(format!(
+        "{}/Library/Application Support/Perry/perry.lock",
+        env("HOME")?
+    )))
+}
+
+/// `PERRY_LAN_MOUSE_BIN`, else `lan-mouse` next to the tray executable
+pub fn daemon_binary(current_exe: &Path, env: impl Fn(&str) -> Option<String>) -> PathBuf {
+    match env(DAEMON_BIN_ENV).filter(|p| !p.is_empty()) {
+        Some(path) => PathBuf::from(path),
+        None => current_exe.with_file_name(format!("lan-mouse{}", std::env::consts::EXE_SUFFIX)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env<'a>(vars: &'a [(&str, &str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |key| {
+            vars.iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| (*v).to_owned())
+        }
+    }
+
+    fn path(p: &str) -> Option<PathBuf> {
+        Some(PathBuf::from(p))
+    }
+
+    #[test]
+    fn unix_config_file() {
+        assert_eq!(
+            config_file(false, env(&[("HOME", "/Users/me")])),
+            path("/Users/me/.config/lan-mouse/config.toml")
+        );
+        assert_eq!(
+            config_file(
+                false,
+                env(&[("HOME", "/Users/me"), ("XDG_CONFIG_HOME", "/tmp/xdg")])
+            ),
+            path("/tmp/xdg/lan-mouse/config.toml")
+        );
+        assert_eq!(
+            config_file(false, env(&[("XDG_CONFIG_HOME", "/tmp/xdg")])),
+            None
+        );
+    }
+
+    #[test]
+    fn windows_config_file() {
+        let vars = [
+            ("USERPROFILE", "C:\\Users\\me"),
+            ("LOCALAPPDATA", "C:\\Users\\me\\AppData\\Local"),
+        ];
+        assert_eq!(
+            config_file(true, env(&vars)),
+            path("C:\\Users\\me\\AppData\\Local\\lan-mouse\\config.toml")
+        );
+        assert_eq!(
+            config_file(true, env(&vars[..1])),
+            path("C:\\Users\\me/.config\\lan-mouse\\config.toml")
+        );
+    }
+
+    #[test]
+    fn log_dirs() {
+        assert_eq!(
+            log_dir(false, env(&[("HOME", "/Users/me")])),
+            path("/Users/me/Library/Logs/Perry")
+        );
+        assert_eq!(
+            log_dir(true, env(&[("LOCALAPPDATA", "C:\\L")])),
+            path("C:\\L\\Perry\\logs")
+        );
+        assert_eq!(log_dir(false, env(&[])), None);
+    }
+
+    #[test]
+    fn lock_file_is_in_application_support() {
+        assert_eq!(
+            lock_file(env(&[("HOME", "/Users/me")])),
+            path("/Users/me/Library/Application Support/Perry/perry.lock")
+        );
+        assert_eq!(lock_file(env(&[])), None);
+    }
+
+    #[test]
+    fn daemon_binary_is_a_sibling_unless_overridden() {
+        let exe = Path::new("/app/perry");
+        let sibling = PathBuf::from(format!("/app/lan-mouse{}", std::env::consts::EXE_SUFFIX));
+        assert_eq!(daemon_binary(exe, env(&[])), sibling);
+        assert_eq!(daemon_binary(exe, env(&[(DAEMON_BIN_ENV, "")])), sibling);
+        assert_eq!(
+            daemon_binary(exe, env(&[(DAEMON_BIN_ENV, "/dev/lan-mouse")])),
+            PathBuf::from("/dev/lan-mouse")
+        );
+    }
+}

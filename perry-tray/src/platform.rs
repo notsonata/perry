@@ -1,0 +1,254 @@
+//! The few things that need per-OS code: opening files, bringing the app to the
+//! front, termination signals, the native dialog and open-menu detection.
+
+use std::{path::Path, process::Command, thread};
+
+#[cfg(target_os = "macos")]
+use rfd::{AsyncMessageDialog, MessageButtons, MessageDialogResult, MessageLevel};
+
+/// open a text file (the config) with the default handler
+pub fn open_text_file(path: &Path, on_error: impl FnOnce(String) + Send + 'static) {
+    #[cfg(target_os = "macos")]
+    let command = {
+        // `-t`: the default text editor, as nothing may claim `.toml`
+        let mut command = Command::new("/usr/bin/open");
+        command.arg("-t").arg(path);
+        command
+    };
+    #[cfg(windows)]
+    let command = explorer(path);
+    open(command, path, on_error);
+}
+
+pub fn open_folder(path: &Path, on_error: impl FnOnce(String) + Send + 'static) {
+    #[cfg(target_os = "macos")]
+    let command = {
+        let mut command = Command::new("/usr/bin/open");
+        command.arg(path);
+        command
+    };
+    #[cfg(windows)]
+    let command = explorer(path);
+    open(command, path, on_error);
+}
+
+#[cfg(windows)]
+fn explorer(path: &Path) -> Command {
+    let mut command = Command::new("explorer.exe");
+    command.arg(path);
+    command
+}
+
+fn open(mut command: Command, path: &Path, on_error: impl FnOnce(String) + Send + 'static) {
+    let exists = path.exists();
+    let path = path.display().to_string();
+    if !exists {
+        return on_error(format!("{path} does not exist"));
+    }
+    thread::spawn(move || match command.status() {
+        // explorer.exe reports failure even when it succeeds
+        Ok(status) if status.success() || cfg!(windows) => {}
+        Ok(status) => on_error(format!("could not open {path}: {status}")),
+        Err(e) => on_error(format!("could not open {path}: {e}")),
+    });
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decision {
+    Allow,
+    /// "Ignore", or the dialog was closed or could not be shown
+    Ignore,
+}
+
+const DIALOG_TITLE: &str = "Allow this device to connect?";
+
+fn approval_text(fingerprint: &str) -> String {
+    format!(
+        "A device with this certificate fingerprint tried to connect:\n\n{fingerprint}\n\n\
+         Allow it only if it matches the fingerprint of your other computer. \
+         An allowed device can control the keyboard and mouse of this one."
+    )
+}
+
+/// Ask whether to authorize a fingerprint. Returns immediately; `done` is
+/// called from another thread, so the menu stays usable meanwhile.
+///
+/// Return and Escape must never allow.
+#[cfg(target_os = "macos")]
+pub fn ask_approval(fingerprint: &str, done: impl FnOnce(Decision) + Send + 'static) {
+    activate_app();
+
+    // The first button is the default (Return). The second is the slot system
+    // alerts use for cancelling, so "Allow" goes third.
+    let buttons = MessageButtons::YesNoCancelCustom(
+        "Ignore".to_owned(),
+        "Cancel".to_owned(),
+        ALLOW.to_owned(),
+    );
+    let dialog = AsyncMessageDialog::new()
+        .set_level(MessageLevel::Warning)
+        .set_title(DIALOG_TITLE)
+        .set_description(approval_text(fingerprint))
+        .set_buttons(buttons)
+        .show();
+
+    thread::spawn(move || done(alert_decision(&pollster::block_on(dialog))));
+}
+
+#[cfg(target_os = "macos")]
+const ALLOW: &str = "Allow";
+
+/// only the "Allow" button allows
+#[cfg(target_os = "macos")]
+fn alert_decision(result: &MessageDialogResult) -> Decision {
+    match result {
+        MessageDialogResult::Custom(button) if button == ALLOW => Decision::Allow,
+        _ => Decision::Ignore,
+    }
+}
+
+/// `rfd` cannot choose the default button, and its Yes/No box defaults to
+/// "Yes", so the message box is shown directly.
+#[cfg(windows)]
+pub fn ask_approval(fingerprint: &str, done: impl FnOnce(Decision) + Send + 'static) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IDYES as SYSTEM_IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_SETFOREGROUND, MB_TOPMOST,
+        MB_YESNOCANCEL, MessageBoxW,
+    };
+    const _: () = assert!(IDYES == SYSTEM_IDYES);
+
+    let text = wide(&format!(
+        "{}\n\nYes = allow this device.\nNo or Cancel = ignore it.",
+        approval_text(fingerprint)
+    ));
+    let title = wide(DIALOG_TITLE);
+    thread::spawn(move || {
+        // "No" is the default button; Escape and the close box give IDCANCEL
+        let style = MB_YESNOCANCEL | MB_DEFBUTTON2 | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST;
+        // SAFETY: both strings are NUL terminated and outlive the call
+        let result =
+            unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), style) };
+        done(message_box_decision(result));
+    });
+}
+
+/// `IDYES` from winuser.h
+#[cfg(any(windows, test))]
+const IDYES: i32 = 6;
+
+/// only "Yes" allows; "No", "Cancel" and failure (0) ignore
+#[cfg(any(windows, test))]
+fn message_box_decision(result: i32) -> Decision {
+    if result == IDYES {
+        Decision::Allow
+    } else {
+        Decision::Ignore
+    }
+}
+
+/// a NUL terminated UTF-16 string for the Windows API
+#[cfg(windows)]
+pub fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(Some(0)).collect()
+}
+
+/// Whether replacing the tray menu now would pull it away from under the user.
+///
+/// On Windows `TrackPopupMenu` shows the `HMENU` itself, which replacing the
+/// menu destroys, and `tray-icon` reports neither opening nor closing. The
+/// popup is tracked by the calling (main) thread, so ask Windows about that.
+#[cfg(windows)]
+pub fn menu_open() -> bool {
+    use windows_sys::Win32::{
+        System::Threading::GetCurrentThreadId,
+        UI::WindowsAndMessaging::{
+            GUI_INMENUMODE, GUI_POPUPMENUMODE, GUITHREADINFO, GetGUIThreadInfo,
+        },
+    };
+
+    // SAFETY: plain data, for which all zeroes is valid
+    let mut info: GUITHREADINFO = unsafe { std::mem::zeroed() };
+    info.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+    // SAFETY: `info` is writable and its size is set
+    let ok = unsafe { GetGUIThreadInfo(GetCurrentThreadId(), &mut info) } != 0;
+    ok && info.flags & (GUI_INMENUMODE | GUI_POPUPMENUMODE) != 0
+}
+
+/// `tray-icon` keeps a macOS menu alive while it is shown
+#[cfg(target_os = "macos")]
+pub fn menu_open() -> bool {
+    false
+}
+
+/// an accessory app has to activate itself, or its dialog opens behind other
+/// windows
+#[cfg(target_os = "macos")]
+fn activate_app() {
+    match objc2::MainThreadMarker::new() {
+        Some(mtm) => {
+            // `activate()` is cooperative and may be refused
+            #[allow(deprecated)]
+            objc2_app_kit::NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+        }
+        None => log::warn!("cannot activate the app off the main thread"),
+    }
+}
+
+/// make a freshly created status item appear without waiting for another event
+pub fn wake_run_loop() {
+    #[cfg(target_os = "macos")]
+    if let Some(run_loop) = objc2_core_foundation::CFRunLoop::main() {
+        run_loop.wake_up();
+    }
+}
+
+/// call `quit` on SIGINT, SIGTERM and SIGHUP
+#[cfg(target_os = "macos")]
+pub fn on_termination_signal(quit: impl Fn() + Send + 'static) -> std::io::Result<()> {
+    use signal_hook::{
+        consts::{SIGHUP, SIGINT, SIGTERM},
+        iterator::Signals,
+    };
+
+    let mut signals = Signals::new([SIGINT, SIGTERM, SIGHUP])?;
+    thread::Builder::new()
+        .name("signals".into())
+        .spawn(move || {
+            for signal in signals.forever() {
+                log::info!("received signal {signal}, quitting");
+                quit();
+            }
+        })?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_yes_allows_in_the_message_box() {
+        assert_eq!(message_box_decision(6), Decision::Allow); // IDYES
+        // failure, IDOK, IDCANCEL (Escape, close box), IDNO
+        for result in [0, 1, 2, 7, -1] {
+            assert_eq!(message_box_decision(result), Decision::Ignore, "{result}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_the_allow_button_allows_in_the_alert() {
+        let custom = |b: &str| MessageDialogResult::Custom(b.to_owned());
+        assert_eq!(alert_decision(&custom("Allow")), Decision::Allow);
+        for result in [
+            custom("Ignore"),
+            custom("Cancel"),
+            MessageDialogResult::Cancel,
+            MessageDialogResult::Ok,
+            MessageDialogResult::Yes,
+            MessageDialogResult::No,
+        ] {
+            assert_eq!(alert_decision(&result), Decision::Ignore, "{result:?}");
+        }
+    }
+}
