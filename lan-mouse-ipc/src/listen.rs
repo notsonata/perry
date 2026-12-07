@@ -8,6 +8,9 @@ use std::{
 };
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
+
+/// longest a frontend may take to accept one event before it is disconnected
+const FRONTEND_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 use tokio_stream::wrappers::LinesStream;
 
 #[cfg(unix)]
@@ -99,8 +102,13 @@ impl AsyncFrontendListener {
         let mut keep = vec![];
         // TODO do simultaneously
         for tx in self.tx_streams.iter_mut() {
-            // write len + payload
-            if tx.write(json.as_bytes()).await.is_err() {
+            // Write the whole line: a short `write` would truncate the event
+            // and corrupt the next one on the frontend's line reader. Bound
+            // the wait, so a frontend that stops reading is dropped instead
+            // of stalling the service loop.
+            let sent =
+                tokio::time::timeout(FRONTEND_SEND_TIMEOUT, tx.write_all(json.as_bytes())).await;
+            if !matches!(sent, Ok(Ok(()))) {
                 keep.push(false);
                 continue;
             }
