@@ -63,3 +63,33 @@ Run from repo root—no `cd` in scripts.
 2. Implement minimal change; flag follow-up work.
 3. Add proportional tests; run `cargo test` on affected crates.
 4. Run `cargo fmt` and `cargo clippy --workspace --all-targets --all-features`.
+
+## Perry fork
+
+This checkout is **Perry**, a GPL-3.0-or-later fork of lan-mouse for two-way Mac ↔ Windows input sharing with per-peer modifier remapping, scroll inversion, trackpad-gesture shortcuts and text clipboard sync. The upstream instructions above still apply; this section adds fork rules.
+
+- **Plan:** `docs/planning/SPEC.md` (scope, non-goals), `docs/planning/TECHNICAL_DESIGN.md` (architecture, config, upstream baseline, risks), `docs/planning/IMPLEMENTATION_PLAN.md` (phases and acceptance criteria).
+- **Tracking:** `docs/tasks.md` (active work), `docs/devlog.md` (completed work, once it exists), `docs/testing.md` (strategy and manual checklists). Decisions go in `docs/decisions/` as ADRs; reference material in `docs/reference/` (`BUILD.md`, `UPSTREAM_SURVEY.md`).
+- **Remotes:** `origin` = https://github.com/notsonata/perry (public fork), `upstream` = feschber/lan-mouse. Use T3 Code's GitHub tools for PRs, issues and CI; do not log in to `gh` or ask for tokens.
+- **Rebase-friendly changes:** put fork features in new crates or narrow hooks; avoid spreading edits across upstream core files; keep fork-only docs under `docs/` rather than editing upstream `README.md` / `DOC.md`.
+- **Receiver owns mapping:** remap, scroll inversion and gesture actions are configured and applied on the receiving machine, keyed by the sending peer. Every key combo an action presses is released in the same action.
+- **Hardware behavior** (capture, emulation, gestures, clipboard, feel) needs the manual checklist; each PR lists which items were run and which were not.
+- **Dev tools** live under `tools/` as standalone crates (own `[workspace]`), not root workspace members. Build and lint them from their own directory.
+- **GTK-free commands** (no GTK installed; details in `docs/reference/BUILD.md`):
+
+  ```sh
+  cargo build --no-default-features                                                   # daemon + CLI
+  cargo test --workspace --exclude lan-mouse-gtk --no-default-features
+  cargo clippy --workspace --exclude lan-mouse-gtk --all-targets --no-default-features
+  ```
+
+  Upstream CI uses `--all-features`, which needs GTK.
+- **Tray app (`perry-tray`, binary `perry`):**
+
+  ```sh
+  cargo clippy -p perry-tray --all-targets -- -D warnings
+  cargo test -p perry-tray
+  cargo clippy -p perry-tray --target x86_64-pc-windows-msvc --all-targets -- -D warnings   # Windows compile check
+  ```
+
+  Running `perry` from a terminal starts a real daemon and may show macOS firewall and permission dialogs. For development use `PERRY_LAN_MOUSE_BIN=$PWD/target/debug/lan-mouse XDG_CONFIG_HOME=<temp dir>`.

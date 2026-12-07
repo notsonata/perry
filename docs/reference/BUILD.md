@@ -1,0 +1,197 @@
+# Building and running without GTK (macOS + Windows)
+
+Perry (a fork of lan-mouse) works with no GTK at all: build with `--no-default-features`,
+run `lan-mouse daemon`, and manage it with `config.toml` and `lan-mouse cli`.
+Without the `gtk` feature, running bare `lan-mouse` also starts the daemon (`src/main.rs`).
+
+## Prerequisites
+
+| | macOS (Apple Silicon) | Windows (x86_64) |
+|---|---|---|
+| Rust | stable via rustup (verified with 1.98.1) | rustup, default host `x86_64-pc-windows-msvc` |
+| C toolchain | Xcode Command Line Tools (`xcode-select --install`) | Visual Studio Build Tools, workload "Desktop development with C++" (linker and `cl.exe` for `ring`) |
+| git | recommended | recommended |
+| GTK / libadwaita / pkg-config | **not needed** | **not needed** (no gvsbuild, no GTK DLLs) |
+
+`build.rs` runs `shadow-rs`, which embeds the git commit. Build from a git checkout so both
+machines report a real commit. Peers exchange it in `Hello`, but only to inform: a mismatch does not block the connection.
+
+## macOS: verified commands
+
+Run from the repo root on macOS 27 (arm64), rustc 1.98.1, with GTK not installed, on 2026-12-07.
+
+| Command | Result | Time |
+|---|---|---|
+| `cargo build --no-default-features` | PASS, 1 warning (`start_service` unused) | 1m 26s (cold) |
+| `cargo build --release --no-default-features` | PASS → `target/release/lan-mouse` (3.9 MB) | 1m 54s |
+| `cargo test --workspace --exclude lan-mouse-gtk --no-default-features` | PASS, **0 tests** run (the only macOS tests are in lan-mouse-gtk) | 12s |
+| `cargo clippy --workspace --exclude lan-mouse-gtk --all-targets --no-default-features` | PASS, 1 warning | 10s |
+| `cargo clippy --workspace --exclude lan-mouse-gtk --all-targets --no-default-features -- -D warnings` | **FAIL**: `function start_service is never used` (`src/main.rs:129`) | 28s |
+| `cargo check --workspace --exclude lan-mouse-gtk` (default features) | **FAIL**: `gtk` is a default feature, so `graphene-sys`/`gdk4-sys` call pkg-config | – |
+| `cargo fmt --check` | PASS | – |
+| `target/release/lan-mouse --help`, `--version`, `cli help` | PASS | – |
+
+Notes:
+- Both flags are required: `--no-default-features` drops the `gtk` feature of the root crate,
+  and `--exclude lan-mouse-gtk` keeps `--workspace` from compiling the GTK crate anyway.
+  Upstream CI uses `--all-features`, which needs GTK.
+- On macOS the Linux backend features are compiled out by `build.rs`, so `--no-default-features`
+  loses nothing. The binary links only system frameworks (`otool -L`).
+- Backends in this build: `mac-os` and `dummy`.
+
+Install (optional): `cp target/release/lan-mouse ~/.local/bin/` (or anywhere on `PATH`).
+
+## Windows: NOT YET VERIFIED ON WINDOWS
+
+These steps are derived from the code and `.github/workflows/release.yml`, with the GTK steps removed.
+Run them in a normal (non-admin) PowerShell from the repo root:
+
+```powershell
+rustup show                       # host must be x86_64-pc-windows-msvc
+cargo build --release --no-default-features
+cargo test --workspace --exclude lan-mouse-gtk --no-default-features
+cargo clippy --workspace --exclude lan-mouse-gtk --all-targets --no-default-features
+.\target\release\lan-mouse.exe --help
+.\target\release\lan-mouse.exe cli help
+```
+
+Expected: a standalone `target\release\lan-mouse.exe` that needs no DLLs next to it. The Windows
+capture and emulation crates are pure Rust (`windows` crate). The only C dependency is `ring`, which needs MSVC.
+Please report back the exact output and timings.
+
+## Runtime facts (from code)
+
+| | macOS | Windows |
+|---|---|---|
+| Config file | `$XDG_CONFIG_HOME/lan-mouse/config.toml`, default `~/.config/lan-mouse/config.toml` | `%LOCALAPPDATA%\lan-mouse\config.toml` |
+| TLS cert/key | `lan-mouse.pem` in the same directory (generated on first daemon start) | same |
+| Daemon ⇄ CLI IPC | Unix socket `~/Library/Caches/lan-mouse-socket.sock` | TCP `127.0.0.1:5252` (local only) |
+| Network | **UDP 4242 inbound** (DTLS). Outgoing uses an ephemeral UDP port. No TCP. | same |
+
+- Override with `-c/--config <file>`, `-p/--port`, `--cert-path`, `--capture-backend`, `--emulation-backend`.
+- Any command that loads the config (everything except `--help`/`--version`) creates the config dir
+  and an empty `config.toml` if missing.
+- The daemon **hot-reloads** `config.toml` on save (clients, `release_bind`, `authorized_fingerprints`).
+- On exit (Ctrl+C) the daemon **rewrites `config.toml`** from its in-memory state, which **strips comments**.
+- Default release chord: LeftCtrl+LeftShift+LeftMeta+LeftAlt (Mac: ⌃⇧⌘⌥; PC: Ctrl+Shift+Win+Alt).
+- Backend names differ between the two places: config uses `"macos"`/`"windows"`/`"dummy"`, but the CLI flag uses `mac-os`/`windows`/`dummy`.
+
+## Walkthrough: Mac ⇄ Windows pair without GTK
+
+Layout: the PC sits to the **right** of the Mac. Placeholders: Mac `macbook.local` / `192.168.1.10`,
+PC `windows-pc` / `192.168.1.20`.
+
+**1. Generate each machine's certificate.** Start the daemon once (`lan-mouse daemon`), then stop it with Ctrl+C.
+
+**2. Read each machine's own fingerprint.** The CLI has no command for this, and the daemon does not log it.
+The fingerprint is the lowercase, colon-separated SHA-256 of the DER certificate in `lan-mouse.pem`:
+
+```sh
+# macOS
+openssl x509 -in ~/.config/lan-mouse/lan-mouse.pem -noout -fingerprint -sha256 | cut -d= -f2 | tr 'A-F' 'a-f'
+```
+```powershell
+# Windows (unverified): uses the openssl that ships with Git for Windows
+& "C:\Program Files\Git\usr\bin\openssl.exe" x509 -in "$env:LOCALAPPDATA\lan-mouse\lan-mouse.pem" -noout -fingerprint -sha256
+# then lowercase the hex part (everything after '=')
+```
+
+**3. Write the configs.** Each side lists the other as a client **and** authorizes the other's fingerprint.
+Both are needed. The machine you move *into* emulates and must have authorized the sender. The
+machine you move *back* from only returns the cursor if it has its own client entry at that edge.
+An incoming connection by itself only releases capture.
+
+Mac, `~/.config/lan-mouse/config.toml`:
+```toml
+port = 4242
+
+[authorized_fingerprints]
+"<PC fingerprint, lowercase aa:bb:...>" = "windows-pc"
+
+[[clients]]
+position = "right"
+hostname = "windows-pc"
+ips = ["192.168.1.20"]
+activate_on_startup = true
+```
+
+PC, `%LOCALAPPDATA%\lan-mouse\config.toml`:
+```toml
+port = 4242
+
+[authorized_fingerprints]
+"<Mac fingerprint, lowercase aa:bb:...>" = "macbook"
+
+[[clients]]
+position = "left"
+hostname = "macbook.local"
+ips = ["192.168.1.10"]
+activate_on_startup = true
+```
+
+Keep `ips` even if hostnames resolve, so that DNS/mDNS failures don't break the link. Don't set `enter_hook`/`leave_hook` on
+Windows: hooks run via `sh -c`, which Windows doesn't have unless `sh` is on `PATH`.
+
+**4. Run** on both machines: `lan-mouse daemon` (debug logs: `LAN_MOUSE_LOG_LEVEL=debug lan-mouse daemon`;
+in PowerShell use `$env:LAN_MOUSE_LOG_LEVEL="debug"`).
+
+**5. CLI alternative** to editing the file (while the daemon runs):
+```sh
+lan-mouse cli add-client --hostname windows-pc --ips 192.168.1.20   # prints nothing; find the id with `list`
+lan-mouse cli list                                                  # id 0: windows-pc:4242 (left) active: false ...
+lan-mouse cli set-position 0 right                                  # add-client has no position flag (default left)
+lan-mouse cli activate 0
+lan-mouse cli authorize-key windows-pc <PC fingerprint>
+lan-mouse cli save-config                                           # otherwise saved only on daemon exit
+```
+Other commands: `remove-client`, `deactivate`, `set-host`, `set-port`, `set-ips`,
+`remove-authorized-key`, `enable-capture`, `enable-emulation` (re-enable after granting permissions).
+
+## Permissions and firewall
+
+**macOS.** Capture (sending side) needs **Accessibility + Input Monitoring**. Emulation (receiving
+side) needs **Accessibility**, plus post-event access, which is granted through Accessibility.
+In the GTK-free build these are **silent checks**: the daemon never shows a prompt (the prompt code
+lives in `lan-mouse-gtk/src/macos_privacy.rs`). It only logs `accessibility permission is required` /
+`input monitoring permission is required` and disables capture/emulation. Add the app yourself under
+System Settings → Privacy & Security → Accessibility and Input Monitoring:
+- Launched from a terminal: TCC attributes the daemon to the **terminal app** (Terminal, iTerm, …),
+  so grant the permissions to that terminal app.
+- Launched by launchd or another non-terminal parent: grant them to the `lan-mouse` binary itself (use "+" and ⇧⌘G to pick the path).
+  A rebuilt binary has a new ad-hoc signature, so you may need to remove and re-add it.
+- After granting, restart the daemon or run `lan-mouse cli enable-capture` / `enable-emulation`.
+- A `.app` bundle (`cargo bundle`, which needs `scripts/makeicns.sh` + imagemagick) gives a stable identity
+  for TCC and login items. It is **not** required for terminal use.
+
+The macOS application firewall (if enabled) asks once to allow incoming connections for `lan-mouse`.
+Allow it, or add it under System Settings → Network → Firewall → Options.
+
+**Windows.** Input injection needs no permission. Windows Defender Firewall asks on first run.
+Allow **Private** networks, or run this in an admin PowerShell:
+`New-NetFirewallRule -DisplayName "Lan Mouse" -Direction Inbound -Protocol UDP -LocalPort 4242 -Action Allow -Profile Private`.
+Make sure the network profile is set to Private.
+
+(`firewall/lan-mouse.xml` is a firewalld rule for Linux only. It opens UDP 4242, which matches the code.
+AGENTS.md mentions TCP for connection requests, but the current code uses UDP/DTLS only.)
+
+## Gaps compared with the GTK GUI
+
+- **No way to see fingerprints** from the CLI or logs. Neither your own nor an unauthorized peer's
+  (`ConnectionAttempt` goes only to the frontend), so compute them with openssl as above.
+- **No macOS permission prompts** and no relaunch after granting them. See Permissions.
+- No macOS menu-bar status item. Capture/emulation status and peer commit mismatch are visible only in logs.
+- `cli add-client` cannot set a position, and the CLI only lists clients (no status stream).
+- `config.toml` comments are lost when the daemon exits.
+- Autostart is not provided for macOS or Windows (`service/` is a Linux systemd unit only). On Windows,
+  use a Task Scheduler "At log on" task. A Windows *service* would run in session 0 and could not capture or inject input.
+
+## Troubleshooting
+
+- `could not connect: connection timed out - is the service running?`: the CLI found no daemon.
+- `service already running!`: another daemon holds the IPC socket/port. Stop it first.
+- Cursor enters the PC but never comes back: the PC has no `[[clients]]` entry at `position = "left"`,
+  or the Mac hasn't authorized the PC's fingerprint.
+- Nothing happens at the edge (macOS): check the permission errors in the log, and that the client is `active: true` (`cli list`).
+- Handshake failures: compare the fingerprints (lowercase, colons) and check that UDP 4242 is open on the **receiving** side.
+- Known Windows caveat (README): with no physical mouse attached, the cursor is invisible on the PC.
+- Elevated windows, UAC prompts and the login screen on Windows don't accept emulated input unless lan-mouse runs elevated.
