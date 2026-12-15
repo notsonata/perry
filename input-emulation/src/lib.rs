@@ -11,8 +11,14 @@ use self::transform::PeerTransform;
 pub use self::transform::{Modifier, PeerSettings};
 
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+mod playout;
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
 mod pointer_speed;
 mod scroll;
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+mod timer;
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+mod touch_scroll;
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 mod touchpad;
 mod transform;

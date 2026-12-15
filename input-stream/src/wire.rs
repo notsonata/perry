@@ -12,15 +12,19 @@ const FRAME: u8 = 0xF0;
 const ACKNOWLEDGEMENT: u8 = 0xF1;
 const ANNOUNCEMENT: u8 = 0xF2;
 
-/// version of the frame format
-const VERSION: u8 = 1;
+/// Oldest version of the frame format, which every peer that announces one understands.
+const FIRST_VERSION: u8 = 1;
+/// since this version, totals may contain the time of the scrolling
+pub(crate) const VERSION_WITH_TIMES: u8 = 2;
 
-/// datagram that tells the peer that frames are understood
-pub const CAPABILITY: [u8; 2] = [ANNOUNCEMENT, VERSION];
+/// datagram that tells the peer which frames are understood
+pub const CAPABILITY: [u8; 2] = [ANNOUNCEMENT, VERSION_WITH_TIMES];
 
 const HEADER_SIZE: usize = 1 + 3 * 4 + 2;
 /// all totals change at once
-const MAX_TOTALS_SIZE: usize = 1 + 4 * 8 + 2 * 4;
+const MAX_TOTALS_SIZE: usize = 1 + 4 * 8 + 2 * 4 + 4;
+/// bit of the mask that says that the time of the scrolling follows
+const SCROLL_TIME: u8 = 1 << 6;
 
 const FLAG_TOTALS: u8 = 1;
 const FLAG_CONFIRM: u8 = 2;
@@ -42,8 +46,8 @@ pub enum Message<'a> {
     /// to be passed to [`crate::Receiver::frame`]
     Frame(&'a [u8]),
     Acknowledgement(Acknowledgement),
-    /// the peer understands frames
-    Capability,
+    /// the peer understands frames up to this version, see [`crate::Sender::for_version`]
+    Capability(u8),
 }
 
 impl<'a> Message<'a> {
@@ -61,7 +65,9 @@ impl<'a> Message<'a> {
                 data.0.is_empty().then_some(Self::Acknowledgement(ack))
             }
             // newer versions are announced only by peers that still understand this one
-            ANNOUNCEMENT if *datagram.get(1)? >= VERSION => Some(Self::Capability),
+            ANNOUNCEMENT if *datagram.get(1)? >= FIRST_VERSION => {
+                Some(Self::Capability(datagram[1]))
+            }
             _ => None,
         }
     }
@@ -115,11 +121,14 @@ pub(crate) struct Totals {
     distance: [f64; 4],
     /// vertical, horizontal; 120 per wheel step
     wheel: [i32; 2],
+    /// when `distance` was last scrolled, in ms of the sender's clock; 0 if unknown
+    scroll_time: u32,
 }
 
 impl Totals {
     /// Adds a movement or scroll event. `false` for all other events.
     pub(crate) fn add(&mut self, event: Event) -> bool {
+        let before = self.distance;
         let mut distance = |i: usize, value: f64| {
             if let Some(total) = self.distance.get_mut(i) {
                 let sum = *total + value;
@@ -133,8 +142,11 @@ impl Totals {
                 distance(0, dx);
                 distance(1, dy);
             }
-            Event::Pointer(PointerEvent::Axis { axis, value, .. }) => {
-                distance(2 + usize::from(axis), value)
+            Event::Pointer(PointerEvent::Axis { time, axis, value }) => {
+                distance(2 + usize::from(axis), value);
+                if self.distance != before {
+                    self.scroll_time = time;
+                }
             }
             Event::Pointer(PointerEvent::AxisDiscrete120 { axis, value }) => {
                 if let Some(total) = self.wheel.get_mut(usize::from(axis)) {
@@ -157,7 +169,7 @@ impl Totals {
             let value = distance(2 + usize::from(axis));
             if value != 0. {
                 emit(Event::Pointer(PointerEvent::Axis {
-                    time: 0,
+                    time: to.scroll_time,
                     axis,
                     value,
                 }));
@@ -187,12 +199,16 @@ impl Totals {
                 out.extend(total.to_be_bytes());
             }
         }
+        if self.scroll_time != previous.scroll_time {
+            out[mask_at] |= SCROLL_TIME;
+            out.extend(self.scroll_time.to_be_bytes());
+        }
     }
 
     fn decode(previous: &Totals, data: &mut Reader) -> Result<Self, InvalidFrame> {
         let mut totals = *previous;
         let mask = data.u8()?;
-        if mask >> 6 != 0 {
+        if mask >> 7 != 0 {
             return Err(InvalidFrame::Malformed("unknown totals"));
         }
         for (i, total) in totals.distance.iter_mut().enumerate() {
@@ -212,6 +228,9 @@ impl Totals {
                     return Err(InvalidFrame::Malformed("absurd wheel distance"));
                 }
             }
+        }
+        if mask & SCROLL_TIME != 0 {
+            totals.scroll_time = data.u32()?;
         }
         Ok(totals)
     }

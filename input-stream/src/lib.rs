@@ -10,6 +10,8 @@
 //!   receiver applies the difference to what it has applied already, so the next frame
 //!   makes up for a lost one. Each discrete event carries the totals at its moment: a
 //!   click lands where the pointer was.
+//! - With the totals goes the time of the last scrolling on the sender's clock, so that the
+//!   receiver can play it out at the pace it happened, however unevenly the frames arrive.
 //! - Totals are not acknowledged as long as the pointer moves: the next frame is on its
 //!   way anyway. Only a repetition, sent when nothing new followed, asks for it.
 //! - [`Receiver::close`] hands control back. The peer is told so repeatedly until it ends
@@ -26,7 +28,8 @@
 //!                       bit 1: acknowledge this frame even without records
 //! record          kind u8, length u8, totals, length * payload byte
 //! totals          mask u8, then the totals whose bit is set:
-//!                 dx f64, dy f64, scroll f64 * 2, wheel i32 * 2
+//!                 dx f64, dy f64, scroll f64 * 2, wheel i32 * 2,
+//!                 bit 6 (since version 2): scroll time u32
 //! acknowledgement 0xF1, epoch u32, next u32, sequence u32
 //! capability      0xF2, version u8
 //! ```
@@ -37,6 +40,15 @@
 //! pending record. Every frame with records is acknowledged, others only if flag bit 1 is
 //! set, as it is in every repetition. `next` is the number of the first record that has not
 //! arrived yet, `sequence` that of the frame being answered. Records of unknown kinds are skipped and acknowledged.
+//!
+//! The scroll time is in milliseconds of any clock of the sender and wraps around. It belongs
+//! to the last change of the scroll totals, 0 means that it is not known.
+//!
+//! # Versions
+//!
+//! A peer announces the highest version it understands, and that includes all before. Version 1
+//! rejects frames with the scroll time, so it is only sent to peers that announced version 2
+//! ([`Sender::for_version`]); otherwise the frames are those of version 1.
 
 mod receiver;
 mod sender;

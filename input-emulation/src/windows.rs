@@ -30,6 +30,7 @@ use super::{Emulation, EmulationHandle};
 use crate::held_input::{Action, Injector, Outcome, RETRY_INTERVAL, retry_pending_releases};
 use crate::pointer_speed::{Compensator, Reading, Watcher};
 use crate::scroll::{Carry, WHEEL_UNITS_PER_POINT};
+use crate::touch_scroll::follows_scrolling;
 use crate::transform::Modifier;
 use crate::windows_touchpad::Touchpad;
 
@@ -43,6 +44,33 @@ fn lock(injector: &Shared) -> MutexGuard<'_, WinInjector> {
     injector.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Scrolling by wheel events.
+#[derive(Clone)]
+pub(crate) struct Wheel {
+    injector: Shared,
+    /// fractions of wheel units, for each handle that scrolled
+    carry: Arc<Mutex<HashMap<EmulationHandle, Carry>>>,
+}
+
+impl Wheel {
+    /// `pixels` is positive down and to the right
+    pub(crate) fn scroll(&self, handle: EmulationHandle, axis: u8, pixels: f64) {
+        let value = self
+            .carry()
+            .entry(handle)
+            .or_default()
+            .whole(axis, pixels * WHEEL_UNITS_PER_POINT);
+        if value != 0 {
+            // a refused step is gone, only releases are tried again
+            lock(&self.injector).submit(handle, Action::Scroll { axis, value });
+        }
+    }
+
+    fn carry(&self) -> MutexGuard<'_, HashMap<EmulationHandle, Carry>> {
+        self.carry.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
 pub(crate) struct WindowsEmulation {
     /// the repeating key's task, and the handle that pressed the key
     repeat_task: Option<(EmulationHandle, AbortHandle)>,
@@ -50,8 +78,8 @@ pub(crate) struct WindowsEmulation {
     retry_task: Option<AbortHandle>,
     /// shared with the tasks; see `held_input` for the refusal handling
     injector: Shared,
-    /// fractions of wheel units, for each handle that scrolled
-    wheel_carry: HashMap<EmulationHandle, Carry>,
+    /// also used by the touchpad if it fails
+    wheel: Wheel,
     /// the pointer speed of this PC, read again every second
     pointer: Watcher,
     /// fractions of movement units, for each handle that moved
@@ -62,14 +90,19 @@ pub(crate) struct WindowsEmulation {
 
 impl WindowsEmulation {
     pub(crate) fn new() -> Result<Self, WindowsEmulationCreationError> {
+        let injector: Shared = Arc::new(Mutex::new(Injector::new(send_action)));
+        let wheel = Wheel {
+            injector: Arc::clone(&injector),
+            carry: Default::default(),
+        };
         Ok(Self {
             repeat_task: None,
             retry_task: None,
-            injector: Arc::new(Mutex::new(Injector::new(send_action))),
-            wheel_carry: HashMap::new(),
+            injector,
+            wheel: wheel.clone(),
             pointer: Watcher::new(read_pointer_setting),
             motion_carry: HashMap::new(),
-            touchpad: Touchpad::new(),
+            touchpad: Touchpad::new(wheel),
         })
     }
 
@@ -89,6 +122,9 @@ impl Emulation for WindowsEmulation {
         event: Event,
         handle: EmulationHandle,
     ) -> Result<(), EmulationError> {
+        if follows_scrolling(&event) {
+            self.touchpad.flush();
+        }
         // `SendInput` refusals (UIPI, secure desktop) are handled in `Injector`: one attempt
         // per event, refused releases are retried, the log is not flooded. They are not
         // reported as errors because nothing the caller could do would help.
@@ -122,22 +158,11 @@ impl Emulation for WindowsEmulation {
                     }
                     _ => {}
                 },
-                PointerEvent::Axis {
-                    time: _,
-                    axis,
-                    value,
-                } => {
-                    if !self.scroll_by_touchpad(handle, axis, value) {
+                PointerEvent::Axis { time, axis, value } => {
+                    if !self.scroll_by_touchpad(handle, time, axis, value) {
                         // an unused touch ends before the wheel scrolls
                         self.touchpad.lift();
-                        let value = self
-                            .wheel_carry
-                            .entry(handle)
-                            .or_default()
-                            .whole(axis, value * WHEEL_UNITS_PER_POINT);
-                        if value != 0 {
-                            self.submit(handle, Action::Scroll { axis, value });
-                        }
+                        self.wheel.scroll(handle, axis, value);
                     }
                 }
                 PointerEvent::AxisDiscrete120 { axis, value } => {
@@ -185,7 +210,7 @@ impl Emulation for WindowsEmulation {
             self.kill_repeat_task();
         }
         self.touchpad.lift_handle(handle);
-        self.wheel_carry.remove(&handle);
+        self.wheel.carry().remove(&handle);
         self.motion_carry.remove(&handle);
         lock(&self.injector).release_handle(handle);
         self.ensure_retry_task();
@@ -206,10 +231,16 @@ impl WindowsEmulation {
     /// them), Windows refuses direct input or it goes through the helper (an elevated window or
     /// a UAC prompt has focus, a synthetic touchpad cannot go through the helper), or the
     /// touchpad is not available, see `windows_touchpad`.
-    fn scroll_by_touchpad(&mut self, handle: EmulationHandle, axis: u8, value: f64) -> bool {
-        let (dx, dy) = match axis {
-            0 => (0., value),
-            1 => (value, 0.),
+    fn scroll_by_touchpad(
+        &mut self,
+        handle: EmulationHandle,
+        time: u32,
+        axis: u8,
+        value: f64,
+    ) -> bool {
+        let distance = match axis {
+            0 => [0., value],
+            1 => [value, 0.],
             _ => return false,
         };
         if lock(&self.injector).any_key_held(&Modifier::all_keys()) {
@@ -225,7 +256,7 @@ impl WindowsEmulation {
         if perry_input_helper::diverted() {
             return false;
         }
-        self.touchpad.scroll(handle, now, dx, dy).is_ok()
+        self.touchpad.scroll(handle, now, time, distance).is_ok()
     }
 
     fn spawn_repeat_task(&mut self, handle: EmulationHandle, key: u32) {

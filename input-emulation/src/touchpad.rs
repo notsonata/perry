@@ -339,25 +339,30 @@ impl SettingsWatcher {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// What Windows makes of the frames, built from the measurements: the first 2.7 mm of
     /// a touch are swallowed, the rest scrolls `3.78 * (1 + v / 50)` pixels per mm with `v` of
     /// the frame, from 200 mm/s `18.9`. Scrolling down moves the contacts up.
     #[derive(Default)]
-    struct Windows {
+    pub(crate) struct Windows {
         last: Option<Frame>,
         swallow: f64,
         /// pixels scrolled down and to the right
-        scrolled: [f64; 2],
-        frames: usize,
+        pub(crate) scrolled: [f64; 2],
+        pub(crate) frames: usize,
     }
 
     const SWALLOWED_MM: f64 = 2.7;
 
     impl Windows {
-        fn feed(&mut self, frames: &[Frame], reversed: bool) {
+        /// the touch is gone without a lift
+        pub(crate) fn lose_touch(&mut self) {
+            self.last = None;
+        }
+
+        pub(crate) fn feed(&mut self, frames: &[Frame], reversed: bool) {
             for &frame in frames {
                 self.frame(frame, reversed);
             }

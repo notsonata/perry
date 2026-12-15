@@ -65,8 +65,9 @@ type ArcConn = Arc<dyn Conn + Send + Sync>;
 struct PeerConn {
     conn: ArcConn,
     fingerprint: String,
-    /// whether the peer announced on this connection that it understands input streams
-    streams: Rc<Cell<bool>>,
+    /// Version of the input streams that the peer announced on this connection; 0 if it did
+    /// not (yet).
+    streams: Rc<Cell<u8>>,
     /// ends [`receive_loop`]
     closed: CancellationToken,
 }
@@ -142,9 +143,10 @@ impl Streams {
         // 0 stands for "no epoch" in `Leave`
         let number = self.epoch.get().checked_add(1).unwrap_or(1);
         self.epoch.set(number);
-        let streaming = peer.streams.get();
+        let version = peer.streams.get();
+        let streaming = version > 0;
         let mode = match streaming {
-            true => Mode::Stream(input_stream::Sender::begin(number, pos)),
+            true => Mode::Stream(input_stream::Sender::begin(number, pos).for_version(version)),
             false => Mode::Single,
         };
         let visit = Visit {
@@ -523,14 +525,22 @@ impl LanMouseConnection {
             return false;
         };
         let conns = self.conns.lock().await;
-        conns.get(&addr).is_some_and(|peer| peer.streams.get()) && self.client_manager.alive(handle)
+        conns.get(&addr).is_some_and(|peer| peer.streams.get() > 0)
+            && self.client_manager.alive(handle)
     }
 
     /// as if the announcement had (not) arrived yet
     #[cfg(test)]
     pub(crate) async fn set_supports_streams(&self, supported: bool) {
+        self.set_stream_version(if supported { CAPABILITY[1] } else { 0 })
+            .await
+    }
+
+    /// as if the peer had announced this version
+    #[cfg(test)]
+    pub(crate) async fn set_stream_version(&self, version: u8) {
         for peer in self.conns.lock().await.values() {
-            peer.streams.set(supported);
+            peer.streams.set(version);
         }
     }
 
@@ -799,8 +809,8 @@ async fn receive_loop(
             continue;
         }
         match Message::decode(&buf[..len]) {
-            Some(Message::Capability) => {
-                if !peer.streams.replace(true) {
+            Some(Message::Capability(version)) => {
+                if peer.streams.replace(version) == 0 {
                     log::info!("{addr} supports input streams");
                 }
                 continue;

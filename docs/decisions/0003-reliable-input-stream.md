@@ -25,10 +25,11 @@ A pure state machine (new crate, no I/O, no OS code) sits between capture and th
 - **Epoch:** every time control enters a machine, a new numbered epoch starts. Frames of older or closed epochs are ignored.
 - **Discrete events** (enter, key, modifiers, button, scroll phase, leave) are numbered. Every frame carries all of them that are not acknowledged yet, oldest first. The receiver applies each exactly once and in order, and acknowledges the next number it expects.
 - **Movement and scrolling** are sent as running totals since the start of the epoch. The receiver applies the difference to what it has applied already, so a lost frame is made up by the next one.
+- **Time of the scrolling** (version 2, 2026-12-16): with the totals goes the time of the last scroll event on the sender's clock, in milliseconds. On macOS it is the event's own timestamp. The receiver needs it to play the scrolling out evenly (decision 3); 0 means unknown.
 - **Order:** each discrete event carries the totals at its moment, so a click lands where the pointer was.
 - **Resending:** unacknowledged events go out again after 20 ms, then with growing pauses up to 100 ms, and with every frame sent meanwhile. When movement stops, the last totals are repeated until the receiver confirms them.
 - **One frame per wake-up:** events captured together are sent together.
-- **Compatibility:** both sides announce support next to every ping and pong. Without it the old single events are used, so a pair keeps working while one machine is updated. Frames are never sent to a peer that did not announce support: old receivers drop the connection on longer datagrams.
+- **Compatibility:** both sides announce support next to every ping and pong. Without it the old single events are used, so a pair keeps working while one machine is updated. Frames are never sent to a peer that did not announce support: old receivers drop the connection on longer datagrams. The announcement carries the highest version that is understood. Version 1 ignores higher numbers and rejects frames with the time, so the time is only sent to peers that announced version 2, decided once per visit. With an older peer on either side everything works as before, without the time.
 - **Leaving:** the receiver repeats its leave message until the sender confirms it. If a connection with an open epoch is lost or stops confirming, it is closed and both sides release everything at once.
 - **One mode per visit:** streamed and single events are never mixed within a visit.
 
@@ -51,9 +52,35 @@ What the implementation relies on, all measured there:
 - Windows takes the scroll speed from the timestamps in the frames, not from real time: pixels per mm = 3.78 x (1 + v / 50), with v in mm/s, constant at 18.9 from 200 mm/s. Perry pretends a steady 40 mm/s, which gives 6.80 pixels per mm, so **one point on the sender is one pixel**. For fast steps the time per frame is capped at 100 ms and the distance follows from the formula.
 - The first 2.7 mm of a touch are swallowed. Perry sends them as one jump, so scrolling starts at once.
 - The sender's own momentum is used instead of Windows' inertia: a motionless frame with a late timestamp before lifting leaves none.
-- The touch ends after 150 ms without scrolling. A contact without frames would expire after 400 to 500 ms. No phase information from the sender is needed.
+- The touch ends 150 ms after the last step. A contact without frames would expire after 400 to 500 ms. No phase information from the sender is needed.
 - Contacts must never leave the device area, or the page jumps. The device is 10 m wide and the touch starts again in the middle near the edge.
 - Error 87 means that the touch was lost; a new one is started.
+
+### Even playout
+
+Added on 2026-12-16. The Mac captures a scroll event every 8 to 17 ms (95%: 20 ms), but after short gaps of the Wi-Fi they arrive bunched (5%: 1 ms, median 17 ms, 95%: 34 ms, 99%: 67 ms between two). Scrolled as they arrived, the page stood still and then jumped. Now the touchpad path follows the sender's clock a little later:
+
+- **Delay:** 36 ms behind the sender, counted from the fastest way the events took lately. What was held up on the way waits less, so the average is below 30 ms. Between two events the distance is interpolated, in a step every 8 ms.
+- **Gaps:** with less than 14 ms left to play, the pace drops gradually, which hides gaps of up to about 40 ms. After a longer one the backlog is spread over 50 ms.
+- **First step:** starts at once and is spread over the time until the delay is reached. A single step is done after about 50 ms.
+- **Without times** (older sender): what is left is spread over 36 ms with each event.
+- **Order:** a click, a key press (so also a modifier, after which the wheel is used), the end of a visit and another sender's scrolling first scroll the rest at once. Pointer movement does not wait. Turning around needs nothing, because the path is followed in order.
+- **Failures:** if the touch is lost, a new one goes on. If the touchpad cannot be used any more, the rest goes by the wheel. Nothing is ever dropped.
+- **Timer:** tokio's timer follows the system tick on Windows, 15.6 ms, and nothing in Perry raises it. The standard library's `sleep` uses a high-resolution waitable timer, so a thread that only sleeps wakes the task for each step. The injection stays on the thread it was measured on. Without scrolling the thread waits and uses no CPU.
+- The timestamps in the frames are still computed from the distance as above, not from the 8 ms.
+
+Simulated with gaps and loss like the measured ones, steady scrolling, 20 runs of 10 s (not yet tried on the PC):
+
+| | As they arrive | Played out | Played out without times |
+|---|---|---|---|
+| Most in 8 ms, compared to the average | 12.8 x | 2.2 x | 2.7 x |
+| Longest stand-still (longest gap: 97 ms) | 97 ms | 54 ms | 63 ms |
+| Standard deviation per 8 ms | 129% | 22% | 27% |
+| Extra delay on average | 0 | 29 ms | 26 ms |
+| Last step after the last event, at most | 0 | 56 ms | 39 ms |
+| Distance | exact | exact | exact |
+
+### When the wheel is used
 
 Wheel events stay for older Windows, for mouse wheels, while a modifier is held (zoom and horizontal scrolling by key), for windows that refuse input from normal programs, if the user has turned touchpad scrolling off, and with `touchpad_scroll = false` under `[incoming]`. Old-style programs get wheel messages from Windows and scroll about 1.8 times as far.
 

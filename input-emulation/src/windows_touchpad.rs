@@ -1,21 +1,27 @@
 //! The Windows side of trackpad scrolling as a precision touchpad (ADR 0003, decision 3).
 //!
-//! The frames come from the planner in `touchpad.rs`. Here they are injected into a synthetic
-//! touchpad (`CreateSyntheticPointerDevice2` and friends, Windows 11 24H2 or later), which is
-//! created on first use and kept. Everything that can go wrong ends in the wheel, which the
-//! caller then uses for the step: a missing API, a device that cannot be created (tried again
-//! after a while), errors of the injection, and the user having turned touchpad panning off.
+//! What to scroll and when is decided in `touch_scroll.rs`. Here the frames are injected into a
+//! synthetic touchpad (`CreateSyntheticPointerDevice2` and friends, Windows 11 24H2 or later),
+//! which is created on first use and kept, and a task calls in time for the next step.
+//! Everything that can go wrong ends in the wheel: a missing API, a device that cannot be
+//! created (tried again after a while), errors of the injection, and the user having turned
+//! touchpad panning off.
 
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use tokio::sync::Notify;
 use tokio::task::AbortHandle;
 use windows::Win32::UI::WindowsAndMessaging::{
     SYSTEM_PARAMETERS_INFO_ACTION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
 };
 
 use crate::EmulationHandle;
-use crate::touchpad::{Frame, Planner, Settings, SettingsWatcher};
+use crate::playout::Distance;
+use crate::timer::Timer;
+use crate::touch_scroll::{InjectError, Surface, TouchScroll, Unavailable, Wake};
+use crate::touchpad::{Frame, Settings, SettingsWatcher};
+use crate::windows::Wheel;
 
 /// After a device could not be created, it is not tried again for this long.
 const CREATE_RETRY: Duration = Duration::from_secs(60);
@@ -30,10 +36,6 @@ const TOUCH_LOST: u32 = 87;
 const TOO_SOON: u32 = 21;
 const TOO_SOON_PAUSE: Duration = Duration::from_micros(120);
 const TOO_SOON_ATTEMPTS: u32 = 5;
-
-/// the step has to go by the wheel
-#[derive(Debug)]
-pub(crate) struct Unavailable;
 
 #[cfg(target_pointer_width = "64")]
 mod native {
@@ -270,73 +272,59 @@ mod native {
 
 use native::{CreateError, Device};
 
-/// What the planner, the device and the log share, behind one lock. It is also used by the task
-/// that ends the touch.
-struct Shared {
-    planner: Planner,
+/// The touchpad as Windows has it, and the wheel for when it does not work.
+struct Native {
     settings: SettingsWatcher,
     /// created on first use, then kept
     device: Option<Device>,
-    /// the handle (peer session) whose scrolling the touch is
-    owner: Option<EmulationHandle>,
     /// no device can be created: this Windows lacks the functions
     missing: bool,
     /// the device failed: not before this
     retry_after: Option<Instant>,
     /// "the touchpad is used" was logged
     announced: bool,
+    wheel: Wheel,
 }
+
+/// shared with the task that plays the scrolling out
+type Shared = TouchScroll<Native>;
 
 fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
     shared.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-impl Shared {
-    fn scroll(
-        &mut self,
-        handle: EmulationHandle,
-        now: Instant,
-        dx: f64,
-        dy: f64,
-    ) -> Result<(), Unavailable> {
+impl Surface for Native {
+    fn ready(&mut self, now: Instant) -> Option<bool> {
         let settings = self.settings.get(now);
-        if !settings.pan_enabled {
-            // the user turned scrolling with the touchpad off
-            self.lift();
-            return Err(Unavailable);
-        }
-        if self.owner.is_some_and(|owner| owner != handle) {
-            // another session scrolls: its touch is separate
-            self.lift();
-        }
-        if !self.ensure_device(now) {
-            return Err(Unavailable);
-        }
-        self.owner = Some(handle);
-        // the second attempt is for a touch that Windows lost: a new one, once
-        for attempt in 0..2 {
-            let frames = self.planner.scroll(now, dx, dy, settings.reversed);
-            let Err(code) = self.inject(&frames) else {
-                return Ok(());
-            };
-            self.planner.reset();
+        // Off if the user turned scrolling with the touchpad off, or if a window that takes no
+        // direct input came to the front. It would ignore the touch without an error.
+        let usable = settings.pan_enabled && !perry_input_helper::diverted();
+        (usable && self.ensure_device(now)).then_some(settings.reversed)
+    }
+
+    fn inject(&mut self, frames: &[Frame]) -> Result<(), InjectError> {
+        self.inject_all(frames).map_err(|code| {
             log::debug!("touchpad injection failed with error {code}");
-            if code != TOUCH_LOST || attempt == 1 {
-                self.drop_device();
-                break;
+            match code {
+                TOUCH_LOST => InjectError::TouchLost,
+                _ => InjectError::Failed,
             }
-        }
-        self.owner = None;
-        Err(Unavailable)
+        })
     }
 
-    /// After an error the contacts may still be down for Windows while the planner knows of no
-    /// touch. They go with the device; a new one is created later.
-    fn drop_device(&mut self) {
+    /// The contacts go with the device; a new one is created later.
+    fn give_up(&mut self, now: Instant) {
         self.device = None;
-        self.retry_after = Some(Instant::now() + INJECT_RETRY);
+        self.retry_after = Some(now + INJECT_RETRY);
     }
 
+    fn wheel(&mut self, handle: EmulationHandle, [dx, dy]: Distance) {
+        self.wheel.scroll(handle, 0, dy);
+        self.wheel.scroll(handle, 1, dx);
+    }
+}
+
+impl Native {
     /// whether a step would go to the touchpad now, as far as that is known
     fn is_usable(&mut self, now: Instant) -> bool {
         !self.missing
@@ -381,7 +369,7 @@ impl Shared {
     }
 
     /// inject the frames in order, up to the first error
-    fn inject(&self, frames: &[Frame]) -> Result<(), u32> {
+    fn inject_all(&self, frames: &[Frame]) -> Result<(), u32> {
         let Some(device) = &self.device else {
             return Err(0);
         };
@@ -400,34 +388,6 @@ impl Shared {
             }
             device.inject(frame)
         })
-    }
-
-    /// End the touch, if there is one.
-    fn lift(&mut self) {
-        let frames = self.planner.lift();
-        self.end(&frames);
-    }
-
-    /// End the touch if it has been idle for long enough. Returns whether it did.
-    fn finish_if_idle(&mut self, now: Instant) -> bool {
-        let frames = self.planner.finish_if_idle(now);
-        if let Some(frames) = &frames {
-            self.end(frames);
-        }
-        frames.is_some()
-    }
-
-    fn end(&mut self, frames: &[Frame]) {
-        self.owner = None;
-        if frames.is_empty() {
-            return;
-        }
-        if let Err(code) = self.inject(frames) {
-            log::debug!("ending the touchpad touch failed with error {code}");
-            if code != TOUCH_LOST {
-                self.drop_device();
-            }
-        }
     }
 }
 
@@ -453,42 +413,48 @@ fn read_settings() -> Option<Settings> {
 /// Scrolling as a touchpad, for the Windows backend.
 pub(crate) struct Touchpad {
     shared: Arc<Mutex<Shared>>,
-    /// ends the touch when no step comes for a while, runs only during a touch
-    idle_task: Option<AbortHandle>,
+    /// plays the scrolling out and ends the touch, runs only during a touch
+    task: Option<AbortHandle>,
+    /// something was scrolled while the task waited for the end of the touch
+    scrolled: Arc<Notify>,
+    /// made on first use
+    timer: Option<Timer>,
 }
 
 impl Touchpad {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(wheel: Wheel) -> Self {
         Self {
-            shared: Arc::new(Mutex::new(Shared {
-                planner: Planner::default(),
+            shared: Arc::new(Mutex::new(TouchScroll::new(Native {
                 settings: SettingsWatcher::new(read_settings),
                 device: None,
-                owner: None,
                 missing: false,
                 retry_after: None,
                 announced: false,
-            })),
-            idle_task: None,
+                wheel,
+            }))),
+            task: None,
+            scrolled: Default::default(),
+            timer: None,
         }
     }
 
-    /// Scroll `dx` and `dy` pixels (positive is down and to the right) for `handle`. `Err`
-    /// means that the touchpad cannot be used for this step: use the wheel.
+    /// Scroll by `distance` pixels (positive is to the right and down) for `handle`, which
+    /// happened at `time` on the sender's clock (0: unknown). `Err` means that the touchpad
+    /// cannot be used for this step: use the wheel.
     pub(crate) fn scroll(
         &mut self,
         handle: EmulationHandle,
         now: Instant,
-        dx: f64,
-        dy: f64,
+        time: u32,
+        distance: Distance,
     ) -> Result<(), Unavailable> {
-        let (result, touching) = {
+        let (result, wake) = {
             let mut shared = lock(&self.shared);
-            let result = shared.scroll(handle, now, dx, dy);
-            (result, shared.planner.is_touching())
+            let result = shared.scroll(handle, now, time, distance);
+            (result, shared.next_wake())
         };
-        if touching {
-            self.ensure_idle_task();
+        if wake.is_some() {
+            self.ensure_task();
         }
         result
     }
@@ -496,49 +462,56 @@ impl Touchpad {
     /// whether the next step would start a touch
     pub(crate) fn would_start(&self, now: Instant) -> bool {
         let mut shared = lock(&self.shared);
-        !shared.planner.is_touching() && shared.is_usable(now)
+        !shared.is_touching() && shared.surface.is_usable(now)
     }
 
-    /// End the touch now, before something else scrolls or when the session ends.
+    /// Scroll what has arrived but is not played out yet, before something that comes after it.
+    pub(crate) fn flush(&mut self) {
+        lock(&self.shared).flush(Instant::now());
+    }
+
+    /// Scroll the rest and end the touch, before something else scrolls or when the session ends.
     pub(crate) fn lift(&mut self) {
-        lock(&self.shared).lift();
+        lock(&self.shared).lift(Instant::now());
     }
 
-    /// End the touch if `handle` has it.
+    /// The same if the touch is that of `handle`.
     pub(crate) fn lift_handle(&mut self, handle: EmulationHandle) {
-        let mut shared = lock(&self.shared);
-        if shared.owner == Some(handle) {
-            shared.lift();
-        }
+        lock(&self.shared).lift_handle(handle, Instant::now());
     }
 
     /// Lift and stop the task; the device goes when this is dropped.
     pub(crate) fn terminate(&mut self) {
         self.lift();
-        if let Some(task) = self.idle_task.take() {
+        if let Some(task) = self.task.take() {
             task.abort();
         }
     }
 
-    /// One task for the whole touch, not one per step: it sleeps until the end of the touch
-    /// is due, and sleeps again if steps came in the meantime.
-    fn ensure_idle_task(&mut self) {
-        if self.idle_task.as_ref().is_some_and(|t| !t.is_finished()) {
+    /// One task for the whole touch, not one per step. It ends when nothing is left to do.
+    fn ensure_task(&mut self) {
+        if self.task.as_ref().is_some_and(|t| !t.is_finished()) {
+            self.scrolled.notify_one();
             return;
         }
         let shared = Arc::clone(&self.shared);
+        let scrolled = Arc::clone(&self.scrolled);
+        let timer = self.timer.get_or_insert_with(Timer::new).clone();
         let task = tokio::task::spawn_local(async move {
             loop {
-                let Some(deadline) = lock(&shared).planner.deadline() else {
-                    return;
-                };
-                tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;
-                if lock(&shared).finish_if_idle(Instant::now()) {
-                    return;
+                let wake = lock(&shared).next_wake();
+                match wake {
+                    Some(Wake::Tick(at)) => timer.sleep_until(at).await,
+                    Some(Wake::End(at)) => tokio::select! {
+                        _ = tokio::time::sleep_until(at.into()) => {}
+                        _ = scrolled.notified() => {}
+                    },
+                    None => return,
                 }
+                lock(&shared).advance(Instant::now());
             }
         });
-        self.idle_task = Some(task.abort_handle());
+        self.task = Some(task.abort_handle());
     }
 }
 
@@ -546,6 +519,6 @@ impl Drop for Touchpad {
     fn drop(&mut self) {
         self.terminate();
         // destroys the device
-        lock(&self.shared).device = None;
+        lock(&self.shared).surface.device = None;
     }
 }

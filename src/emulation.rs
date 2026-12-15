@@ -987,6 +987,30 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn scrolling_arrives_with_its_time_unless_the_peer_is_older() {
+        local(async {
+            let (local, mut remote, _) = connected(0).await;
+            let scroll = |time| {
+                Event::Pointer(PointerEvent::Axis {
+                    time,
+                    axis: 0,
+                    value: 3.,
+                })
+            };
+            // decided when entering: 1 rejects frames with times
+            for (version, received) in [(CAPABILITY[1], 1234), (1, 0)] {
+                local.connection.set_stream_version(version).await;
+                local.send(enter()).await.unwrap();
+                local.send(ProtoEvent::Input(scroll(1234))).await.unwrap();
+                assert_eq!(remote.inputs(1).await, [scroll(received)]);
+                local.send(ProtoEvent::Leave(0)).await.unwrap();
+                remote.removed().await;
+            }
+        })
+        .await
+    }
+
+    #[tokio::test]
     async fn typing_over_a_bad_link_loses_nothing() {
         local(async {
             let (mut local, mut remote, _) = connected(30).await;

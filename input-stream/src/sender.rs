@@ -1,5 +1,5 @@
-use crate::wire::{Acknowledgement, Discrete, Frame, Record, Totals};
-use input_event::Event;
+use crate::wire::{Acknowledgement, Discrete, Frame, Record, Totals, VERSION_WITH_TIMES};
+use input_event::{Event, PointerEvent};
 use lan_mouse_proto::Position;
 use std::{
     collections::VecDeque,
@@ -41,6 +41,8 @@ pub struct Sender {
     waiting_since: Option<Instant>,
     left: bool,
     failed: bool,
+    /// the peer understands the time of the scrolling
+    with_times: bool,
 }
 
 impl Sender {
@@ -62,9 +64,17 @@ impl Sender {
             waiting_since: None,
             left: false,
             failed: false,
+            with_times: false,
         };
         sender.discrete(Discrete::Enter(position));
         sender
+    }
+
+    /// The version the peer announced ([`crate::Message::Capability`]). Without it, only what
+    /// the first version understands is sent: it rejects frames with anything else.
+    pub fn for_version(mut self, version: u8) -> Self {
+        self.with_times = version >= VERSION_WITH_TIMES;
+        self
     }
 
     pub fn epoch(&self) -> u32 {
@@ -72,9 +82,14 @@ impl Sender {
     }
 
     /// Adds an input event. Ignored after [`Self::leave`].
-    pub fn push(&mut self, event: Event) {
+    pub fn push(&mut self, mut event: Event) {
         if self.left || self.failed {
             return;
+        }
+        if let Event::Pointer(PointerEvent::Axis { time, .. }) = &mut event {
+            if !self.with_times {
+                *time = 0;
+            }
         }
         let before = self.totals;
         if !self.totals.add(event) {

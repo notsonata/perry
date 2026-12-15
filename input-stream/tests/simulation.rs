@@ -1,7 +1,9 @@
 //! Sender and receiver over a simulated link. Every run is seeded and deterministic.
 
 use input_event::{BTN_LEFT, Event, KeyboardEvent, PointerEvent};
-use input_stream::{Acknowledgement, MAX_FRAME_SIZE, Message, Receiver, Sender, StreamEvent};
+use input_stream::{
+    Acknowledgement, CAPABILITY, MAX_FRAME_SIZE, Message, Receiver, Sender, StreamEvent,
+};
 use lan_mouse_proto::Position;
 use std::time::{Duration, Instant};
 
@@ -668,4 +670,132 @@ fn garbage_never_panics() {
             receiver = Receiver::default();
         }
     }
+}
+
+fn scroll_at(time: u32, axis: u8, value: f64) -> Event {
+    Event::Pointer(PointerEvent::Axis { time, axis, value })
+}
+
+/// a sender and a receiver that both know the time of the scrolling, after the first frame
+fn connected_with_times(now: Instant) -> (Sender, Receiver) {
+    let Some(Message::Capability(version)) = Message::decode(&CAPABILITY) else {
+        panic!("not a capability")
+    };
+    let mut sender = Sender::begin(1, Position::Left).for_version(version);
+    let mut receiver = Receiver::default();
+    let received = receiver.frame(&sender.frame(now).unwrap(), now).unwrap();
+    sender.acknowledged(received.acknowledgement.unwrap());
+    (sender, receiver)
+}
+
+fn inputs(receiver: &mut Receiver, frame: &[u8], now: Instant) -> Vec<Event> {
+    let received = receiver.frame(frame, now).expect("valid");
+    let input = |event| match event {
+        StreamEvent::Input(event) => event,
+        other => panic!("{other:?}"),
+    };
+    received.events.into_iter().map(input).collect()
+}
+
+#[test]
+fn the_time_of_the_scrolling_arrives_with_the_distance() {
+    let now = Instant::now();
+    let (mut sender, mut receiver) = connected_with_times(now);
+    sender.push(scroll_at(1000, 0, 2.));
+    sender.push(scroll_at(1000, 1, -1.));
+    let frame = sender.frame(now).unwrap();
+    let wanted = [scroll_at(1000, 0, 2.), scroll_at(1000, 1, -1.)];
+    assert_eq!(inputs(&mut receiver, &frame, now), wanted);
+
+    // a lost frame: the distance of both, up to the time of the last one
+    sender.push(scroll_at(1008, 0, 3.));
+    sender.frame(now).expect("lost");
+    sender.push(scroll_at(1017, 0, 4.));
+    let frame = sender.frame(now).unwrap();
+    assert_eq!(inputs(&mut receiver, &frame, now), [scroll_at(1017, 0, 7.)]);
+
+    // a click carries the time of the scrolling before it, and not of what follows
+    sender.push(scroll_at(1025, 0, 1.));
+    sender.push(button(1));
+    sender.push(scroll_at(1033, 0, 1.));
+    let frame = sender.frame(now).unwrap();
+    let wanted = [scroll_at(1025, 0, 1.), button(1), scroll_at(1033, 0, 1.)];
+    assert_eq!(inputs(&mut receiver, &frame, now), wanted);
+
+    // movement does not repeat it, and the clock wraps around
+    sender.push(motion(1., 1.));
+    let frame = sender.frame(now).unwrap();
+    assert_eq!(inputs(&mut receiver, &frame, now), [motion(1., 1.)]);
+    sender.push(scroll_at(u32::MAX, 0, 1.));
+    sender.push(button(0));
+    sender.push(scroll_at(3, 0, 1.));
+    let frame = sender.frame(now).unwrap();
+    let wanted = [scroll_at(u32::MAX, 0, 1.), button(0), scroll_at(3, 0, 1.)];
+    let events = inputs(&mut receiver, &frame, now);
+    assert_eq!(events[events.len() - 3..], wanted);
+}
+
+#[test]
+fn the_first_version_never_gets_a_time() {
+    let now = Instant::now();
+    let mut old = Sender::begin(1, Position::Left).for_version(1);
+    let mut unknown = Sender::begin(1, Position::Left);
+    let mut reference = Sender::begin(1, Position::Left).for_version(u8::MAX);
+    for (time, event) in [(5, 1.), (13, 2.), (21, -4.)] {
+        for sender in [&mut old, &mut unknown] {
+            sender.push(scroll_at(time, 0, event));
+            sender.push(button(1));
+        }
+        // the frames of version 1 are those without any time
+        reference.push(scroll_at(0, 0, event));
+        reference.push(button(1));
+        let frame = old.frame(now).unwrap();
+        assert_eq!(unknown.frame(now).unwrap(), frame);
+        assert_eq!(reference.frame(now).unwrap(), frame);
+    }
+    // and this is how they are received
+    old.push(scroll_at(29, 0, 8.));
+    let frame = old.frame(now).unwrap();
+    let mut receiver = Receiver::default();
+    let received = receiver.frame(&frame, now).unwrap();
+    assert!(matches!(
+        received.events.last(),
+        Some(StreamEvent::Input(Event::Pointer(PointerEvent::Axis { time: 0, value, .. }))) if *value == 8.
+    ));
+}
+
+#[test]
+fn announcements_of_all_versions_are_understood() {
+    assert_eq!(CAPABILITY, [0xF2, 2]);
+    assert_eq!(Message::decode(&[0xF2, 0]), None);
+    assert_eq!(Message::decode(&[0xF2]), None);
+    for version in [1, 2, 3, u8::MAX] {
+        assert_eq!(
+            Message::decode(&[0xF2, version]),
+            Some(Message::Capability(version))
+        );
+    }
+}
+
+#[test]
+fn frames_with_times_stay_below_the_size_limit() {
+    let now = Instant::now();
+    let (mut sender, mut receiver) = connected_with_times(now);
+    for i in 1..500 {
+        sender.push(motion(1., 1.));
+        sender.push(scroll_at(i, 0, 1.));
+        sender.push(scroll_at(i, 1, 1.));
+        sender.push(wheel(0, 1));
+        sender.push(wheel(1, 1));
+        sender.push(modifiers(i));
+    }
+    let mut events = 0;
+    while sender.next_deadline().is_some() || events == 0 {
+        let frame = sender.frame(now + MS * 10_000).expect("more");
+        assert!(frame.len() <= MAX_FRAME_SIZE);
+        let received = receiver.frame(&frame, now).unwrap();
+        events += received.events.len();
+        sender.acknowledged(received.acknowledgement.unwrap());
+    }
+    assert_eq!(events, 499 * 6);
 }

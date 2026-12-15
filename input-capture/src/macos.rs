@@ -17,6 +17,7 @@ use core_graphics::{
     },
     event_source::{CGEventSource, CGEventSourceStateID},
 };
+use foreign_types::ForeignType;
 use futures_core::Stream;
 use input_event::{
     BTN_BACK, BTN_FORWARD, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, Event, KeyboardEvent, PointerEvent,
@@ -371,16 +372,17 @@ fn get_events(
                     * ev.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_1);
                 let h = -sign
                     * ev.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_2);
+                let time = scroll_time(ev);
                 if v != 0 {
                     result.push(CaptureEvent::Input(Event::Pointer(PointerEvent::Axis {
-                        time: 0,
+                        time,
                         axis: 0, // Vertical
                         value: v as f64,
                     })));
                 }
                 if h != 0 {
                     result.push(CaptureEvent::Input(Event::Pointer(PointerEvent::Axis {
-                        time: 0,
+                        time,
                         axis: 1, // Horizontal
                         value: h as f64,
                     })));
@@ -414,6 +416,39 @@ fn get_events(
         _ => (),
     }
     Ok(())
+}
+
+/// When the scrolling happened, in ms since the start of this Mac. It may have waited in the
+/// event queue, so this is better than the time now.
+fn scroll_time(ev: &CGEvent) -> u32 {
+    // SAFETY: `ev` is a valid event for the call, the clocks take no pointers.
+    unsafe {
+        event_time(
+            CGEventGetTimestamp(ev.as_ptr().cast()),
+            mach_absolute_time(),
+            clock_gettime_nsec_np(libc::CLOCK_UPTIME_RAW),
+        )
+    }
+}
+
+/// An event that is older than this has no usable timestamp.
+const OLDEST_EVENT_NANOS: u64 = 1_000_000_000;
+
+/// `timestamp` in ms. It is documented as nanoseconds, but Macs with Apple chips have been seen
+/// to use the ticks of `mach_absolute_time`, 125/3 ns each. The two are so far apart that only
+/// the right one is close to the same clock's time now. 0 is left out: it means "unknown".
+fn event_time(timestamp: u64, now_ticks: u64, now_nanos: u64) -> u32 {
+    let nanos_per_tick = now_nanos as f64 / now_ticks.max(1) as f64;
+    let age_in_ticks = now_ticks
+        .checked_sub(timestamp)
+        .map(|ticks| (ticks as f64 * nanos_per_tick) as u64);
+    let age = [age_in_ticks, now_nanos.checked_sub(timestamp)]
+        .into_iter()
+        .flatten()
+        .filter(|&age| age < OLDEST_EVENT_NANOS)
+        .min()
+        .unwrap_or(0);
+    ((now_nanos.saturating_sub(age) / 1_000_000) as u32).max(1)
 }
 
 fn create_event_tap<'a>(
@@ -827,6 +862,9 @@ extern "C" {
         seconds: CFTimeInterval,
     );
     fn CGPreflightListenEventAccess() -> bool;
+    fn CGEventGetTimestamp(event: *mut c_void) -> u64;
+    fn mach_absolute_time() -> u64;
+    fn clock_gettime_nsec_np(clock: libc::clockid_t) -> u64;
     /// Re-enable an event tap that was disabled by a
     /// `kCGEventTapDisabledByTimeout` event. The Apple-documented
     /// recovery path: see Quartz Event Services Reference. The `tap`
@@ -895,5 +933,53 @@ bitflags! {
         const Mod3Mask = (1<<5);
         const Mod4Mask = (1<<6);
         const Mod5Mask = (1<<7);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MS: u64 = 1_000_000;
+
+    #[test]
+    fn event_times_are_read_in_either_unit() {
+        // an Apple chip: 125/3 ns per tick, up for 100 s; the event is 5 ms old
+        let (ticks, nanos) = (2_400_000_000, 100_000 * MS);
+        assert_eq!(event_time(nanos - 5 * MS, ticks, nanos), 99_995);
+        assert_eq!(event_time(ticks - 5 * 24_000, ticks, nanos), 99_995);
+        // Intel: both are the same
+        assert_eq!(event_time(nanos - 5 * MS, nanos, nanos), 99_995);
+    }
+
+    #[test]
+    fn event_times_that_make_no_sense_are_now() {
+        let (ticks, nanos) = (2_400_000_000, 100_000 * MS);
+        for timestamp in [0, 1, nanos + 1, nanos / 2, u64::MAX] {
+            assert_eq!(event_time(timestamp, ticks, nanos), 100_000, "{timestamp}");
+        }
+        assert_eq!(event_time(0, 0, 0), 1);
+    }
+
+    #[test]
+    fn event_times_wrap_around_without_becoming_unknown() {
+        let wrap = (1 << 32) * MS;
+        assert_eq!(event_time(wrap - MS, wrap, wrap), u32::MAX);
+        assert_eq!(event_time(wrap, wrap, wrap), 1);
+        assert_eq!(event_time(wrap + 7 * MS, wrap + 7 * MS, wrap + 7 * MS), 7);
+    }
+
+    #[test]
+    fn the_clocks_of_this_mac_agree() {
+        // SAFETY: the clocks take no pointers.
+        let (ticks, nanos) = unsafe {
+            (
+                mach_absolute_time(),
+                clock_gettime_nsec_np(libc::CLOCK_UPTIME_RAW),
+            )
+        };
+        let now = (nanos / MS) as u32;
+        assert!(event_time(ticks, ticks, nanos).abs_diff(now) <= 1);
+        assert!(event_time(nanos, ticks, nanos).abs_diff(now) <= 1);
     }
 }
