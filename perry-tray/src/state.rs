@@ -208,7 +208,9 @@ impl State {
             FrontendEvent::Controlling(controlling) => self.controlling = controlling,
             FrontendEvent::ClipboardStatus(status) => self.clipboard = Some(status),
             // for the settings window
-            FrontendEvent::Incoming(_) | FrontendEvent::PublicKeyFingerprint(_) => {}
+            FrontendEvent::Incoming(_)
+            | FrontendEvent::IncomingSynced { .. }
+            | FrontendEvent::PublicKeyFingerprint(_) => {}
             // the peer keeps retrying, so the same fingerprint arrives repeatedly
             FrontendEvent::ConnectionAttempt { fingerprint } => {
                 if !self.ignored.contains(&fingerprint) && !self.pending.contains(&fingerprint) {

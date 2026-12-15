@@ -19,6 +19,10 @@
 5. **The service owns the input settings.** `SetIncoming` changes `[incoming.default]`, applies it at once and saves it. A device with a section of its own in the config file keeps it; the window only edits the default.
 6. **Stopped means stopped.** If the user stops the service, it stays stopped, also after Perry is started again. A service that Perry did not start can be used but not stopped or restarted.
 7. **Logs:** the service and the app write to one file each, which are rotated. "Detailed logs" raises the service's level to `debug`. Keys and clipboard content are not logged at any level Perry sets.
+8. **Sync settings** (added 2026-12-16). "Sync settings…" on the page Mouse & keyboard replaces `[incoming.default]` on the devices the user checks by the one of this computer, after showing what it contains. Nothing else is synced, and sections for single devices stay as they are there.
+   - It travels over the connection that carries the input, in either direction, as one small datagram that is repeated until it is confirmed (`src/settings_sync/`). Devices announce support along with the pings; one that does not is never sent any settings, because older versions end the connection on long datagrams. The window then asks to update Perry there.
+   - The receiver applies a request once, and confirms it after the settings are saved. It refuses devices that are not allowed at that moment and values that are out of range. It does not ask its user: an allowed device can control the computer anyway.
+   - A device that is switched off in Perry cannot be chosen. Connecting to it would also start to share the clipboard with it.
 
 ## Consequences
 

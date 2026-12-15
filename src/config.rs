@@ -1105,14 +1105,14 @@ fn temp_path(target: &Path) -> PathBuf {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// temp directory removed on drop
-    struct TempDir(PathBuf);
+    pub(crate) struct TempDir(PathBuf);
 
     impl TempDir {
-        fn new(name: &str) -> Self {
+        pub(crate) fn new(name: &str) -> Self {
             let dir = env::temp_dir().join(format!("perry-config-{name}-{}", std::process::id()));
             let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(&dir).unwrap();
@@ -1139,7 +1139,7 @@ mod tests {
     }
 
     /// a config read from `<dir>/config.toml`, which starts out as `text`
-    fn config_with(dir: &TempDir, text: impl AsRef<[u8]>) -> Config {
+    pub(crate) fn config_with(dir: &TempDir, text: impl AsRef<[u8]>) -> Config {
         fs::write(dir.path("config.toml"), text).unwrap();
         let args = Args::parse_from([
             "perry-test",

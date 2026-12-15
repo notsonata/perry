@@ -3,13 +3,13 @@
 use std::{collections::BTreeSet, time::Instant};
 
 use eframe::egui::{
-    Align, Context, Frame, Id, Key, Label, Layout, Modal, Rect, Response, RichText, Sense, Stroke,
-    StrokeKind, TextEdit, Ui, pos2, vec2,
+    Align, Color32, Context, Frame, Id, Key, Label, Layout, Modal, Rect, Response, RichText, Sense,
+    Stroke, StrokeKind, TextEdit, Ui, pos2, vec2,
 };
 use lan_mouse_ipc::{ClientHandle, FrontendRequest, Position};
 use perry_tray::state::short_fingerprint;
 
-use super::{View, set_focus, title};
+use super::{View, set_focus, sync::SyncDialog, title};
 use crate::window::{
     address::Address,
     model::{Connection, Device, Effect, Identity, Os, two_lines},
@@ -20,12 +20,12 @@ use crate::window::{
 /// is only about the device while it still looks like this.
 #[derive(Clone)]
 pub struct Target {
-    handle: ClientHandle,
-    identity: Identity,
+    pub handle: ClientHandle,
+    pub identity: Identity,
 }
 
 impl Target {
-    fn new(handle: ClientHandle, device: &Device) -> Self {
+    pub fn new(handle: ClientHandle, device: &Device) -> Self {
         let identity = device.identity();
         Self { handle, identity }
     }
@@ -49,10 +49,11 @@ pub enum Dialog {
         fingerprint: String,
         name: String,
     },
+    Sync(SyncDialog),
 }
 
 /// what to do with a dialog after it was drawn
-enum Next {
+pub enum Next {
     Stay,
     Close,
     Confirm,
@@ -247,15 +248,7 @@ impl View {
     }
 
     fn device(&mut self, ui: &mut Ui, handle: ClientHandle, device: &Device) {
-        let p = palette(ui);
-        let (status, colour) = match device.connection() {
-            Connection::Off => ("Off", None),
-            Connection::LookingUp => ("Looking for it…", None),
-            Connection::AddressNotFound => ("Not found on the network", Some(p.warn)),
-            Connection::NotConnected => ("Not connected", None),
-            Connection::Connecting => ("Connecting…", None),
-            Connection::Connected => ("Connected", Some(p.good)),
-        };
+        let (status, colour) = status(ui, device);
         let name = device.name();
         let position = device.config.pos;
         let place = format!("{} {}", side(position), self.model.os.computer());
@@ -437,6 +430,11 @@ impl View {
         if self.model.ready().is_none() || about.is_some_and(|t| !same(t)) {
             self.dialog = None;
         }
+        if let Some(Dialog::Sync(dialog)) = &mut self.dialog {
+            if !dialog.update(&self.model) {
+                self.dialog = None;
+            }
+        }
         let Some(mut dialog) = self.dialog.take() else {
             return;
         };
@@ -463,8 +461,14 @@ impl View {
                     "It can no longer control this computer, and nothing is sent to it any \
                      more. If it tries to connect, you are asked again.",
                 ),
+                Dialog::Sync(dialog) => dialog.show(ui, &self.model),
             }
         });
+        // it is centred by the size it had in the last frame
+        let size = modal.response.rect.size();
+        if std::mem::replace(&mut self.dialog_size, size) != size {
+            ctx.request_repaint();
+        }
         match modal.inner {
             Next::Confirm => {
                 if !self.confirmed(&mut dialog) {
@@ -510,6 +514,10 @@ impl View {
             Dialog::Disallow { fingerprint, .. } => {
                 let request = FrontendRequest::RemoveAuthorizedKey(fingerprint.clone());
                 self.out.push(Effect::Service(request));
+            }
+            Dialog::Sync(dialog) => {
+                dialog.apply(&mut self.model, &mut self.out);
+                return false;
             }
         }
         true
@@ -572,6 +580,19 @@ impl View {
     }
 }
 
+/// whether it is connected, and the colour if that matters
+pub fn status(ui: &Ui, device: &Device) -> (&'static str, Option<Color32>) {
+    let p = palette(ui);
+    match device.connection() {
+        Connection::Off => ("Off", None),
+        Connection::LookingUp => ("Looking for it…", None),
+        Connection::AddressNotFound => ("Not found on the network", Some(p.warn)),
+        Connection::NotConnected => ("Not connected", None),
+        Connection::Connecting => ("Connecting…", None),
+        Connection::Connected => ("Connected", Some(p.good)),
+    }
+}
+
 /// a fingerprint
 fn code(ui: &mut Ui, text: &str) {
     let text = RichText::new(text).font(theme::mono(12.));
@@ -582,7 +603,7 @@ fn picker_size(scale: f32) -> eframe::egui::Vec2 {
     vec2(26. + 2. * 23., 17. + 2. * 15.) * scale
 }
 
-fn dialog_title(ui: &mut Ui, text: &str) {
+pub fn dialog_title(ui: &mut Ui, text: &str) {
     let text = RichText::new(text).font(theme::semibold(15.5));
     ui.add(Label::new(text).wrap());
     ui.add_space(4.);

@@ -343,6 +343,7 @@ impl ListenTask {
                                 // input. Peers that don't know this message ignore it.
                                 self.listener.reply_raw(addr, &CAPABILITY).await;
                                 self.listener.announce_clipboard(addr).await;
+                                self.listener.announce_settings(addr).await;
                                 self.listener.reply(addr, ProtoEvent::Pong(self.emulation_proxy.emulation_active.get())).await
                             }
                             // Peer's version handshake. Echo our own
@@ -820,6 +821,7 @@ pub(crate) mod tests {
     use crate::connect::tests::{
         Local, Lose, certificate, enter, key, keys, local, lossy_relay, relay_to, until,
     };
+    use crate::settings_sync::SettingsSync;
     use input_event::{BTN_FORWARD, BTN_LEFT};
     use std::net::UdpSocket;
     use tokio::time::timeout;
@@ -848,12 +850,22 @@ pub(crate) mod tests {
             keys: crate::crypto::AuthorizedKeys,
             clipboard: Clipboard,
         ) -> Self {
+            let (settings, _) = SettingsSync::new(keys.clone());
+            Self::start_syncing(cert, keys, clipboard, settings).await
+        }
+
+        pub(crate) async fn start_syncing(
+            cert: webrtc_dtls::crypto::Certificate,
+            keys: crate::crypto::AuthorizedKeys,
+            clipboard: Clipboard,
+            settings: SettingsSync,
+        ) -> Self {
             // the listener does not reveal which port it got, so find a free one
             let port = {
                 let socket = UdpSocket::bind("127.0.0.1:0").expect("bind");
                 socket.local_addr().expect("addr").port()
             };
-            let listener = LanMouseListener::new(port, cert, keys.clone(), clipboard)
+            let listener = LanMouseListener::new(port, cert, keys.clone(), clipboard, settings)
                 .await
                 .expect("listen");
             let (proxy_tx, emulated) = channel();

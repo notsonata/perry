@@ -3,9 +3,10 @@ use crate::clipboard::{Clipboard, ClipboardConnection};
 use crate::config::local_commit;
 use crate::crypto::{self, AuthorizedKeys};
 use crate::listen::decode_event;
+use crate::settings_sync::{self, SettingsConnection, SettingsSync};
 use input_event::Event;
 use input_stream::{Acknowledgement, CAPABILITY, Message, RECEIVE_BUFFER_SIZE};
-use lan_mouse_ipc::{ClientHandle, DEFAULT_PORT};
+use lan_mouse_ipc::{ClientConfig, ClientHandle, ClientState, DEFAULT_PORT};
 use lan_mouse_proto::{MAX_EVENT_SIZE, Position, ProtoEvent};
 use local_channel::mpsc::{Receiver, Sender, channel};
 use std::{
@@ -460,17 +461,49 @@ async fn connect_any(
     }
 }
 
-pub(crate) struct LanMouseConnection {
+/// Opens connections in the background: when there is input to send, and for
+/// [`SettingsSync`].
+#[derive(Clone)]
+pub(crate) struct Connector {
     cert: Certificate,
     client_manager: ClientManager,
     auth: PeerAuth,
     conns: Conns,
     connecting: Rc<Mutex<HashSet<ClientHandle>>>,
-    recv_rx: Receiver<(ClientHandle, ProtoEvent)>,
     recv_tx: Sender<(ClientHandle, ProtoEvent)>,
     ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
     streams: Streams,
     clipboard: Clipboard,
+    settings: SettingsSync,
+}
+
+impl Connector {
+    pub(crate) fn client(&self, handle: ClientHandle) -> Option<(ClientConfig, ClientState)> {
+        self.client_manager.get_state(handle)
+    }
+
+    /// Does nothing if there is a connection, or an attempt is under way or has just failed.
+    pub(crate) async fn connect(&self, handle: ClientHandle) {
+        if let Some(addr) = self.client_manager.active_addr(handle) {
+            if self.conns.lock().await.contains_key(&addr) {
+                return;
+            }
+        }
+        let mut connecting = self.connecting.lock().await;
+        if !connecting.contains(&handle) && !self.auth.must_wait(handle) {
+            connecting.insert(handle);
+            spawn_local(connect_to_handle(self.clone(), handle));
+        }
+    }
+}
+
+pub(crate) struct LanMouseConnection {
+    client_manager: ClientManager,
+    auth: PeerAuth,
+    conns: Conns,
+    recv_rx: Receiver<(ClientHandle, ProtoEvent)>,
+    streams: Streams,
+    connector: Connector,
     /// runs [`send_streams`] as long as this exists
     _stream_task: JoinSet<()>,
 }
@@ -483,6 +516,7 @@ impl LanMouseConnection {
         authorized_keys: AuthorizedKeys,
         refused_tx: Sender<String>,
         clipboard: Clipboard,
+        settings: SettingsSync,
     ) -> Self {
         let (recv_tx, recv_rx) = channel();
         let auth = PeerAuth {
@@ -495,19 +529,31 @@ impl LanMouseConnection {
         let streams = Streams::new(recv_tx.clone());
         let mut stream_task = JoinSet::new();
         stream_task.spawn_local(send_streams(streams.clone(), auth.clone()));
-        Self {
+        let connector = Connector {
             cert,
+            client_manager: client_manager.clone(),
+            auth: auth.clone(),
+            conns: conns.clone(),
+            connecting: Default::default(),
+            recv_tx,
+            ping_response: Default::default(),
+            streams: streams.clone(),
+            clipboard,
+            settings,
+        };
+        Self {
             client_manager,
             auth,
             conns,
-            connecting: Default::default(),
             recv_rx,
-            recv_tx,
-            ping_response: Default::default(),
             streams,
-            clipboard,
+            connector,
             _stream_task: stream_task,
         }
+    }
+
+    pub(crate) fn connector(&self) -> Connector {
+        self.connector.clone()
     }
 
     /// Whether `handle` is being controlled over an input stream, so that input may be
@@ -642,41 +688,27 @@ impl LanMouseConnection {
         // a stream does not survive its connection
         self.streams.remove(handle);
 
-        // check if we are already trying to connect
-        let mut connecting = self.connecting.lock().await;
-        if !connecting.contains(&handle) && !self.auth.must_wait(handle) {
-            connecting.insert(handle);
-            // connect in the background
-            spawn_local(connect_to_handle(
-                self.client_manager.clone(),
-                self.cert.clone(),
-                self.auth.clone(),
-                handle,
-                self.conns.clone(),
-                self.connecting.clone(),
-                self.recv_tx.clone(),
-                self.ping_response.clone(),
-                self.streams.clone(),
-                self.clipboard.clone(),
-            ));
-        }
+        self.connector.connect(handle).await;
         Err(LanMouseConnectionError::NotConnected)
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn connect_to_handle(
-    client_manager: ClientManager,
-    cert: Certificate,
-    auth: PeerAuth,
+    connector: Connector,
     handle: ClientHandle,
-    conns: Conns,
-    connecting: Rc<Mutex<HashSet<ClientHandle>>>,
-    tx: Sender<(ClientHandle, ProtoEvent)>,
-    ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
-    streams: Streams,
-    clipboard: Clipboard,
 ) -> Result<(), LanMouseConnectionError> {
+    let Connector {
+        cert,
+        client_manager,
+        auth,
+        conns,
+        connecting,
+        recv_tx: tx,
+        ping_response,
+        streams,
+        clipboard,
+        settings,
+    } = connector;
     log::info!("client {handle} connecting ...");
     // sending did not work, figure out active conn.
     if let Some(addrs) = client_manager.get_ips(handle) {
@@ -713,6 +745,8 @@ async fn connect_to_handle(
         }
 
         let clipboard_conn = clipboard.opened(peer.conn.clone(), peer.fingerprint.clone());
+        let settings_conn =
+            settings.opened(peer.conn.clone(), addr, true, peer.fingerprint.clone());
 
         // poll connection for active
         spawn_local(ping_pong(
@@ -734,6 +768,7 @@ async fn connect_to_handle(
             ping_response.clone(),
             streams,
             clipboard_conn,
+            settings_conn,
         ));
         return Ok(());
     }
@@ -764,6 +799,7 @@ async fn ping_pong(
             if let Some(announcement) = clipboard.announcement() {
                 let _ = peer.conn.send(&announcement).await;
             }
+            let _ = peer.conn.send(&settings_sync::ANNOUNCEMENT).await;
             if let Err(e) = peer.conn.send(&buf[..len]).await {
                 log::warn!("{addr}: send error `{e}`, closing connection");
                 peer.close().await;
@@ -793,6 +829,7 @@ async fn receive_loop(
     ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
     streams: Streams,
     clipboard: ClipboardConnection,
+    settings: SettingsConnection,
 ) {
     let conn = &peer.conn;
     let mut buf = [0u8; RECEIVE_BUFFER_SIZE];
@@ -805,7 +842,7 @@ async fn receive_loop(
             log::warn!("recv error");
             break;
         };
-        if clipboard.received(&buf[..len]) {
+        if clipboard.received(&buf[..len]) || settings.received(&buf[..len]) {
             continue;
         }
         match Message::decode(&buf[..len]) {
@@ -1103,7 +1140,7 @@ pub(crate) mod tests {
     /// the local machine with `peer` as its only client
     pub(crate) struct Local {
         pub(crate) connection: LanMouseConnection,
-        client_manager: ClientManager,
+        pub(crate) client_manager: ClientManager,
         pub(crate) handle: ClientHandle,
         refused: Receiver<String>,
         pub(crate) authorized_keys: AuthorizedKeys,
@@ -1128,6 +1165,17 @@ pub(crate) mod tests {
             peer: SocketAddr,
             clipboard: Clipboard,
         ) -> Self {
+            let (settings, _) = SettingsSync::new(authorized_keys.clone());
+            Self::syncing(cert, authorized_keys, peer, clipboard, settings)
+        }
+
+        pub(crate) fn syncing(
+            cert: Certificate,
+            authorized_keys: AuthorizedKeys,
+            peer: SocketAddr,
+            clipboard: Clipboard,
+            settings: SettingsSync,
+        ) -> Self {
             let client_manager = ClientManager::default();
             let handle = client_manager.add_client();
             client_manager.set_fix_ips(handle, vec![peer.ip()]);
@@ -1139,6 +1187,7 @@ pub(crate) mod tests {
                 authorized_keys.clone(),
                 refused_tx,
                 clipboard,
+                settings,
             );
             Self {
                 authorized_keys,
@@ -1165,7 +1214,7 @@ pub(crate) mod tests {
         /// trigger a connection attempt and wait until it failed
         async fn attempt(&self) {
             assert!(self.send(enter()).await.is_err());
-            until(async || self.connection.connecting.lock().await.is_empty()).await;
+            until(async || self.connection.connector.connecting.lock().await.is_empty()).await;
             assert!(self.client_manager.active_addr(self.handle).is_none());
         }
 

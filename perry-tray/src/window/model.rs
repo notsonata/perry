@@ -2,12 +2,12 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use lan_mouse_ipc::{
     ClientConfig, ClientHandle, ClientState, ClipboardStatus, FrontendEvent, FrontendRequest,
-    IncomingSettings, Position,
+    IncomingSettings, Position, SyncResult,
 };
 use perry_tray::{
     control::{Page, Service, Status, ToApp, ToWindow, Trouble},
@@ -51,6 +51,8 @@ pub struct Remote {
     pub fingerprint: Option<String>,
     pub clipboard: Option<ClipboardStatus>,
     pub input: InputSettings,
+    /// what became of each [`Model::sync`], `None` until the service has said it
+    syncs: BTreeMap<(u64, ClientHandle), Option<SyncResult>>,
 }
 
 #[derive(Clone, Debug)]
@@ -237,6 +239,12 @@ impl Model {
             FrontendEvent::PublicKeyFingerprint(fp) => remote.fingerprint = Some(fp),
             FrontendEvent::ClipboardStatus(status) => remote.clipboard = Some(status),
             FrontendEvent::Incoming(settings) => remote.input.received(settings, now),
+            FrontendEvent::IncomingSynced { id, client, result } => {
+                // others may sync as well
+                if let Some(waiting) = remote.syncs.get_mut(&(id, client)) {
+                    *waiting = Some(result);
+                }
+            }
             FrontendEvent::Error(error) => {
                 remote.input.refused();
                 self.notice = Some(error);
@@ -277,12 +285,34 @@ impl Model {
         ordered
     }
 
-    /// what must not get lost when the window closes
+    /// what was edited and not sent yet, which must not get lost when the window closes
     pub fn closing(&mut self, now: Instant, out: &mut Vec<Effect>) {
         let remote = self.remote.as_mut();
         if let Some(settings) = remote.and_then(|r| r.input.take_unsent(now)) {
             out.push(Effect::Service(FrontendRequest::SetIncoming(settings)));
         }
+    }
+
+    /// Have these devices use the input settings of this computer, also what was edited a
+    /// moment ago. Returns the number to ask [`Self::synced`] with.
+    pub fn sync(&mut self, clients: Vec<ClientHandle>, now: Instant, out: &mut Vec<Effect>) -> u64 {
+        // different from those of other frontends
+        let id = SystemTime::now().duration_since(UNIX_EPOCH);
+        let id = id.map_or(0, |d| d.as_nanos() as u64);
+        self.closing(now, out);
+        if let Some(remote) = &mut self.remote {
+            let waiting = clients.iter().map(|client| ((id, *client), None));
+            remote.syncs.extend(waiting);
+        }
+        let request = FrontendRequest::SyncIncoming { id, clients };
+        out.push(Effect::Service(request));
+        id
+    }
+
+    /// `None` if the connection it was asked over is gone, and so will be the answer;
+    /// `Some(None)` while it is not answered.
+    pub fn synced(&self, id: u64, client: ClientHandle) -> Option<Option<SyncResult>> {
+        self.remote.as_ref()?.syncs.get(&(id, client)).copied()
     }
 
     pub fn service(&self) -> Option<&Service> {

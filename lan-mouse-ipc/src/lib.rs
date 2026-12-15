@@ -232,6 +232,24 @@ pub enum FrontendEvent {
     ClipboardStatus(ClipboardStatus),
     /// how input from devices without settings of their own is treated here
     Incoming(IncomingSettings),
+    /// what became of a [`FrontendRequest::SyncIncoming`], once for each of its clients
+    IncomingSynced {
+        id: u64,
+        client: ClientHandle,
+        result: SyncResult,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SyncResult {
+    /// the client uses the settings and has saved them
+    Applied,
+    /// also if it is switched off here, or was changed meanwhile
+    NotReachable,
+    /// it runs a version that cannot receive settings
+    TooOld,
+    /// it does not allow this device, or could not use or save the settings
+    Refused,
 }
 
 /// How input from other devices is treated on this computer: `[incoming.default]`.
@@ -313,6 +331,9 @@ pub enum FrontendRequest {
     ShareClipboard(bool),
     /// change `[incoming.default]`; values out of range are refused with an `Error`
     SetIncoming(IncomingSettings),
+    /// Replace `[incoming.default]` of these clients by the one of this computer. `id` is
+    /// chosen by the frontend and comes back with each [`FrontendEvent::IncomingSynced`].
+    SyncIncoming { id: u64, clients: Vec<ClientHandle> },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]

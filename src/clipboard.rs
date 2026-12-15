@@ -493,7 +493,7 @@ pub(crate) mod tests {
             assert_eq!(peer.attempts.borrow().len(), 1);
             let unknown = peer.unknown.borrow();
             assert!(unknown.iter().any(|d| d[0] == 0xFA));
-            assert!(unknown.iter().all(|d| [0xF2, 0xFA].contains(&d[0])));
+            assert!(unknown.iter().all(|d| [0xF2, 0xFA, 0xFD].contains(&d[0])));
             assert!(peer.received(ProtoEvent::Ping));
         })
         .await

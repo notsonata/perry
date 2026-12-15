@@ -3,16 +3,17 @@ use crate::{
     client::ClientManager,
     clipboard::Clipboard,
     config::{Config, ConfigClient, Reload},
-    connect::LanMouseConnection,
+    connect::{Connector, LanMouseConnection},
     crypto,
     dns::{DnsEvent, DnsResolver},
     emulation::{Emulation, EmulationEvent},
     listen::{LanMouseListener, ListenerCreationError},
+    settings_sync::{Received, SettingsSync, SyncEvent},
 };
 use futures::StreamExt;
 use lan_mouse_ipc::{
-    AsyncFrontendListener, ClientHandle, FrontendEvent, FrontendRequest, IpcError,
-    IpcListenerCreationError, Position, Status,
+    AsyncFrontendListener, ClientHandle, FrontendEvent, FrontendRequest, IncomingSettings,
+    IpcError, IpcListenerCreationError, Position, Status,
 };
 use local_channel::mpsc::{Receiver, channel};
 use log;
@@ -75,6 +76,10 @@ pub struct Service {
     refused_peers: Receiver<String>,
     /// shares clipboard text with the peers
     clipboard: Clipboard,
+    /// gives the peers the input settings of this computer, and takes theirs
+    settings_sync: SettingsSync,
+    sync_events: Receiver<SyncEvent>,
+    connector: Connector,
 }
 
 #[derive(Debug)]
@@ -104,12 +109,14 @@ impl Service {
             config.clipboard(),
             clipboard_sync::system(),
         );
+        let (settings_sync, sync_events) = SettingsSync::new(authorized_keys.clone());
         // listener + connection
         let listener = LanMouseListener::new(
             config.port(),
             cert.clone(),
             authorized_keys.clone(),
             clipboard.clone(),
+            settings_sync.clone(),
         )
         .await?;
         let (refused_tx, refused_peers) = channel();
@@ -119,7 +126,9 @@ impl Service {
             authorized_keys.clone(),
             refused_tx,
             clipboard.clone(),
+            settings_sync.clone(),
         );
+        let connector = conn.connector();
 
         // input capture + emulation
         let capture_backend = config.capture_backend().map(|b| b.into());
@@ -151,6 +160,9 @@ impl Service {
             next_trigger_handle: 0,
             refused_peers,
             clipboard,
+            settings_sync,
+            sync_events,
+            connector,
         };
         Ok(service)
     }
@@ -182,6 +194,7 @@ impl Service {
                 Some(fingerprint) = self.refused_peers.recv() => {
                     self.notify_frontend(FrontendEvent::ConnectionAttempt { fingerprint });
                 }
+                Some(event) = self.sync_events.recv() => self.handle_sync_event(event),
                 _ = self.clipboard.status_changed() => self.notify_clipboard(),
                 reload = self.config.changed() => match reload {
                     Ok(Reload::Changed) => self.handle_config_change(),
@@ -259,7 +272,9 @@ impl Service {
             FrontendRequest::UpdateLeaveHook(handle, leave_hook) => {
                 self.update_leave_hook(handle, leave_hook)
             }
-            FrontendRequest::SaveConfiguration => self.save_config(),
+            FrontendRequest::SaveConfiguration => {
+                self.save_config();
+            }
             FrontendRequest::ShareClipboard(enabled) => {
                 self.config.set_clipboard(enabled);
                 self.clipboard.set_enabled(enabled);
@@ -275,10 +290,59 @@ impl Service {
                 }
                 self.notify_incoming();
             }
+            FrontendRequest::SyncIncoming { id, clients } => {
+                let settings = self.config.incoming_default();
+                for client in clients {
+                    // the same that activating it does, in case that failed
+                    let state = self.client_manager.get_state(client);
+                    if state.is_some_and(|(_, s)| s.active && s.ips.is_empty()) {
+                        self.resolve(client);
+                    }
+                    let connector = self.connector.clone();
+                    (self.settings_sync).send(id, client, settings.clone(), connector);
+                }
+            }
         }
     }
 
-    fn save_config(&mut self) {
+    fn handle_sync_event(&mut self, event: SyncEvent) {
+        match event {
+            SyncEvent::Received(received) => {
+                let applied = self.receive_incoming(&received);
+                self.settings_sync.answer(received, applied);
+            }
+            SyncEvent::Sent { id, client, result } => {
+                self.notify_frontend(FrontendEvent::IncomingSynced { id, client, result });
+            }
+        }
+    }
+
+    /// Like [`FrontendRequest::SetIncoming`], but if the settings cannot be saved, nothing
+    /// changes. Returns whether they are in use.
+    fn receive_incoming(&mut self, received: &Received) -> bool {
+        let device = received.device();
+        let before = self.config.incoming_default();
+        let set = |config: &mut Config, settings: &IncomingSettings| {
+            config.set_incoming_default(settings.clone())
+        };
+        if let Err(e) = set(&mut self.config, &received.settings) {
+            log::warn!("refusing settings from {device}: {e}");
+            return false;
+        }
+        let saved = self.save_config();
+        if saved {
+            log::info!("received mouse and keyboard settings from {device}");
+            self.emulation.set_incoming(self.config.incoming());
+        } else {
+            log::warn!("refusing settings from {device}: they cannot be saved");
+            set(&mut self.config, &before).expect("they were in use");
+        }
+        self.notify_incoming();
+        saved
+    }
+
+    /// Returns whether it was saved.
+    fn save_config(&mut self) -> bool {
         let clients = self.client_manager.clients();
         let clients = clients
             .into_iter()
@@ -295,16 +359,16 @@ impl Service {
         self.config.set_clients(clients);
         let authorized_keys = self.authorized_keys.read().expect("lock").clone();
         self.config.set_authorized_keys(authorized_keys);
-        let problem = match self.config.write_back() {
-            Ok(replaced) => replaced,
-            Err(e) => {
-                log::warn!("failed to write config: {e}");
-                Some(format!("The settings could not be saved: {e}"))
-            }
-        };
+        let written = self.config.write_back();
+        let saved = written.is_ok();
+        let problem = written.unwrap_or_else(|e| {
+            log::warn!("failed to write config: {e}");
+            Some(format!("The settings could not be saved: {e}"))
+        });
         if let Some(problem) = problem {
             self.notify_frontend(FrontendEvent::Error(problem));
         }
+        saved
     }
 
     fn handle_config_change(&mut self) {

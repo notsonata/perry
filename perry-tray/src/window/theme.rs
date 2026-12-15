@@ -321,6 +321,61 @@ pub fn field(ui: &mut Ui, field: TextEdit) -> Response {
     .inner
 }
 
+/// A line of a group with a check box, a name and a note below it. All of it can be
+/// clicked, if it is `enabled`; the note can always be read. Shows `on`; the caller
+/// changes it.
+pub fn check_row(
+    ui: &mut Ui,
+    (enabled, on): (bool, bool),
+    title: &str,
+    note: &str,
+    note_colour: Option<Color32>,
+) -> Response {
+    const BOX: f32 = 16.;
+    const INDENT: f32 = BOX + 10.;
+    const MARGIN: f32 = 7.;
+    let p = palette(ui);
+    let width = ui.available_width() - 2. * ROW_PADDING.x - INDENT;
+    let title_galley = layout(ui, title, TextStyle::Body.resolve(ui.style()), width);
+    let note_galley = layout(ui, note, TextStyle::Small.resolve(ui.style()), width);
+    let title_height = title_galley.size().y;
+    let height = title_height + 1. + note_galley.size().y + 2. * MARGIN;
+    let size = vec2(ui.available_width(), height);
+
+    let show = |ui: &mut Ui| {
+        let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+        response.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, enabled, on, title));
+        let left_top = rect.left_top() + vec2(ROW_PADDING.x, MARGIN);
+        let centre = left_top + vec2(BOX / 2., title_height / 2.);
+        let square = Rect::from_center_size(centre, Vec2::splat(BOX));
+        let (fill, line) = match (on, response.hovered()) {
+            (true, false) => (p.accent, p.accent),
+            (true, true) => (p.accent_hover, p.accent_hover),
+            (false, false) => (p.control, p.control_line),
+            (false, true) => (p.control_hover, p.control_line),
+        };
+        let stroke = Stroke::new(1., line);
+        let painter = ui.painter();
+        painter.rect(square, 4., fill, stroke, StrokeKind::Inside);
+        if on {
+            let points = [vec2(-3.8, 0.2), vec2(-1.2, 2.9), vec2(3.8, -3.)];
+            let points = points.map(|v| centre + v).to_vec();
+            painter.line(points, Stroke::new(1.8, Color32::WHITE));
+        }
+        painter.galley(left_top + vec2(INDENT, 0.), title_galley, p.text);
+        focus_ring(ui, &response, square, 4.);
+        response
+    };
+    let response = ui.add_enabled_ui(enabled, show).inner;
+
+    let at = response.rect.left_top() + vec2(ROW_PADDING.x + INDENT, MARGIN + title_height + 1.);
+    let below = Rect::from_min_size(at, note_galley.size());
+    let mut ui = ui.new_child(UiBuilder::new().id_salt(title).max_rect(below));
+    ui.visuals_mut().override_text_color = Some(note_colour.unwrap_or(p.weak));
+    ui.add(Label::new(note_galley));
+    response
+}
+
 pub const TOGGLE: Vec2 = vec2(38., 22.);
 
 /// Shows `on`; the caller changes it when it is clicked.

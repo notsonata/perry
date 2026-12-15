@@ -24,6 +24,7 @@ use webrtc_util::{Conn, Error, conn::Listener};
 
 use crate::clipboard::{Clipboard, ClipboardConnection};
 use crate::crypto::{self, AuthorizedKeys};
+use crate::settings_sync::{self, SettingsConnection, SettingsSync};
 
 #[derive(Error, Debug)]
 pub enum ListenerCreationError {
@@ -90,6 +91,7 @@ impl LanMouseListener {
         cert: Certificate,
         authorized_keys: AuthorizedKeys,
         clipboard: Clipboard,
+        settings: SettingsSync,
     ) -> Result<Self, ListenerCreationError> {
         let (listen_tx, listen_rx) = channel();
         let (request_port_change, mut request_port_change_rx) = channel();
@@ -133,8 +135,9 @@ impl LanMouseListener {
                                 let cert = certs.first().expect("cert");
                                 let fingerprint = crypto::generate_fingerprint(cert);
                                 let clipboard_conn = clipboard.opened(conn.clone(), fingerprint.clone());
+                                let settings_conn = settings.opened(conn.clone(), addr, false, fingerprint.clone());
                                 listen_tx.send(ListenEvent::Accept { addr, fingerprint }).expect("channel closed");
-                                spawn_local(read_loop(conns_clone.clone(), addr, conn, listen_tx.clone(), clipboard_conn));
+                                spawn_local(read_loop(conns_clone.clone(), addr, conn, listen_tx.clone(), clipboard_conn, settings_conn));
                             },
                             Err(e) => {
                                 if let Error::Std(ref e) = e {
@@ -235,6 +238,11 @@ impl LanMouseListener {
         }
     }
 
+    /// tell the peer that it may send settings
+    pub(crate) async fn announce_settings(&self, addr: SocketAddr) {
+        self.reply_raw(addr, &settings_sync::ANNOUNCEMENT).await;
+    }
+
     /// send a datagram that is not a [`ProtoEvent`]
     pub(crate) async fn reply_raw(&self, addr: SocketAddr, datagram: &[u8]) {
         let conns = self.conns.lock().await;
@@ -290,11 +298,12 @@ async fn read_loop(
     conn: ArcConn,
     dtls_tx: Sender<ListenEvent>,
     clipboard: ClipboardConnection,
+    settings: SettingsConnection,
 ) -> Result<(), Error> {
     let mut b = [0u8; RECEIVE_BUFFER_SIZE];
 
     while let Ok(len) = conn.recv(&mut b).await {
-        if clipboard.received(&b[..len]) {
+        if clipboard.received(&b[..len]) || settings.received(&b[..len]) {
             continue;
         }
         match Message::decode(&b[..len]) {

@@ -304,7 +304,9 @@ fn build_ui(app: &Application) {
                     FrontendEvent::CaptureStatus(s) => window.set_capture(s.into()),
                     FrontendEvent::EmulationStatus(s) => window.set_emulation(s.into()),
                     FrontendEvent::Controlling(_) => {}
-                    FrontendEvent::ClipboardStatus(_) | FrontendEvent::Incoming(_) => {}
+                    FrontendEvent::ClipboardStatus(_)
+                    | FrontendEvent::Incoming(_)
+                    | FrontendEvent::IncomingSynced { .. } => {}
                     FrontendEvent::AuthorizedUpdated(keys) => window.set_authorized_keys(keys),
                     FrontendEvent::PublicKeyFingerprint(fp) => window.set_pk_fp(&fp),
                     FrontendEvent::ConnectionAttempt { fingerprint } => {

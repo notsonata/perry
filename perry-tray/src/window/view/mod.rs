@@ -4,6 +4,7 @@ mod devices;
 mod general;
 mod input;
 mod logs;
+mod sync;
 
 use std::{
     collections::HashMap,
@@ -12,8 +13,8 @@ use std::{
 
 use eframe::egui::{
     self, Align, CentralPanel, Context, Frame, Key, Label, Layout, Margin, Modifiers, Painter,
-    Panel, Popup, Rect, RichText, ScrollArea, Stroke, StrokeKind, Ui, UiBuilder, ViewportCommand,
-    pos2, vec2,
+    Panel, Popup, Rect, RichText, ScrollArea, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
+    ViewportCommand, pos2, vec2,
 };
 use perry_tray::control::{Page, Service, ToApp, Trouble};
 
@@ -34,6 +35,7 @@ pub struct View {
     pub log: Log,
     logs: logs::State,
     dialog: Option<Dialog>,
+    dialog_size: Vec2,
     /// names entered for devices waiting for approval, by fingerprint
     names: HashMap<String, String>,
     /// where a device waiting for approval is on the page, and since when
@@ -55,6 +57,7 @@ impl View {
             log: Log::new(offset),
             logs: logs::State::default(),
             dialog: None,
+            dialog_size: Vec2::ZERO,
             names: HashMap::new(),
             cards: HashMap::new(),
             settle: Duration::from_secs(1),

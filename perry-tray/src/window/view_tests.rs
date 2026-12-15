@@ -9,7 +9,7 @@ use egui_kittest::{
 };
 use lan_mouse_ipc::{
     ClientConfig, ClientState, ClipboardStatus, FrontendEvent, FrontendRequest, IncomingSettings,
-    ModifierKey, Position,
+    ModifierKey, Position, SyncResult,
 };
 use perry_tray::{
     control::{LaunchAtLogin, Page, Service, ToApp, Trouble, UacHelper},
@@ -561,6 +561,186 @@ fn only_windows_scrolls_like_a_touchpad() {
     assert!(!edited(&mut window).unwrap().touchpad_scroll);
 }
 
+/// two devices that are on, and one that is off
+fn several(os: Os) -> Model {
+    let mut model = ready(os);
+    let mac = device("studio-mac", Position::Top, true);
+    let event = FrontendEvent::State(3, mac.config, mac.state);
+    model.event(event, Instant::now(), &mut vec![]);
+    model
+}
+
+/// opens the dialog for these settings
+fn syncing(mut model: Model) -> Window {
+    model.page = Page::Input;
+    let mut window = open(model);
+    click(&mut window, "Sync settings…");
+    window
+}
+
+fn is_checked(window: &Window, label: &str) -> bool {
+    let toggled = control(window, label).accesskit_node().toggled();
+    toggled == Some(egui::accesskit::Toggled::True)
+}
+
+fn is_off(window: &Window, label: &str) -> bool {
+    control(window, label).accesskit_node().is_disabled()
+}
+
+/// the devices the settings were sent to, and the number of the request
+fn synced(window: &mut Window) -> (u64, Vec<u64>) {
+    match &sent(window)[..] {
+        [Effect::Service(FrontendRequest::SyncIncoming { id, clients })] => (*id, clients.clone()),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn answer(window: &mut Window, id: u64, client: u64, result: SyncResult) {
+    event(window, FrontendEvent::IncomingSynced { id, client, result });
+}
+
+#[test]
+fn settings_are_synced_to_the_only_device_that_is_on() {
+    let mut window = syncing(ready(Os::Windows));
+    for text in [
+        "1.5×",
+        "Ctrl acts as Windows key\nWindows key acts as Ctrl",
+        "Connected",
+        "Off. Turn it on under Devices first.",
+    ] {
+        assert!(shows(&window, text), "{text}");
+    }
+    assert!(is_checked(&window, "office-pc"));
+    assert!(!is_checked(&window, "192.0.2.31"));
+    assert!(is_off(&window, "192.0.2.31"));
+    click(&mut window, "Apply");
+    let (id, clients) = synced(&mut window);
+    assert_eq!(clients, [1]);
+    assert!(shows(&window, "Applying…"));
+    assert!(is_off(&window, "Apply"));
+
+    // an answer to somebody else
+    answer(&mut window, id + 1, 1, SyncResult::Refused);
+    assert!(shows(&window, "Applying…"));
+    answer(&mut window, id, 1, SyncResult::Applied);
+    assert!(shows(&window, "Applied"));
+    assert!(!shows(&window, "Apply") && !shows(&window, "Cancel"));
+    click(&mut window, "Close");
+    assert!(!shows(&window, "Applied"));
+    assert!(sent(&mut window).is_empty());
+}
+
+#[test]
+fn several_devices_are_chosen_and_those_that_failed_tried_again() {
+    let mut window = syncing(several(Os::Mac));
+    assert!(!is_checked(&window, "office-pc") && !is_checked(&window, "studio-mac"));
+    assert!(is_off(&window, "Apply"));
+    click(&mut window, "office-pc");
+    click(&mut window, "studio-mac");
+    // a new list changes nothing
+    event(&mut window, snapshot(Os::Mac).remove(0));
+    let mac = device("studio-mac", Position::Top, true);
+    event(&mut window, FrontendEvent::State(3, mac.config, mac.state));
+    assert!(is_checked(&window, "office-pc"));
+    // that one was gone for a moment
+    click(&mut window, "studio-mac");
+    click(&mut window, "Apply");
+    let (id, clients) = synced(&mut window);
+    assert_eq!(clients, [1, 3]);
+
+    answer(&mut window, id, 1, SyncResult::Applied);
+    assert!(shows(&window, "Applied") && shows(&window, "Applying…"));
+    answer(&mut window, id, 3, SyncResult::TooOld);
+    assert!(shows(&window, "Update Perry there first."));
+    click(&mut window, "Try again");
+    let (id, clients) = synced(&mut window);
+    assert_eq!(clients, [3]);
+    answer(&mut window, id, 3, SyncResult::NotReachable);
+    let text = "Could not be reached. Is Perry running there?";
+    assert!(shows(&window, text) && shows(&window, "Applied"));
+    click(&mut window, "Close");
+}
+
+#[test]
+fn an_edit_is_sent_before_it_is_synced() {
+    let mut model = ready(Os::Mac);
+    model.page = Page::Input;
+    let mut window = open(model);
+    click(&mut window, "Reverse vertical scrolling");
+    click(&mut window, "Sync settings…");
+    assert!(shows(&window, "Vertical"));
+    click(&mut window, "Apply");
+    match &sent(&mut window)[..] {
+        [
+            Effect::Service(FrontendRequest::SetIncoming(settings)),
+            Effect::Service(FrontendRequest::SyncIncoming { clients, .. }),
+        ] => {
+            assert!(settings.invert_scroll_vertical);
+            assert_eq!(clients, &[1]);
+        }
+        other => panic!("{other:?}"),
+    }
+    // not twice
+    assert_eq!(edited(&mut window), None);
+}
+
+#[test]
+fn a_checked_device_is_not_replaced_by_the_next_one_with_its_handle() {
+    let mut window = syncing(several(Os::Mac));
+    click(&mut window, "office-pc");
+    let other = device("laptop", Position::Right, true);
+    let state = FrontendEvent::State(1, other.config, other.state);
+    event(&mut window, state);
+    assert!(!shows(&window, "office-pc"));
+    assert!(!is_checked(&window, "laptop"));
+    assert!(is_off(&window, "Apply"));
+
+    // nor does it get the answer
+    click(&mut window, "laptop");
+    click(&mut window, "Apply");
+    let (id, _) = synced(&mut window);
+    event(&mut window, snapshot(Os::Mac).remove(0));
+    answer(&mut window, id, 1, SyncResult::Applied);
+    assert!(shows(&window, "office-pc") && !shows(&window, "Applied"));
+
+    event(&mut window, FrontendEvent::Enumerate(vec![]));
+    assert!(!shows(&window, "Cancel") && !shows(&window, "Close"));
+    assert!(is_off(&window, "Sync settings…"));
+}
+
+#[test]
+fn a_device_that_is_switched_off_is_unchecked() {
+    let mut window = syncing(ready(Os::Mac));
+    assert!(is_checked(&window, "office-pc"));
+    let pc = device("office-pc", Position::Right, false);
+    event(&mut window, FrontendEvent::State(1, pc.config, pc.state));
+    assert!(!is_checked(&window, "office-pc"));
+    assert!(is_off(&window, "Apply"));
+}
+
+#[test]
+fn syncing_ends_with_the_connection_to_the_service() {
+    // while the window is hidden, it does not draw in between
+    for hidden in [false, true] {
+        let mut window = syncing(ready(Os::Mac));
+        click(&mut window, "Apply");
+        synced(&mut window);
+        window.state_mut().view.model.disconnected();
+        if !hidden {
+            window.run();
+            assert!(!shows(&window, "Applying…"));
+        }
+        let View { model, out, .. } = &mut window.state_mut().view;
+        model.connected();
+        for event in snapshot(Os::Mac) {
+            model.event(event, Instant::now(), out);
+        }
+        window.run();
+        assert!(!shows(&window, "Applying…"));
+        assert!(shows(&window, "Pointer speed"));
+    }
+}
+
 #[test]
 fn general_settings() {
     let mut window = on_page(Os::Mac, Page::General);
@@ -893,4 +1073,41 @@ fn window_shots() {
     control(&window, "Alt acts as").click_accesskit();
     window.run();
     save(&mut window, "menu-modifier");
+
+    for (os, system) in [(Os::Mac, "mac"), (Os::Windows, "windows")] {
+        for (suffix, theme) in [("light", Theme::Light), ("dark", Theme::Dark)] {
+            let look = Look {
+                theme,
+                scale: 2.,
+                ..Default::default()
+            };
+            let open = |mut model: Model| {
+                model.page = Page::Input;
+                let mut window = open_as(model, &look);
+                control(&window, "Sync settings…").click_accesskit();
+                window.run();
+                window
+            };
+            let mut window = open(ready(os));
+            save(&mut window, &format!("{system}-sync-one-{suffix}"));
+            window = open(several(os));
+            control(&window, "office-pc").click_accesskit();
+            window.run();
+            save(&mut window, &format!("{system}-sync-several-{suffix}"));
+            window.set_size(egui::vec2(700., 440.));
+            window.run();
+            save(&mut window, &format!("{system}-sync-narrow-{suffix}"));
+            window.set_size(look.size.into());
+            window.run();
+            control(&window, "studio-mac").click_accesskit();
+            window.run();
+            control(&window, "Apply").click_accesskit();
+            window.run();
+            save(&mut window, &format!("{system}-sync-progress-{suffix}"));
+            let (id, _) = synced(&mut window);
+            answer(&mut window, id, 1, SyncResult::Applied);
+            answer(&mut window, id, 3, SyncResult::NotReachable);
+            save(&mut window, &format!("{system}-sync-results-{suffix}"));
+        }
+    }
 }

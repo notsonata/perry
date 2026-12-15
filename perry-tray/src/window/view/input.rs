@@ -5,7 +5,7 @@ use std::time::Instant;
 use eframe::egui::{Align, ComboBox, Label, Layout, RichText, Ui, vec2};
 use lan_mouse_ipc::{IncomingSettings, ModifierKey};
 
-use super::{View, title};
+use super::{View, devices::Dialog, sync::SyncDialog};
 use crate::window::{
     model::Os,
     settings::{self, SPEED},
@@ -13,7 +13,7 @@ use crate::window::{
 };
 
 /// (key, its name, what it is called on the other system), in the order of this system
-fn modifiers(os: Os) -> &'static [(ModifierKey, &'static str, &'static str)] {
+pub fn modifiers(os: Os) -> &'static [(ModifierKey, &'static str, &'static str)] {
     use ModifierKey::*;
     match os {
         Os::Mac => &[
@@ -31,7 +31,7 @@ fn modifiers(os: Os) -> &'static [(ModifierKey, &'static str, &'static str)] {
     }
 }
 
-fn key_name(os: Os, key: ModifierKey) -> &'static str {
+pub fn key_name(os: Os, key: ModifierKey) -> &'static str {
     let mut names = modifiers(os).iter();
     names
         .find(|(k, ..)| *k == key)
@@ -40,7 +40,12 @@ fn key_name(os: Os, key: ModifierKey) -> &'static str {
 
 impl View {
     pub fn input_page(&mut self, ui: &mut Ui) {
-        title(ui, "Mouse & keyboard");
+        ui.horizontal(|ui| {
+            ui.heading("Mouse & keyboard");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                self.sync_button(ui)
+            });
+        });
         if !self.available(ui, "these settings") {
             return;
         }
@@ -48,7 +53,8 @@ impl View {
         let here = os.computer();
         let text = format!(
             "These settings apply when another device controls {here}. To change how {here}’s own \
-             mouse and keyboard work on the other device, open Perry there."
+             mouse and keyboard work on the other device, open Perry there, or use Sync settings \
+             to give it the same settings."
         );
         ui.add(Label::new(RichText::new(text).weak()).wrap());
         let remote = self.model.ready();
@@ -101,6 +107,21 @@ impl View {
 
         if new != current {
             self.model.edit_input(new, Instant::now());
+        }
+    }
+
+    fn sync_button(&mut self, ui: &mut Ui) {
+        let remote = self.model.ready();
+        let Some(remote) = remote.filter(|r| r.input.get().is_some()) else {
+            return;
+        };
+        let any = remote.devices.as_ref().is_some_and(|d| !d.is_empty());
+        let button = ui.add_enabled_ui(any, |ui| theme::button(ui, "Sync settings…"));
+        let button = button
+            .inner
+            .on_disabled_hover_text("Add a device under Devices first.");
+        if button.clicked() {
+            self.dialog = Some(Dialog::Sync(SyncDialog::new(&self.model)));
         }
     }
 }
