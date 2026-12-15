@@ -13,6 +13,9 @@
   <string>Perry</string>
   <key>CFBundleExecutable</key>
   <string>perry</string>
+  <!-- Contents/Resources/AppIcon.icns, made by build-app.sh -->
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleInfoDictionaryVersion</key>

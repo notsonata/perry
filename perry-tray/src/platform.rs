@@ -61,13 +61,14 @@ pub enum Decision {
     Ignore,
 }
 
-const DIALOG_TITLE: &str = "Allow this device to connect?";
+const DIALOG_TITLE: &str = "Allow this device?";
 
 fn approval_text(fingerprint: &str) -> String {
     format!(
-        "A device with this certificate fingerprint tried to connect:\n\n{fingerprint}\n\n\
-         Allow it only if it matches the fingerprint of your other computer. \
-         An allowed device can control the keyboard and mouse of this one."
+        "A device with this fingerprint is not approved yet:\n\n{fingerprint}\n\n\
+         Allow it only if this matches your other computer. To check, open Perry there and \
+         choose \"Copy this device's fingerprint\".\n\n\
+         An allowed device can control this computer, and can receive what you type here."
     )
 }
 

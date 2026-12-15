@@ -104,6 +104,15 @@ impl fmt::Display for DaemonStatus {
     }
 }
 
+/// What [`State::attention`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Attention {
+    None,
+    /// would need attention if it lasted: see [`crate::icon::Settle`]
+    Settling,
+    Now,
+}
+
 #[derive(Clone, Debug)]
 pub struct Peer {
     pub config: ClientConfig,
@@ -131,6 +140,8 @@ pub struct State {
     session: u64,
     capture: Option<Status>,
     emulation: Option<Status>,
+    /// this computer's keyboard and mouse control another computer
+    controlling: bool,
     peers: BTreeMap<ClientHandle, Peer>,
     fingerprint: Option<String>,
     /// fingerprints waiting for approval, oldest first
@@ -165,6 +176,7 @@ impl State {
             }
             FrontendEvent::CaptureStatus(status) => self.capture = Some(status),
             FrontendEvent::EmulationStatus(status) => self.emulation = Some(status),
+            FrontendEvent::Controlling(controlling) => self.controlling = controlling,
             FrontendEvent::PublicKeyFingerprint(fp) => self.fingerprint = Some(fp),
             // the peer keeps retrying, so the same fingerprint arrives repeatedly
             FrontendEvent::ConnectionAttempt { fingerprint } => {
@@ -208,6 +220,7 @@ impl State {
         self.link = Link::Lost;
         self.capture = None;
         self.emulation = None;
+        self.controlling = false;
         self.peers.clear();
         self.fingerprint = None;
         self.pending.clear();
@@ -302,6 +315,40 @@ impl State {
 
     pub fn emulation(&self) -> Option<Status> {
         self.emulation
+    }
+
+    /// whether this computer's keyboard and mouse currently control another one
+    pub fn controlling(&self) -> bool {
+        self.controlling
+    }
+
+    /// Whether something needs the user's attention, and whether it may just be
+    /// the daemon starting or restarting.
+    pub fn attention(&self) -> Attention {
+        let missing = self
+            .permissions
+            .is_some_and(|p| !(p.accessibility && p.input_monitoring && p.post_event));
+        let failed = matches!(
+            self.process,
+            Process::Exited { .. } | Process::SpawnFailed { .. } | Process::Suspended
+        );
+        if missing || failed {
+            return Attention::Now;
+        }
+        // A new daemon is not reachable yet, and reports "disabled" until its
+        // backends are up. That is normal for a moment, not a failure.
+        let settling = match self.link {
+            Link::Connecting => false,
+            Link::Lost => true,
+            Link::Connected => {
+                self.capture == Some(Status::Disabled) || self.emulation == Some(Status::Disabled)
+            }
+        };
+        if settling {
+            Attention::Settling
+        } else {
+            Attention::None
+        }
     }
 
     pub fn peers(&self) -> impl Iterator<Item = (ClientHandle, &Peer)> {

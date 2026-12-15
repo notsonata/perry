@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 
 use perry_tray::{
-    icon,
+    icon::{self, IconState},
     menu::{Action, Entry, Update, menu_update},
 };
 use tray_icon::{
@@ -20,6 +20,8 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub struct Tray {
     icon: TrayIcon,
+    /// what the icon shows now
+    icon_state: IconState,
     /// model of the menu currently shown
     shown: Option<Vec<Entry>>,
     /// the native items of that menu, in model order
@@ -36,22 +38,49 @@ pub struct Tray {
 
 impl Tray {
     /// must be called on the main thread once the event loop is running
-    pub fn new() -> Result<Self> {
-        let builder = TrayIconBuilder::new().with_tooltip("Perry");
+    pub fn new(state: IconState) -> Result<Self> {
+        let builder = TrayIconBuilder::new().with_tooltip(state.tooltip());
         // a template image is recoloured to match the menu bar
         #[cfg(target_os = "macos")]
-        let builder = builder.with_icon_templated(image([0, 0, 0])?);
-        // blue is visible on both light and dark taskbars
+        let builder = builder.with_icon_templated(image(state)?);
         #[cfg(windows)]
-        let builder = builder.with_icon(image([0, 120, 215])?);
+        let builder = builder.with_icon(image(state)?);
         Ok(Self {
             icon: builder.build()?,
+            icon_state: state,
             shown: None,
             items: Vec::new(),
             actions: HashMap::new(),
             retired: HashMap::new(),
             generation: 0,
         })
+    }
+
+    /// Change the icon and its tooltip, but only if the state is a new one: the
+    /// menu bar flickers when an icon is set again. A failure is retried with the
+    /// next call.
+    pub fn set_icon_state(&mut self, state: IconState) {
+        if state == self.icon_state {
+            return;
+        }
+        match self.draw(state) {
+            Ok(()) => {
+                log::info!("icon: {state:?}");
+                self.icon_state = state;
+            }
+            Err(e) => log::error!("cannot change the icon: {e}"),
+        }
+    }
+
+    fn draw(&self, state: IconState) -> Result<()> {
+        // the template flag is set together with the image, so the new image is
+        // never drawn as a plain one for a moment
+        #[cfg(target_os = "macos")]
+        self.icon.set_icon_templated(Some(image(state)?))?;
+        #[cfg(windows)]
+        self.icon.set_icon(Some(image(state)?))?;
+        self.icon.set_tooltip(Some(state.tooltip()))?;
+        Ok(())
     }
 
     /// Show `model`, changing items in place where possible. Returns `false` if
@@ -109,8 +138,16 @@ impl Tray {
     }
 }
 
-fn image(color: [u8; 3]) -> Result<Icon> {
-    Ok(Icon::from_rgba(icon::rgba(color), icon::SIZE, icon::SIZE)?)
+#[cfg(target_os = "macos")]
+fn image(state: IconState) -> Result<Icon> {
+    let size = icon::TEMPLATE_SIZE;
+    Ok(Icon::from_rgba(icon::template_rgba(state), size, size)?)
+}
+
+#[cfg(windows)]
+fn image(state: IconState) -> Result<Icon> {
+    let size = icon::COLOR_SIZE;
+    Ok(Icon::from_rgba(icon::color_rgba(state), size, size)?)
 }
 
 /// a single `&` marks a mnemonic

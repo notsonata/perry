@@ -63,6 +63,8 @@ pub struct Service {
     capture_status: Status,
     /// status of input emulation (enabled / disabled)
     emulation_status: Status,
+    /// the client this computer's keyboard and mouse currently control
+    controlling: Option<ClientHandle>,
     /// keep track of registered connections to avoid duplicate barriers
     incoming_conns: HashSet<SocketAddr>,
     /// map from capture handle to connection info
@@ -129,6 +131,7 @@ impl Service {
             pending_frontend_events: Default::default(),
             capture_status: Default::default(),
             emulation_status: Default::default(),
+            controlling: None,
             incoming_conn_info: Default::default(),
             incoming_conns: Default::default(),
             next_trigger_handle: 0,
@@ -364,6 +367,9 @@ impl Service {
             ICaptureEvent::CaptureDisabled => {
                 self.capture_status = Status::Disabled;
                 self.notify_frontend(FrontendEvent::CaptureStatus(self.capture_status));
+                // a disabled capture controls nothing, whatever it reported before
+                self.controlling = None;
+                self.notify_controlling();
             }
             ICaptureEvent::CaptureEnabled => {
                 self.capture_status = Status::Enabled;
@@ -371,10 +377,17 @@ impl Service {
             }
             ICaptureEvent::ClientEntered(handle) => {
                 log::info!("entering client {handle} ...");
+                self.controlling = Some(handle);
+                self.notify_controlling();
                 self.spawn_hook_command(handle, HookKind::Enter);
             }
             ICaptureEvent::ClientLeft(handle) => {
                 log::info!("leaving client {handle} ...");
+                // the leave of a client that was already replaced changes nothing
+                if self.controlling == Some(handle) {
+                    self.controlling = None;
+                }
+                self.notify_controlling();
                 self.spawn_hook_command(handle, HookKind::Leave);
             }
         }
@@ -409,6 +422,7 @@ impl Service {
         self.enumerate();
         self.notify_frontend(FrontendEvent::EmulationStatus(self.emulation_status));
         self.notify_frontend(FrontendEvent::CaptureStatus(self.capture_status));
+        self.notify_controlling();
         self.notify_frontend(FrontendEvent::PortChanged(self.port, None));
         self.notify_frontend(FrontendEvent::PublicKeyFingerprint(
             self.public_key_fingerprint.clone(),
@@ -473,6 +487,10 @@ impl Service {
         self.incoming_conn_info
             .remove(&handle)
             .map(|incoming| incoming.addr)
+    }
+
+    fn notify_controlling(&mut self) {
+        self.notify_frontend(FrontendEvent::Controlling(self.controlling.is_some()));
     }
 
     fn notify_frontend(&mut self, event: FrontendEvent) {

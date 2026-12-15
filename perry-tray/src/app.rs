@@ -5,11 +5,12 @@
 use std::{
     path::PathBuf,
     thread,
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use lan_mouse_ipc::{FrontendEvent, FrontendRequest};
 use perry_tray::{
+    icon::{IconState, Settle, icon_state},
     menu::{Action, menu_model},
     paths,
     permissions::{Permissions, Reaction, reactions},
@@ -127,6 +128,7 @@ pub fn run() {
         writer: None,
         reconnect: None,
         supervisor: None,
+        settle: Settle::default(),
         asking: false,
         retrying_menu: false,
     };
@@ -168,6 +170,8 @@ struct App {
     writer: Option<ipc::Writer>,
     reconnect: Option<ipc::Reconnect>,
     supervisor: Option<Supervisor>,
+    /// how long the icon has been waiting for the daemon to come up
+    settle: Settle,
     /// an approval dialog is open
     asking: bool,
     /// a [`UserEvent::MenuRetry`] is on its way
@@ -181,7 +185,8 @@ impl App {
         #[cfg(target_os = "macos")]
         self.check_permissions();
         self.state.set_login_item(autostart::item());
-        self.tray = Some(Tray::new()?);
+        let icon = self.icon_state();
+        self.tray = Some(Tray::new(icon)?);
         self.refresh();
         platform::wake_run_loop();
         log::info!("tray icon created");
@@ -307,9 +312,25 @@ impl App {
         self.tray = None;
     }
 
-    /// bring the menu up to date
+    /// the icon to show; a daemon that is only starting does not count against it
+    fn icon_state(&mut self) -> IconState {
+        let now = Instant::now();
+        if self.settle.update(self.state.attention(), now) {
+            // look again when the wait is over
+            let proxy = self.proxy.clone();
+            thread::spawn(move || {
+                thread::sleep(Settle::GRACE + Duration::from_millis(50));
+                let _ = proxy.send_event(UserEvent::Refresh);
+            });
+        }
+        icon_state(&self.state, self.settle.settled(now))
+    }
+
+    /// bring the icon and the menu up to date
     fn refresh(&mut self) {
+        let icon = self.icon_state();
         let Some(tray) = &mut self.tray else { return };
+        tray.set_icon_state(icon);
         match tray.update(menu_model(&self.state)) {
             Ok(true) => {}
             Ok(false) => self.retry_menu_later(),
@@ -557,6 +578,7 @@ fn log_event(event: &FrontendEvent) {
         FrontendEvent::Enumerate(clients) => log::info!("daemon has {} client(s)", clients.len()),
         FrontendEvent::CaptureStatus(status) => log::info!("capture: {status:?}"),
         FrontendEvent::EmulationStatus(status) => log::info!("emulation: {status:?}"),
+        FrontendEvent::Controlling(controlling) => log::info!("controlling: {controlling}"),
         FrontendEvent::PublicKeyFingerprint(_) => log::info!("received this device's fingerprint"),
         FrontendEvent::ConnectionAttempt { fingerprint } => {
             log::debug!("connection attempt from {}", short_fingerprint(fingerprint))

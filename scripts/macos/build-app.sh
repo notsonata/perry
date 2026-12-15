@@ -13,7 +13,8 @@
 # perry starts as `lan-mouse daemon`. Both are signed with the local
 # "Perry Local Code Signing" identity made by create-signing-identity.sh, so
 # the designated requirement (and with it the macOS privacy grants) stays the
-# same across rebuilds.
+# same across rebuilds. Contents/Resources/AppIcon.icns is made from
+# design/icons/platypus/app-icon-1024.png with sips and iconutil.
 set -euo pipefail
 
 BUNDLE_ID="io.github.notsonata.perry"
@@ -482,6 +483,46 @@ cp "$target_dir/release/lan-mouse" "$app/Contents/MacOS/lan-mouse"
 sed "s/@VERSION@/$version/g" "$script_dir/Info.plist.in" >"$app/Contents/Info.plist"
 printf 'APPL????' >"$app/Contents/PkgInfo"
 plutil -lint "$app/Contents/Info.plist" >/dev/null
+
+# Make the app icon of the bundle, AppIcon.icns, from a 1024 px square PNG using
+# only the tools macOS has: the ten sizes of an .iconset are scaled with sips and
+# packed by iconutil. The scratch .iconset lives in $build_dir.
+make_icns() {
+    local src="$1" out="$2" iconset="$build_dir/AppIcon.iconset"
+    local size scale name px width height
+    if [ ! -f "$src" ]; then
+        echo "error: the app icon is missing: $src" >&2
+        exit 1
+    fi
+    width="$(sips -g pixelWidth "$src" 2>/dev/null | awk '/pixelWidth/ { print $2 }')" || width=""
+    height="$(sips -g pixelHeight "$src" 2>/dev/null | awk '/pixelHeight/ { print $2 }')" || height=""
+    if [ "$width" != 1024 ] || [ "$height" != 1024 ]; then
+        echo "error: $src must be a 1024x1024 PNG (sips sees '${width:-?}x${height:-?}')" >&2
+        exit 1
+    fi
+    mkdir -p "$iconset" "${out%/*}"
+    for size in 16 32 128 256 512; do
+        for scale in 1 2; do
+            px=$((size * scale))
+            name="icon_${size}x${size}"
+            if [ "$scale" = 2 ]; then
+                name="$name@2x"
+            fi
+            sips -z "$px" "$px" "$src" --out "$iconset/$name.png" >/dev/null || {
+                echo "error: sips could not scale $src to ${px}x${px}" >&2
+                exit 1
+            }
+        done
+    done
+    iconutil -c icns "$iconset" -o "$out" || {
+        echo "error: iconutil could not make $out" >&2
+        exit 1
+    }
+}
+
+echo "==> app icon"
+make_icns "$repo_root/design/icons/platypus/app-icon-1024.png" \
+    "$app/Contents/Resources/AppIcon.icns"
 
 # Inner code first, then the bundle (which seals Contents/MacOS/lan-mouse).
 # No secure timestamp: a self-signed certificate cannot use Apple's service.

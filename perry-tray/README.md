@@ -95,6 +95,29 @@ Perry checks the grants of its own process, which also cover the daemon it spawn
 - "Relaunch Perry" (app bundle only) appears while a grant is missing or capture
   or emulation is disabled, for a grant that the running app does not pick up.
 
+## Icon
+
+The platypus from `design/icons/platypus/`, drawn in `src/icon.rs` (one
+polygon, antialiased by supersampling; no image files). It changes only when its
+state does, and the tooltip says the same in words. The app icon of `Perry.app`
+(`AppIcon.icns`) is made by `scripts/macos/build-app.sh` from `app-icon-1024.png`.
+
+| State | Tooltip | macOS template (36 px) | Windows (32 px) |
+|---|---|---|---|
+| idle | `Perry` | outline | bone body, ink contour |
+| active | `Perry: controlling the other computer` | solid | ink body, bone contour |
+| needs attention | `Perry: needs attention` | outline and "!" | idle plus a "!" badge |
+
+- **Active:** this computer's keyboard and mouse are controlling the other one.
+  The daemon sends `FrontendEvent::Controlling(bool)` when capture enters or leaves
+  a client, when capture is disabled, and when a frontend syncs. The tray forgets
+  it when the daemon connection is lost.
+- **Needs attention** (wins over active): a macOS permission is missing; the
+  daemon exited, could not be spawned or is held after a revoke; or, once it has
+  lasted 5 s, the daemon is unreachable or capture or emulation is disabled. The
+  5 s keep the icon calm while the daemon starts or restarts, for example after a
+  permission grant.
+
 ## Launch at login
 
 macOS registers the app itself with `SMAppService`. The check item is hidden
@@ -122,5 +145,5 @@ See `docs/decisions/0001-app-shell.md` (hooks are marked `TODO(A3)`):
 
 - macOS: app bundle and signing. The permission and launch-at-login behavior above
   has not been verified on real hardware yet.
-- Windows: Job Object for the child, `Run` key, icon resource, custom dialog
-  button labels, zip.
+- Windows: Job Object for the child, `Run` key, icon resource for the exe, custom
+  dialog button labels, zip.
