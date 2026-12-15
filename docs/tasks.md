@@ -129,7 +129,7 @@ A no-console child in a Job Object, the Run key, an icon resource and a zip. The
 
 Local clone of `feschber/lan-mouse` at `69958c6` (remote `upstream`). Public fork https://github.com/notsonata/perry created by the user on 2026-12-07 and added as `origin` and kept up to date. Still needed: a build and run on Windows, and confirmation that PC mouse → Mac and Mac trackpad → PC both work unmodified. Both machines must run the same build (upstream #559).
 
-Confirmed 2026-12-15 with Perry's own build on both machines (PC above the Mac): paired through the menu approvals on both sides, then control crossed in both directions repeatedly, with no warnings in the Mac's log once connected. Still to check from the handoff list: remap, lost releases, admin windows.
+Confirmed 2026-12-15 with Perry's own build on both machines (PC above the Mac): paired through the menu approvals on both sides, then control crossed in both directions repeatedly, with no warnings in the Mac's log once connected. The remap works on the PC (user, 2026-12-15): Cmd acts as Ctrl. Still to check from the handoff list: nothing sticks when crossing with a key or button held, lost releases, admin windows.
 
 - **Files**: repository root
 - **Context**: Baseline before any fork changes.
@@ -153,7 +153,9 @@ Next: the Mac on 5 GHz or a cable, then measure again. If it still lags, look at
 
 ### [P1] Input stops while a UAC prompt is on the PC's screen
 
-Reported 2026-12-15. Windows shows the prompt on the secure desktop and refuses `SendInput` from a normal process. Fix: the optional service `perry-input-helper`, see [ADR 0002](decisions/0002-windows-input-helper.md), which also has the PC checklist. Written and compile-checked for Windows on the Mac; not linked or run on Windows yet.
+Reported 2026-12-15. Windows shows the prompt on the secure desktop and refuses `SendInput` from a normal process. Fix: the optional service `perry-input-helper`, see [ADR 0002](decisions/0002-windows-input-helper.md), which also has the PC checklist. Built and installed on the PC on 2026-12-15 (`f5903ce`): its tests pass there, the service runs, the agent starts in the user's session and `status` finds its pipe owned by SYSTEM. The daemon's log shows that Windows reports refused input, which the default routing relies on. The user confirmed that UAC prompts work from the Mac.
+
+Next: a menu item in Perry on Windows that installs and removes it, so no command is needed (chosen by the user).
 
 Also check on the PC that `dumpbin /loadconfig` on the built helper shows the dependent load flag `0800`.
 
@@ -161,7 +163,19 @@ Reviewed 2026-12-15 by Codex and, for security, Fable. Fixed: the agent could no
 
 - **Files**: perry-input-helper/, input-emulation/src/windows.rs
 - **Context**: UAC prompts have to be answered with the PC's own mouse until then.
-- **Status**: Active (waiting for the test on the PC)
+- **Status**: Active (works; menu item and the rest of the PC checklist are open)
+
+### [P1] Trackpad scrolling feels bad on the PC
+
+Reported 2026-12-15 (Mac trackpad, all apps): wrong speed and slow to react. The Mac sends whole points, and the Windows backend passed them on as wheel units (120 = one notch). At the PC's settings (3 lines per notch, 100% scaling) that is 0.83 pixels per point in a Chromium browser and less in most other apps.
+
+Changed: points are converted (1 point = 1.2 units = 1 pixel in a Chromium browser), the fractions this creates are carried over, and `[incoming]` has `scroll_speed`, applied on save. The right value is the user's to find on the PC.
+
+Probably not solved by this: the late start. Apps that animate every wheel event (Chromium's smooth scrolling) lag behind the fingers. Real touchpads avoid that by bypassing wheel events; no documented Windows API for injecting touchpad input was found. An attempt to record the wheel events on the PC caught nothing, because the Mac was not controlling it at the time.
+
+- **Files**: input-emulation/src/scroll.rs, transform.rs, windows.rs, src/config.rs
+- **Context**: Daily usability.
+- **Status**: Active (waiting for the PC build and the user's tuning)
 
 ### [P2] Follow-up: edge flapping while the other machine is unreachable or unapproved
 

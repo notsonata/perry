@@ -1,6 +1,6 @@
 # ADR 0002: Windows input helper for UAC prompts
 
-- **Status:** Accepted (2026-12-15). Not yet run on Windows; the PC checklist below can still change the routing default.
+- **Status:** Accepted (2026-12-15). Installed on the PC the same day: input from the Mac works on UAC prompts, and Windows reported the refusals that the default routing relies on. The rest of the checklist below is open.
 - **Context:** When a UAC prompt is on the PC's screen, input from the Mac stops. The prompt lives on the secure (Winlogon) desktop, where Windows refuses `SendInput` from a normal process. The same refusal happens while an elevated window has focus.
 - **Source:** advisor consult (Claude Fable 5.2), checked against the code at `a1290df`. Windows behaviour marked "check" was not verified there.
 
