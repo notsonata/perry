@@ -154,7 +154,7 @@ To check on both machines: menu texts, Start/Stop/Restart; Stop survives quittin
 - **PC:** no console window flashes; ending `perry.exe` in the Task Manager ends `lan-mouse.exe` too; launch at login after a restart; sharp text at 150%; the UAC switch; a log over 5 MB rotates while the service runs.
 
 - **Files**: perry-tray/, lan-mouse-ipc/src/lib.rs, src/{config,service}.rs
-- **Status**: Active (built 2026-12-16)
+- **Status**: Active (built and reviewed on 2026-12-16, to be tested on both machines)
 
 ### [P1] Clipboard text in both directions
 

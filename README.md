@@ -14,9 +14,10 @@ Perry is a fork of [Lan Mouse](https://github.com/feschber/lan-mouse), the open-
 | Feature | Status |
 |---|---|
 | Two-way mouse and keyboard sharing, encrypted with DTLS and approved by certificate fingerprint | Works (from Lan Mouse) |
-| Menu bar app (macOS) and notification-area app (Windows) with a simple dropdown: status, peers, pairing, open config and logs, quit | In progress |
+| Menu bar app (macOS) and notification-area app (Windows): a short menu with status, devices, start/stop/restart, and a settings window with devices, input settings and logs | Being tested |
 | macOS app bundle with stable code signing, permission prompts, launch at login | In progress |
-| Windows packaging and launch at login | Planned |
+| Windows: launch at login | Being tested |
+| Windows packaging | Planned |
 | Per-peer modifier remapping, e.g. Mac Cmd → Windows Ctrl | Works |
 | Per-peer scroll direction and speed, and pointer speed | Works |
 | Input over Wi-Fi that survives packet loss, and touchpad scrolling on Windows 11 24H2 or later | Being tested |
@@ -24,7 +25,7 @@ Perry is a fork of [Lan Mouse](https://github.com/feschber/lan-mouse), the open-
 | Mac trackpad gestures as Windows shortcuts: back/forward, Task View, switching desktops, zoom | Planned, after a feasibility spike |
 | Text clipboard sync in both directions | Works |
 
-Settings live in a `config.toml` on each machine. Mappings are configured on the machine that receives the input, per sending peer, so each direction can behave differently.
+Settings are made in Perry's window and live in a `config.toml` on each machine. Mappings are configured on the machine that receives the input, per sending peer, so each direction can behave differently.
 
 ## How it fits together
 

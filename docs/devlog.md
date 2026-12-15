@@ -65,3 +65,16 @@ The user decided Perry runs as an app (menu bar / notification area, a simple dr
   - Two Codex review rounds, plus a Fable review of the certificate check. The last fixes after round two (input gate, single config read) were tested but not reviewed again.
   - On the Mac: installed, launched, all three permissions granted, real capture and emulation backends in use.
   - Not run: anything on Windows, two machines connected, menu clicks, launch at login.
+
+## 2026-12-16: Menu and settings window, even scrolling, clipboard privacy
+
+- **Changes**:
+  - Menu and settings window, the same on both systems (ADR 0005): `perry-tray/src/{menu,supervisor,window_host,control}.rs` and `perry-tray/src/window/`. Start, Stop (kept across restarts) and Restart, devices, approvals, input settings, general settings, log viewer, log rotation, "Detailed logs". Windows: launch at login, and the service ends with the app (job object).
+  - `IncomingSettings` over `lan-mouse-ipc` changes `[incoming.default]`. Config saves replace the file in one step; a mistake in the file is reported and copied before it is overwritten.
+  - Touchpad scrolling on Windows is played out evenly, about 30 ms behind the sender (ADR 0003, decision 3). Scroll events carry the sender's time.
+  - Clipboard (ADR 0004): received text stays out of the clipboard histories and cloud clipboards, and a cleared clipboard is cleared on the other machine too.
+  - Nothing typed is logged above `trace` any more. The dummy backend, which the Mac uses without the Accessibility permission, had logged every event.
+- **Validation**:
+  - fmt, clippy (macOS, and the Windows target for the Windows crates), 519 tests on the Mac; the Windows tests on the PC.
+  - Four review rounds with Claude Opus, as Codex was out of usage. The findings are fixed.
+  - Not run: the checklists in `docs/tasks.md`, which need the user.

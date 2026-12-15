@@ -239,7 +239,7 @@ On each machine, use Perry's menu:
 
 ## Modifier remap and scrolling
 
-Set these on the machine that **receives** the input. For Mac Cmd to act as Ctrl on the PC, edit the PC's `config.toml`:
+Set these on the machine that **receives** the input, in Perry under **Settings… → Mouse & keyboard**, or in its `config.toml`. The window changes `[incoming.default]`; a sender with a section of its own is only changed in the file. For Mac Cmd to act as Ctrl on the PC, in the PC's `config.toml`:
 
 ```toml
 [incoming.default]                          # every machine without its own entry
