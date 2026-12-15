@@ -2,8 +2,9 @@
 //! supervisor.
 
 use std::{
-    collections::{BTreeMap, HashSet},
-    fmt,
+    collections::{BTreeMap, HashMap, HashSet},
+    net::{IpAddr, SocketAddr},
+    path::Path,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -11,7 +12,7 @@ use lan_mouse_ipc::{
     ClientConfig, ClientHandle, ClientState, ClipboardStatus, FrontendEvent, Status,
 };
 
-use crate::permissions::Permissions;
+use crate::{control, permissions::Permissions, settings::Settings};
 
 /// "Launch at login", where the platform offers it
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -51,6 +52,8 @@ pub enum Process {
     /// the tray stopped its daemon and starts none until Accessibility is
     /// granted again
     Suspended,
+    /// the user stopped the daemon, and only the user starts it again
+    Stopped,
 }
 
 impl Process {
@@ -62,6 +65,7 @@ impl Process {
                 | Process::Exited { .. }
                 | Process::SpawnFailed { .. }
                 | Process::Suspended
+                | Process::Stopped
         )
     }
 }
@@ -75,43 +79,35 @@ pub enum Link {
     Lost,
 }
 
-/// The daemon state shown in the menu.
+/// How Perry is doing, for the user.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DaemonStatus {
-    Starting,
+pub enum Health {
     Running,
-    Adopted,
-    Unreachable,
-    Exited {
-        code: Option<i32>,
-        retry_in: Duration,
-    },
-    SpawnFailed {
-        retry_in: Duration,
-    },
-    Suspended,
+    Starting,
+    /// by the user
+    Stopped,
+    /// the missing macOS permission
+    Needs(&'static str),
+    /// why
+    Failing(&'static str),
 }
 
-impl fmt::Display for DaemonStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            DaemonStatus::Starting => f.write_str("starting"),
-            DaemonStatus::Running => f.write_str("running"),
-            DaemonStatus::Adopted => f.write_str("running (adopted)"),
-            DaemonStatus::Unreachable => f.write_str("unreachable"),
-            DaemonStatus::Exited { code, retry_in } => {
-                match code {
-                    Some(code) => write!(f, "exited with code {code}")?,
-                    None => f.write_str("terminated by a signal")?,
-                }
-                write!(f, ", restarting in {} s", retry_in.as_secs())
-            }
-            DaemonStatus::SpawnFailed { retry_in } => {
-                write!(f, "failed to start, retrying in {} s", retry_in.as_secs())
-            }
-            DaemonStatus::Suspended => f.write_str("stopped until Accessibility is granted"),
-        }
-    }
+/// What is known about connections to other devices.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Connection {
+    /// this computer's keyboard and mouse control the named device, or one of several
+    Controlling(Option<String>),
+    Connected(Vec<String>),
+    Nobody,
+}
+
+/// a connection that another device made to this one
+#[derive(Debug)]
+struct Incoming {
+    fingerprint: String,
+    /// The service only reports the end of a connection that was used to control this
+    /// computer, so any other may be long gone.
+    entered: bool,
 }
 
 /// What [`State::attention`] found.
@@ -138,7 +134,17 @@ impl Peer {
             .filter(|h| !h.is_empty())
             .or_else(|| self.config.fix_ips.first().map(ToString::to_string))
             .or_else(|| self.state.ips.iter().min().map(ToString::to_string))
-            .unwrap_or_else(|| "Unnamed peer".to_owned())
+            .unwrap_or_else(|| "Unnamed device".to_owned())
+    }
+
+    fn has_ip(&self, ip: IpAddr) -> bool {
+        let (config, state) = (&self.config, &self.state);
+        let mut ips = config
+            .fix_ips
+            .iter()
+            .chain(&state.dns_ips)
+            .chain(&state.ips);
+        ips.any(|other| other.to_canonical() == ip)
     }
 }
 
@@ -155,7 +161,14 @@ pub struct State {
     /// `None` until the daemon has reported it
     clipboard: Option<ClipboardStatus>,
     peers: BTreeMap<ClientHandle, Peer>,
-    fingerprint: Option<String>,
+    incoming: BTreeMap<SocketAddr, Incoming>,
+    /// Whether `incoming` is complete: the service does not repeat connections that
+    /// were made before the tray connected to it.
+    incoming_complete: bool,
+    /// a child was spawned since the last IPC connection
+    fresh: bool,
+    /// descriptions of the approved fingerprints
+    keys: HashMap<String, String>,
     /// fingerprints waiting for approval, oldest first
     pending: Vec<String>,
     /// fingerprints the user chose to ignore for the lifetime of the tray
@@ -195,8 +208,7 @@ impl State {
             FrontendEvent::Controlling(controlling) => self.controlling = controlling,
             FrontendEvent::ClipboardStatus(status) => self.clipboard = Some(status),
             // for the settings window
-            FrontendEvent::Incoming(_) => {}
-            FrontendEvent::PublicKeyFingerprint(fp) => self.fingerprint = Some(fp),
+            FrontendEvent::Incoming(_) | FrontendEvent::PublicKeyFingerprint(_) => {}
             // the peer keeps retrying, so the same fingerprint arrives repeatedly
             FrontendEvent::ConnectionAttempt { fingerprint } => {
                 if !self.ignored.contains(&fingerprint) && !self.pending.contains(&fingerprint) {
@@ -205,15 +217,35 @@ impl State {
             }
             FrontendEvent::AuthorizedUpdated(keys) => {
                 self.pending.retain(|fp| !keys.contains_key(fp));
+                self.keys = keys;
             }
             FrontendEvent::PortChanged(_, Some(error)) => {
                 self.error = Some(format!("could not change port: {error}"));
             }
             FrontendEvent::Error(error) => self.error = Some(error),
-            FrontendEvent::PortChanged(_, None)
-            | FrontendEvent::DeviceConnected { .. }
-            | FrontendEvent::DeviceEntered { .. }
-            | FrontendEvent::IncomingDisconnected(_) => {}
+            FrontendEvent::PortChanged(_, None) => {}
+            FrontendEvent::DeviceConnected { addr, fingerprint } => {
+                // a device that connects anew has given up its unused connection
+                self.incoming
+                    .retain(|_, i| i.entered || i.fingerprint != fingerprint);
+                let incoming = Incoming {
+                    fingerprint,
+                    entered: false,
+                };
+                self.incoming.insert(addr, incoming);
+            }
+            FrontendEvent::DeviceEntered {
+                addr, fingerprint, ..
+            } => {
+                let incoming = Incoming {
+                    fingerprint,
+                    entered: true,
+                };
+                self.incoming.insert(addr, incoming);
+            }
+            FrontendEvent::IncomingDisconnected(addr) => {
+                self.incoming.remove(&addr);
+            }
         }
     }
 
@@ -223,6 +255,10 @@ impl State {
         if process == Process::Spawned && self.link == Link::Lost {
             self.link = Link::Connecting;
         }
+        if process == Process::Spawned {
+            self.fresh = true;
+            self.incoming_complete |= self.link == Link::Connected;
+        }
         self.process = process;
     }
 
@@ -230,6 +266,7 @@ impl State {
     pub fn connected(&mut self, session: u64) {
         self.session = session;
         self.link = Link::Connected;
+        self.incoming_complete = std::mem::take(&mut self.fresh);
         self.error = None;
     }
 
@@ -242,7 +279,9 @@ impl State {
         self.controlling = false;
         self.clipboard = None;
         self.peers.clear();
-        self.fingerprint = None;
+        self.incoming.clear();
+        self.incoming_complete = false;
+        self.keys.clear();
         self.pending.clear();
     }
 
@@ -321,16 +360,136 @@ impl State {
         self.relaunchable
     }
 
-    pub fn daemon_status(&self) -> DaemonStatus {
-        match (&self.process, self.link) {
-            (Process::Suspended, _) => DaemonStatus::Suspended,
-            (&Process::Exited { code, retry_in }, _) => DaemonStatus::Exited { code, retry_in },
-            (&Process::SpawnFailed { retry_in, .. }, _) => DaemonStatus::SpawnFailed { retry_in },
-            (Process::Adopted, Link::Connected) => DaemonStatus::Adopted,
-            (_, Link::Connected) => DaemonStatus::Running,
-            (_, Link::Connecting) => DaemonStatus::Starting,
-            (_, Link::Lost) => DaemonStatus::Unreachable,
+    /// `settled`: see [`crate::icon::Settle`]. Until then, what may just be the service
+    /// starting is taken for that.
+    pub fn health(&self, settled: bool) -> Health {
+        const ENDED: &str = "it ended unexpectedly";
+        const UNSTARTABLE: &str = "its service cannot be started";
+        let missing = self.permissions.and_then(|p| p.missing());
+        match (&self.process, missing) {
+            (Process::Stopped, _) => return Health::Stopped,
+            (_, Some(permission)) => return Health::Needs(permission),
+            (Process::Suspended, _) => return Health::Failing("stopped for safety"),
+            (Process::Exited { .. }, _) => return Health::Failing(ENDED),
+            (Process::SpawnFailed { .. }, _) => return Health::Failing(UNSTARTABLE),
+            _ => {}
         }
+        let disabled = Some(Status::Disabled);
+        let problem = match self.link {
+            Link::Connecting => return Health::Starting,
+            Link::Lost => "its service does not answer",
+            Link::Connected => match (self.capture, self.emulation) {
+                (None, _) | (_, None) => return Health::Starting,
+                (capture, emulation) if capture == disabled && emulation == disabled => {
+                    "it cannot use the mouse and keyboard"
+                }
+                (capture, _) if capture == disabled => "it cannot read the mouse and keyboard",
+                (_, emulation) if emulation == disabled => "other devices cannot control this one",
+                _ => return Health::Running,
+            },
+        };
+        if settled {
+            Health::Failing(problem)
+        } else {
+            Health::Starting
+        }
+    }
+
+    /// the service as the settings window sees it
+    pub fn service(&self, settled: bool) -> control::Service {
+        use control::Service;
+
+        match (&self.process, self.health(settled)) {
+            (Process::Adopted, _) => Service::Foreign,
+            (Process::Suspended, _) | (_, Health::Needs(_)) => Service::NeedsPermission,
+            (_, Health::Stopped) => Service::Stopped,
+            // the window hears from the service itself whether it can do its work
+            (Process::Spawned | Process::Pending, _) if self.link == Link::Connected => {
+                Service::Running
+            }
+            (_, Health::Running) => Service::Running,
+            (_, Health::Starting) => Service::Starting,
+            (_, Health::Failing(reason)) => Service::Failed(reason.to_owned()),
+        }
+    }
+
+    /// everything the settings window has to be told
+    pub fn window_status(
+        &self,
+        settled: bool,
+        settings: &Settings,
+        service_log: &Path,
+        app_log: &Path,
+    ) -> control::Status {
+        control::Status {
+            service: self.service(settled),
+            detailed_logs: settings.detailed_logs,
+            launch_at_login: self.login_item.map(|item| control::LaunchAtLogin {
+                enabled: item.enabled,
+                needs_approval: item.needs_approval,
+            }),
+            uac_helper: self.uac_helper.map(|helper| control::UacHelper {
+                installed: helper.installed,
+                running: helper.running,
+                busy: self.uac_helper_busy,
+            }),
+            permissions: self.permissions,
+            pending: self.pending.clone(),
+            error: self.error().map(str::to_owned),
+            service_log: service_log.to_owned(),
+            app_log: app_log.to_owned(),
+        }
+    }
+
+    /// `None` if it cannot be told
+    pub fn connection(&self) -> Option<Connection> {
+        if self.link != Link::Connected || self.process == Process::Stopped {
+            return None;
+        }
+        if self.controlling {
+            // the service does not say which one
+            let mut active = self.peers.values().filter(|p| p.state.active);
+            let name = match (active.next(), active.next()) {
+                (Some(peer), None) => Some(peer.name()),
+                _ => None,
+            };
+            return Some(Connection::Controlling(name));
+        }
+        let mut names: Vec<String> = Vec::new();
+        let outgoing = self
+            .peers
+            .values()
+            .filter(|p| p.state.active_addr.is_some());
+        let incoming = self.incoming.iter().filter(|(_, i)| i.entered);
+        for name in outgoing
+            .map(Peer::name)
+            .chain(incoming.map(|(addr, i)| self.incoming_name(addr, i)))
+        {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        if !names.is_empty() {
+            Some(Connection::Connected(names))
+        } else if self.incoming_complete && self.incoming.is_empty() {
+            Some(Connection::Nobody)
+        } else {
+            None
+        }
+    }
+
+    fn incoming_name(&self, addr: &SocketAddr, incoming: &Incoming) -> String {
+        let ip = addr.ip().to_canonical();
+        let mut peers = self.peers.values();
+        if let Some(peer) = peers.find(|p| p.has_ip(ip)) {
+            return peer.name();
+        }
+        self.keys
+            .get(&incoming.fingerprint)
+            // that one names no device
+            .filter(|d| !d.is_empty() && !d.starts_with(APPROVED_VIA))
+            .cloned()
+            .unwrap_or_else(|| "another device".to_owned())
     }
 
     /// the most relevant error message, if any
@@ -366,9 +525,10 @@ impl State {
     /// Whether something needs the user's attention, and whether it may just be
     /// the daemon starting or restarting.
     pub fn attention(&self) -> Attention {
-        let missing = self
-            .permissions
-            .is_some_and(|p| !(p.accessibility && p.input_monitoring && p.post_event));
+        if self.process == Process::Stopped {
+            return Attention::None;
+        }
+        let missing = self.permissions.is_some_and(|p| p.missing().is_some());
         let failed = matches!(
             self.process,
             Process::Exited { .. } | Process::SpawnFailed { .. } | Process::Suspended
@@ -396,12 +556,13 @@ impl State {
         self.peers.iter().map(|(h, p)| (*h, p))
     }
 
-    pub fn peer(&self, handle: ClientHandle) -> Option<&Peer> {
-        self.peers.get(&handle)
+    /// whether the service has told about itself, which it does after the list of peers
+    pub fn synced(&self) -> bool {
+        self.link == Link::Connected && self.capture.is_some() && self.emulation.is_some()
     }
 
-    pub fn fingerprint(&self) -> Option<&str> {
-        self.fingerprint.as_deref()
+    pub fn peer(&self, handle: ClientHandle) -> Option<&Peer> {
+        self.peers.get(&handle)
     }
 
     pub fn pending(&self) -> &[String] {
@@ -414,6 +575,8 @@ pub fn short_fingerprint(fingerprint: &str) -> String {
     fingerprint.split(':').take(4).collect::<Vec<_>>().join(":")
 }
 
+const APPROVED_VIA: &str = "approved via Perry";
+
 /// description stored next to an approved fingerprint in `config.toml`
 pub fn approval_description(now: SystemTime) -> String {
     let days = now
@@ -421,7 +584,7 @@ pub fn approval_description(now: SystemTime) -> String {
         .map(|d| d.as_secs() / 86_400)
         .unwrap_or(0);
     let (year, month, day) = civil_from_days(days as i64);
-    format!("approved via Perry {year:04}-{month:02}-{day:02}")
+    format!("{APPROVED_VIA} {year:04}-{month:02}-{day:02}")
 }
 
 /// (year, month, day) in UTC from days since 1970-01-01
@@ -441,11 +604,10 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
-
     use lan_mouse_ipc::Position;
 
     use super::*;
+    use crate::control::Service;
 
     fn config(host: &str, pos: Position) -> ClientConfig {
         ClientConfig {
@@ -560,22 +722,34 @@ mod tests {
         assert!(state.pending().is_empty());
     }
 
-    #[test]
-    fn status_transitions_of_a_spawned_daemon() {
-        let mut state = State::default();
-        assert_eq!(state.daemon_status(), DaemonStatus::Starting);
-        state.set_process(Process::Spawned);
-        assert_eq!(state.daemon_status(), DaemonStatus::Starting);
-        state.connected(1);
-        assert_eq!(state.daemon_status(), DaemonStatus::Running);
+    /// what the service reports about itself on connect
+    fn report(state: &mut State, capture: Status, emulation: Status) {
+        state.apply(FrontendEvent::CaptureStatus(capture));
+        state.apply(FrontendEvent::EmulationStatus(emulation));
+    }
 
-        state.apply(FrontendEvent::CaptureStatus(Status::Enabled));
-        state.apply(FrontendEvent::EmulationStatus(Status::Disabled));
-        assert_eq!(state.capture(), Some(Status::Enabled));
-        assert_eq!(state.emulation(), Some(Status::Disabled));
+    #[test]
+    fn health_of_a_spawned_daemon() {
+        let mut state = State::default();
+        assert_eq!(state.health(true), Health::Starting);
+        state.set_process(Process::Spawned);
+        assert_eq!(state.health(true), Health::Starting);
+        state.connected(1);
+        assert_eq!(state.health(true), Health::Starting, "nothing reported");
+        assert_eq!(state.service(true), Service::Running);
+
+        // until the backends are up
+        report(&mut state, Status::Disabled, Status::Disabled);
+        assert_eq!(state.health(false), Health::Starting);
+        assert!(matches!(state.health(true), Health::Failing(_)));
+        report(&mut state, Status::Enabled, Status::Enabled);
+        assert_eq!(state.health(false), Health::Running);
 
         state.disconnected();
-        assert_eq!(state.daemon_status(), DaemonStatus::Unreachable);
+        assert_eq!(state.health(false), Health::Starting);
+        assert_eq!(state.service(false), Service::Starting);
+        assert!(matches!(state.health(true), Health::Failing(_)));
+        assert!(matches!(state.service(true), Service::Failed(_)));
         assert_eq!(state.capture(), None);
         assert_eq!(state.emulation(), None);
 
@@ -583,24 +757,21 @@ mod tests {
             code: Some(1),
             retry_in: Duration::from_secs(2),
         });
-        assert_eq!(
-            state.daemon_status().to_string(),
-            "exited with code 1, restarting in 2 s"
-        );
-
+        assert!(matches!(state.health(false), Health::Failing(_)));
+        assert!(matches!(state.service(false), Service::Failed(_)));
         state.set_process(Process::Spawned);
-        assert_eq!(state.daemon_status(), DaemonStatus::Starting);
-        state.connected(1);
-        assert_eq!(state.daemon_status(), DaemonStatus::Running);
+        assert_eq!(state.health(true), Health::Starting);
     }
 
     #[test]
-    fn adopted_status_in_either_order() {
+    fn an_adopted_daemon_is_foreign_in_either_order() {
         let mut state = State::default();
         state.connected(1);
         state.set_process(Process::Adopted);
-        assert_eq!(state.daemon_status(), DaemonStatus::Adopted);
+        assert_eq!(state.service(false), Service::Foreign);
         assert!(!state.process().owned());
+        state.disconnected();
+        assert_eq!(state.service(false), Service::Foreign);
     }
 
     #[test]
@@ -611,26 +782,182 @@ mod tests {
             retry_in: Duration::from_secs(4),
         });
         assert_eq!(state.error(), Some("no such file"));
-        assert_eq!(
-            state.daemon_status().to_string(),
-            "failed to start, retrying in 4 s"
-        );
+        assert!(matches!(state.health(false), Health::Failing(_)));
     }
+
+    const NOTHING_GRANTED: Permissions = Permissions {
+        accessibility: false,
+        input_monitoring: false,
+        post_event: false,
+    };
 
     #[test]
     fn a_suspended_daemon_says_why() {
         let mut state = State::default();
         state.connected(1);
         // even while the connection to the killed daemon is not yet gone
+        state.set_permissions(NOTHING_GRANTED);
         state.set_process(Process::Suspended);
-        assert_eq!(state.daemon_status(), DaemonStatus::Suspended);
-        state.disconnected();
-        assert_eq!(
-            state.daemon_status().to_string(),
-            "stopped until Accessibility is granted"
-        );
+        assert_eq!(state.health(false), Health::Needs("Accessibility"));
+        assert_eq!(state.service(false), Service::NeedsPermission);
+    }
+
+    #[test]
+    fn stopped_wins_over_everything_else() {
+        let mut state = State::default();
+        state.connected(1);
+        state.set_permissions(NOTHING_GRANTED);
+        state.set_process(Process::Stopped);
+        for _ in 0..2 {
+            assert_eq!(state.health(true), Health::Stopped);
+            assert_eq!(state.service(true), Service::Stopped);
+            assert_eq!(state.connection(), None);
+            state.disconnected();
+        }
+    }
+
+    fn named_peer(state: &mut State, handle: ClientHandle, host: &str, connected: bool) {
+        let client = ClientState {
+            active: true,
+            active_addr: connected.then(|| "10.0.0.2:4242".parse().unwrap()),
+            ips: HashSet::from(["10.0.0.2".parse().unwrap()]),
+            ..Default::default()
+        };
+        state.apply(FrontendEvent::State(
+            handle,
+            config(host, Position::Left),
+            client,
+        ));
+    }
+
+    fn spawned() -> State {
+        let mut state = State::default();
         state.set_process(Process::Spawned);
-        assert_eq!(state.daemon_status(), DaemonStatus::Starting);
+        state.connected(1);
+        state
+    }
+
+    fn connected_to(names: &[&str]) -> Option<Connection> {
+        let names = names.iter().map(|n| (*n).to_owned()).collect();
+        Some(Connection::Connected(names))
+    }
+
+    #[test]
+    fn outgoing_connections_and_control() {
+        let mut state = spawned();
+        assert_eq!(state.connection(), Some(Connection::Nobody));
+        named_peer(&mut state, 1, "pc", false);
+        assert_eq!(state.connection(), Some(Connection::Nobody));
+        named_peer(&mut state, 1, "pc", true);
+        assert_eq!(state.connection(), connected_to(&["pc"]));
+
+        state.apply(FrontendEvent::Controlling(true));
+        let pc = Connection::Controlling(Some("pc".to_owned()));
+        assert_eq!(state.connection(), Some(pc));
+        // which of the two is not known
+        named_peer(&mut state, 2, "laptop", false);
+        assert_eq!(state.connection(), Some(Connection::Controlling(None)));
+
+        state.disconnected();
+        assert_eq!(state.connection(), None);
+    }
+
+    fn incoming(entered: bool, addr: &str, fingerprint: &str) -> FrontendEvent {
+        let addr = addr.parse().unwrap();
+        let fingerprint = fingerprint.to_owned();
+        if entered {
+            FrontendEvent::DeviceEntered {
+                fingerprint,
+                addr,
+                pos: Position::Left,
+            }
+        } else {
+            FrontendEvent::DeviceConnected { addr, fingerprint }
+        }
+    }
+
+    #[test]
+    fn incoming_connections_are_only_claimed_while_they_are_certain() {
+        let mut state = spawned();
+        state.apply(incoming(false, "10.0.0.2:50000", "aa"));
+        assert_eq!(state.connection(), None, "its end would not be reported");
+        state.apply(incoming(true, "10.0.0.2:50000", "aa"));
+        assert_eq!(state.connection(), connected_to(&["another device"]));
+        let mut keys = HashMap::from([("aa".to_owned(), "desk".to_owned())]);
+        state.apply(FrontendEvent::AuthorizedUpdated(keys.clone()));
+        assert_eq!(state.connection(), connected_to(&["desk"]));
+        keys.insert("aa".to_owned(), approval_description(UNIX_EPOCH));
+        state.apply(FrontendEvent::AuthorizedUpdated(keys));
+        assert_eq!(state.connection(), connected_to(&["another device"]));
+        // recognized by its address, and only named once
+        named_peer(&mut state, 1, "pc", true);
+        assert_eq!(state.connection(), connected_to(&["pc"]));
+
+        named_peer(&mut state, 1, "pc", false);
+        let gone = "10.0.0.2:50000".parse().unwrap();
+        state.apply(FrontendEvent::IncomingDisconnected(gone));
+        assert_eq!(state.connection(), Some(Connection::Nobody));
+
+        // a reconnect replaces the connection that was never used
+        state.apply(incoming(false, "10.0.0.2:50001", "aa"));
+        state.apply(incoming(false, "10.0.0.2:50002", "aa"));
+        state.apply(incoming(true, "10.0.0.2:50002", "aa"));
+        let gone = "10.0.0.2:50002".parse().unwrap();
+        state.apply(FrontendEvent::IncomingDisconnected(gone));
+        assert_eq!(state.connection(), Some(Connection::Nobody));
+    }
+
+    #[test]
+    fn earlier_connections_of_a_running_service_are_unknown() {
+        let mut state = State::default();
+        state.set_process(Process::Adopted);
+        state.connected(1);
+        assert_eq!(state.connection(), None);
+
+        // our own one, but connected to again
+        let mut state = spawned();
+        state.disconnected();
+        state.connected(2);
+        assert_eq!(state.connection(), None);
+        // a new one starts from nothing, whichever is seen first
+        state.disconnected();
+        state.connected(3);
+        state.set_process(Process::Spawned);
+        assert_eq!(state.connection(), Some(Connection::Nobody));
+    }
+
+    #[test]
+    fn the_window_is_told_what_only_the_app_knows() {
+        let mut state = spawned();
+        report(&mut state, Status::Enabled, Status::Enabled);
+        state.apply(attempt("aa"));
+        state.set_uac_helper(Some(UacHelper {
+            installed: true,
+            running: false,
+        }));
+        state.set_uac_helper_busy(true);
+        state.set_error("boom");
+        let settings = Settings {
+            stopped: false,
+            detailed_logs: true,
+        };
+        let status = state.window_status(false, &settings, Path::new("s"), Path::new("a"));
+        let expected = control::Status {
+            service: Service::Running,
+            detailed_logs: true,
+            launch_at_login: None,
+            uac_helper: Some(control::UacHelper {
+                installed: true,
+                running: false,
+                busy: true,
+            }),
+            permissions: None,
+            pending: vec!["aa".to_owned()],
+            error: Some("boom".to_owned()),
+            service_log: "s".into(),
+            app_log: "a".into(),
+        };
+        assert_eq!(status, expected);
     }
 
     #[test]
@@ -648,7 +975,7 @@ mod tests {
             config: ClientConfig::default(),
             state: ClientState::default(),
         };
-        assert_eq!(peer.name(), "Unnamed peer");
+        assert_eq!(peer.name(), "Unnamed device");
         peer.state.ips.insert("10.0.0.2".parse().unwrap());
         assert_eq!(peer.name(), "10.0.0.2");
         peer.config.fix_ips = vec!["192.168.1.20".parse().unwrap()];

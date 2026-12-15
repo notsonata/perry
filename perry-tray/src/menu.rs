@@ -1,10 +1,11 @@
-//! The dropdown as plain data. The binary turns it into native menu items.
+//! The dropdown as plain data. The binary turns it into native menu items. It is for
+//! daily use and the same on both systems; what is set once is in the settings window.
 
-use lan_mouse_ipc::{ClientHandle, ClipboardStatus, Position, Status};
+use lan_mouse_ipc::{ClientHandle, ClipboardStatus, Status};
 
 use crate::{
-    permissions::Permissions,
-    state::{Process, State, UacHelper, short_fingerprint},
+    control::Page,
+    state::{Connection, Health, Process, State, short_fingerprint},
 };
 
 const MAX_ERROR_CHARS: usize = 90;
@@ -12,28 +13,23 @@ const MAX_ERROR_CHARS: usize = 90;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     SetActive(ClientHandle, bool),
-    SetPosition(ClientHandle, Position),
-    CopyFingerprint,
     Approve(String),
-    EnableCapture,
-    EnableEmulation,
-    OpenConfig,
-    OpenLogs,
-    RestartDaemon,
+    ShareClipboard(bool),
+    /// open the System Settings pane for access to what other apps copied
+    GrantClipboard,
     /// open the Accessibility pane of System Settings
     GrantAccessibility,
     /// open the Input Monitoring pane of System Settings
     GrantInputMonitoring,
     /// start Perry anew, for grants a running process does not pick up
     Relaunch,
-    SetLaunchAtLogin(bool),
-    OpenLoginItems,
-    ShareClipboard(bool),
-    /// open the System Settings pane for access to what other apps copied
-    GrantClipboard,
-    /// install the Windows input helper, or repair it
-    InstallUacHelper,
-    RemoveUacHelper,
+    /// the service
+    Start,
+    Stop,
+    Restart,
+    /// ask a service that cannot be restarted to use the mouse and keyboard again
+    TryAgain,
+    OpenWindow(Page),
     Quit,
 }
 
@@ -51,10 +47,6 @@ pub enum Entry {
         checked: bool,
         enabled: bool,
         action: Action,
-    },
-    Submenu {
-        label: String,
-        entries: Vec<Entry>,
     },
     Separator,
 }
@@ -86,24 +78,18 @@ fn same_structure(a: &[Entry], b: &[Entry]) -> bool {
             (Entry::Label(_), Entry::Label(_)) | (Entry::Separator, Entry::Separator) => true,
             (Entry::Item { action: a, .. }, Entry::Item { action: b, .. })
             | (Entry::Check { action: a, .. }, Entry::Check { action: b, .. }) => same_target(a, b),
-            (Entry::Submenu { entries: a, .. }, Entry::Submenu { entries: b, .. }) => {
-                same_structure(a, b)
-            }
             _ => false,
         })
 }
 
+/// Start and Stop are different items: a click that was made on one and arrives late must
+/// not do the other.
 fn same_target(a: &Action, b: &Action) -> bool {
     match (a, b) {
         // the flag follows the check mark; the item stays the peer's
         (Action::SetActive(a, _), Action::SetActive(b, _)) => a == b,
-        (Action::SetLaunchAtLogin(_), Action::SetLaunchAtLogin(_)) => true,
         // the same item, whichever way a click would go
         (Action::ShareClipboard(_), Action::ShareClipboard(_)) => true,
-        (
-            Action::InstallUacHelper | Action::RemoveUacHelper,
-            Action::InstallUacHelper | Action::RemoveUacHelper,
-        ) => true,
         _ => a == b,
     }
 }
@@ -113,37 +99,6 @@ fn item(label: impl Into<String>, action: Action) -> Entry {
         label: label.into(),
         enabled: true,
         action,
-    }
-}
-
-/// `missing`: the permission without which the daemon's report means nothing
-fn status_label(name: &str, status: Option<Status>, missing: Option<&str>) -> Entry {
-    let status = match (missing, status) {
-        (Some(permission), _) => return Entry::Label(format!("{name}: needs {permission}")),
-        (None, Some(Status::Enabled)) => "Enabled",
-        (None, Some(Status::Disabled)) => "Disabled",
-        (None, None) => "unknown",
-    };
-    Entry::Label(format!("{name}: {status}"))
-}
-
-fn capture_needs(permissions: Permissions) -> Option<&'static str> {
-    if !permissions.accessibility {
-        Some("Accessibility")
-    } else if !permissions.input_monitoring {
-        Some("Input Monitoring")
-    } else {
-        None
-    }
-}
-
-fn emulation_needs(permissions: Permissions) -> Option<&'static str> {
-    if !permissions.accessibility {
-        Some("Accessibility")
-    } else if !permissions.post_event {
-        Some("input control (Accessibility)")
-    } else {
-        None
     }
 }
 
@@ -159,215 +114,184 @@ fn emulation_unverified(state: &State) -> bool {
         && state.emulation() == Some(Status::Enabled)
 }
 
-/// A running service is removed by a click; one that is installed but not
-/// running is installed again, which repairs it.
-fn uac_helper_entry(helper: UacHelper, busy: bool) -> Entry {
-    let (label, action) = match (helper.installed, helper.running) {
-        (true, true) => ("Allow input on UAC prompts", Action::RemoveUacHelper),
-        (true, false) => (
-            "Allow input on UAC prompts (not running)",
-            Action::InstallUacHelper,
-        ),
-        (false, _) => ("Allow input on UAC prompts", Action::InstallUacHelper),
+fn status_entries(state: &State, health: &Health) -> Vec<Entry> {
+    let foreign = *state.process() == Process::Adopted;
+    let status = match health {
+        Health::Running if foreign => "Perry is running (started elsewhere)".to_owned(),
+        Health::Running => "Perry is running".to_owned(),
+        Health::Starting => "Perry is starting…".to_owned(),
+        Health::Stopped => "Perry is stopped".to_owned(),
+        Health::Needs(permission) => format!("Perry needs {permission}"),
+        Health::Failing(reason) => format!("Perry is not working: {reason}"),
     };
-    Entry::Check {
-        label: label.to_owned(),
-        checked: helper.installed,
-        // a second install or removal cannot start meanwhile
-        enabled: !busy,
-        action,
-    }
-}
-
-/// Nothing where the daemon cannot use the clipboard.
-fn clipboard_entries(status: ClipboardStatus) -> Vec<Entry> {
-    if status == ClipboardStatus::Unsupported {
-        return vec![];
-    }
-    let on = status != ClipboardStatus::Disabled;
-    let mut entries = vec![Entry::Check {
-        label: "Share clipboard text".to_owned(),
-        checked: on,
-        enabled: true,
-        action: Action::ShareClipboard(!on),
-    }];
-    // texts from the other machine still arrive
-    if status == ClipboardStatus::AccessDenied {
-        entries.push(item(
-            "Allow reading the clipboard in System Settings…",
-            Action::GrantClipboard,
+    let mut entries = vec![Entry::Label(status)];
+    if *health == Health::Running && emulation_unverified(state) {
+        entries.push(Entry::Label(
+            "If this Mac cannot be controlled, quit the other Lan Mouse".to_owned(),
         ));
     }
     entries
 }
 
-pub fn menu_model(state: &State) -> Vec<Entry> {
-    let permissions = state.permissions();
-    let capture_needs = permissions.and_then(capture_needs);
-    let emulation_needs = permissions.and_then(emulation_needs);
-    let mut menu = vec![
-        Entry::Label(format!("Daemon: {}", state.daemon_status())),
-        status_label("Capture", state.capture(), capture_needs),
-    ];
-    if emulation_needs.is_none() && emulation_unverified(state) {
-        menu.push(Entry::Label(
-            "Emulation: Lan Mouse service needs a restart to apply permissions".to_owned(),
-        ));
-        menu.push(Entry::Label(
-            "Stop that service and Perry starts its own".to_owned(),
-        ));
-    } else {
-        menu.push(status_label(
-            "Emulation",
-            state.emulation(),
-            emulation_needs,
-        ));
+fn connection_label(connection: &Connection) -> String {
+    match connection {
+        Connection::Controlling(Some(name)) => format!("Controlling {name}"),
+        Connection::Controlling(None) => "Controlling another device".to_owned(),
+        Connection::Connected(names) => format!("Connected to {}", names.join(", ")),
+        Connection::Nobody => "No device connected".to_owned(),
     }
-    if let Some(error) = state.error() {
-        let mut short: String = error.chars().take(MAX_ERROR_CHARS).collect();
-        if short.len() < error.len() {
-            short.push('…');
-        }
-        menu.push(Entry::Label(format!("Error: {short}")));
+}
+
+fn shortened(error: &str) -> String {
+    let mut short: String = error.chars().take(MAX_ERROR_CHARS).collect();
+    if short.len() < error.len() {
+        short.push('…');
     }
-    if let Some(permissions) = permissions {
+    short
+}
+
+/// what to do about missing permissions and the like
+fn remedies(state: &State, health: &Health) -> Vec<Entry> {
+    // before it is started, the service needs nothing
+    if *health == Health::Stopped {
+        return vec![];
+    }
+    let mut entries = vec![];
+    let disabled = [state.capture(), state.emulation()].contains(&Some(Status::Disabled));
+    if let Some(permissions) = state.permissions() {
         // input control is granted through the Accessibility pane as well
         if !permissions.accessibility || !permissions.post_event {
-            menu.push(item("Grant Accessibility…", Action::GrantAccessibility));
+            entries.push(item("Allow Accessibility…", Action::GrantAccessibility));
         }
         // Accessibility comes first and usually covers Input Monitoring
         if permissions.accessibility && !permissions.input_monitoring {
-            menu.push(item(
-                "Grant Input Monitoring…",
+            entries.push(item(
+                "Allow Input Monitoring…",
                 Action::GrantInputMonitoring,
             ));
         }
-        let stuck = capture_needs.is_some()
-            || emulation_needs.is_some()
-            || state.capture() == Some(Status::Disabled)
-            || state.emulation() == Some(Status::Disabled);
-        if stuck && state.relaunchable() {
-            menu.push(item("Relaunch Perry", Action::Relaunch));
+        if (permissions.missing().is_some() || disabled) && state.relaunchable() {
+            entries.push(item("Relaunch Perry", Action::Relaunch));
         }
     }
-    menu.push(Entry::Separator);
-
-    let mut peers = state.peers().peekable();
-    if peers.peek().is_none() {
-        menu.push(Entry::Label("No peers configured".to_owned()));
+    // our own service is restarted instead
+    if disabled && !matches!(health, Health::Needs(_)) && *state.process() == Process::Adopted {
+        entries.push(item("Try again", Action::TryAgain));
     }
-    for (handle, peer) in peers {
-        let name = peer.name();
-        menu.push(Entry::Check {
-            label: format!("{name} ({})", peer.config.pos),
-            checked: peer.state.active,
-            enabled: true,
-            action: Action::SetActive(handle, !peer.state.active),
-        });
-        let positions = [
-            Position::Left,
-            Position::Right,
-            Position::Top,
-            Position::Bottom,
-        ];
-        menu.push(Entry::Submenu {
-            label: format!("Position of {name}"),
-            entries: positions
-                .into_iter()
-                .map(|pos| Entry::Check {
-                    label: pos.to_string(),
-                    checked: peer.config.pos == pos,
-                    enabled: true,
-                    action: Action::SetPosition(handle, pos),
-                })
-                .collect(),
-        });
+    // texts from the other machine still arrive
+    if state.clipboard() == Some(ClipboardStatus::AccessDenied) {
+        entries.push(item("Allow reading the clipboard…", Action::GrantClipboard));
     }
-    menu.push(Entry::Separator);
+    entries
+}
 
-    menu.push(Entry::Item {
-        label: "Copy this device's fingerprint".to_owned(),
-        enabled: state.fingerprint().is_some(),
-        action: Action::CopyFingerprint,
-    });
+/// Nothing where the service cannot use the clipboard.
+fn clipboard_entry(status: ClipboardStatus) -> Option<Entry> {
+    let on = match status {
+        ClipboardStatus::Unsupported => return None,
+        ClipboardStatus::Disabled => false,
+        ClipboardStatus::Enabled | ClipboardStatus::AccessDenied => true,
+    };
+    Some(Entry::Check {
+        label: "Share clipboard text".to_owned(),
+        checked: on,
+        enabled: true,
+        action: Action::ShareClipboard(!on),
+    })
+}
+
+fn service_entries(process: &Process) -> Vec<Entry> {
+    match process {
+        Process::Stopped => vec![item("Start", Action::Start)],
+        // a restart would not bring back the permission
+        Process::Suspended => vec![item("Stop", Action::Stop)],
+        Process::Spawned | Process::Exited { .. } | Process::SpawnFailed { .. } => {
+            vec![item("Stop", Action::Stop), item("Restart", Action::Restart)]
+        }
+        // not ours, or not known yet
+        Process::Adopted | Process::Pending => vec![],
+    }
+}
+
+/// `settled`: see [`State::health`]
+pub fn menu_model(state: &State, settled: bool) -> Vec<Entry> {
+    let health = state.health(settled);
+    let mut first = status_entries(state, &health);
+    first.extend(
+        state
+            .connection()
+            .map(|c| Entry::Label(connection_label(&c))),
+    );
+    if let Some(error) = state.error() {
+        first.push(Entry::Label(format!("Problem: {}", shortened(error))));
+    }
+    first.extend(remedies(state, &health));
     for fp in state.pending() {
-        menu.push(item(
-            format!("Approve connection from {}…", short_fingerprint(fp)),
+        first.push(item(
+            format!("Approve new device {}…", short_fingerprint(fp)),
             Action::Approve(fp.clone()),
         ));
     }
-    if state.capture() == Some(Status::Disabled) && capture_needs.is_none() {
-        menu.push(item("Re-enable capture", Action::EnableCapture));
-    }
-    if state.emulation() == Some(Status::Disabled) && emulation_needs.is_none() {
-        menu.push(item("Re-enable emulation", Action::EnableEmulation));
-    }
-    menu.push(Entry::Separator);
 
-    menu.push(item("Open config file", Action::OpenConfig));
-    menu.push(item("Open logs", Action::OpenLogs));
-    menu.extend(state.clipboard().into_iter().flat_map(clipboard_entries));
-    if let Some(login_item) = state.login_item() {
-        // a registration awaiting approval is one that can still be taken back
-        let registered = login_item.enabled || login_item.needs_approval;
-        let label = if login_item.needs_approval {
-            "Launch at login (needs approval)"
-        } else {
-            "Launch at login"
-        };
-        menu.push(Entry::Check {
-            label: label.to_owned(),
-            checked: registered,
+    let mut devices: Vec<Entry> = state
+        .peers()
+        .map(|(handle, peer)| Entry::Check {
+            label: format!("{} ({})", peer.name(), peer.config.pos),
+            checked: peer.state.active,
             enabled: true,
-            action: Action::SetLaunchAtLogin(!registered),
-        });
-        if login_item.needs_approval {
-            menu.push(item("Open Login Items settings…", Action::OpenLoginItems));
-        }
+            action: Action::SetActive(handle, !peer.state.active),
+        })
+        .collect();
+    // only once the service has told that there are none
+    if devices.is_empty() && state.synced() {
+        devices.push(item("Set up a device…", Action::OpenWindow(Page::Devices)));
     }
-    if let Some(helper) = state.uac_helper() {
-        menu.push(uac_helper_entry(helper, state.uac_helper_busy()));
-    }
-    menu.push(Entry::Separator);
+    devices.extend(state.clipboard().and_then(clipboard_entry));
 
-    if state.process().owned() && *state.process() != Process::Suspended {
-        menu.push(item("Restart daemon", Action::RestartDaemon));
-    }
-    menu.push(item("Quit Perry", Action::Quit));
-    menu
+    let last = vec![
+        item("Settings…", Action::OpenWindow(Page::default())),
+        item("Logs…", Action::OpenWindow(Page::Logs)),
+        item("Quit Perry", Action::Quit),
+    ];
+    [first, devices, service_entries(state.process()), last]
+        .into_iter()
+        .filter(|group| !group.is_empty())
+        .collect::<Vec<_>>()
+        .join(&Entry::Separator)
 }
 
 #[cfg(test)]
 mod tests {
-    use lan_mouse_ipc::{ClientConfig, ClientState, FrontendEvent};
+    use std::time::Duration;
+
+    use lan_mouse_ipc::{ClientConfig, ClientState, FrontendEvent, Position};
 
     use super::*;
-    use crate::state::LoginItem;
+    use crate::permissions::Permissions;
 
-    /// all actions in the menu, including submenus, that can be clicked
+    /// all actions in the menu that can be clicked
     fn actions(menu: &[Entry]) -> Vec<Action> {
         menu.iter()
-            .flat_map(|entry| match entry {
+            .filter_map(|entry| match entry {
                 Entry::Item {
                     enabled: true,
                     action,
                     ..
                 }
-                | Entry::Check { action, .. } => vec![action.clone()],
-                Entry::Submenu { entries, .. } => actions(entries),
-                _ => vec![],
+                | Entry::Check { action, .. } => Some(action.clone()),
+                _ => None,
             })
             .collect()
     }
 
+    /// all texts, with `-` for separators
     fn labels(menu: &[Entry]) -> Vec<&str> {
         menu.iter()
-            .filter_map(|entry| match entry {
-                Entry::Label(label)
-                | Entry::Item { label, .. }
-                | Entry::Check { label, .. }
-                | Entry::Submenu { label, .. } => Some(label.as_str()),
-                Entry::Separator => None,
+            .map(|entry| match entry {
+                Entry::Label(label) | Entry::Item { label, .. } | Entry::Check { label, .. } => {
+                    label.as_str()
+                }
+                Entry::Separator => "-",
             })
             .collect()
     }
@@ -385,97 +309,176 @@ mod tests {
         FrontendEvent::Created(handle, config, state)
     }
 
+    /// our own service, connected and reporting that everything works
+    fn running() -> State {
+        let mut state = State::default();
+        state.set_process(Process::Spawned);
+        state.connected(1);
+        state.apply(FrontendEvent::Enumerate(vec![]));
+        report(&mut state, Status::Enabled, Status::Enabled);
+        state
+    }
+
+    fn report(state: &mut State, capture: Status, emulation: Status) {
+        state.apply(FrontendEvent::CaptureStatus(capture));
+        state.apply(FrontendEvent::EmulationStatus(emulation));
+    }
+
+    fn status(state: &State) -> String {
+        labels(&menu_model(state, true))[0].to_owned()
+    }
+
+    const LAST: [&str; 3] = ["Settings…", "Logs…", "Quit Perry"];
+
+    fn assert_menu(state: &State, expected: &[&str]) {
+        let expected: Vec<_> = expected.iter().chain(&LAST).copied().collect();
+        assert_eq!(labels(&menu_model(state, true)), expected);
+    }
+
     #[test]
     fn initial_menu() {
-        let menu = menu_model(&State::default());
-        assert_eq!(
-            labels(&menu),
-            [
-                "Daemon: starting",
-                "Capture: unknown",
-                "Emulation: unknown",
-                "No peers configured",
-                "Copy this device's fingerprint",
-                "Open config file",
-                "Open logs",
-                "Quit Perry",
-            ]
-        );
-        assert_eq!(
-            actions(&menu),
-            [Action::OpenConfig, Action::OpenLogs, Action::Quit]
-        );
+        assert_menu(&State::default(), &["Perry is starting…", "-"]);
     }
 
     #[test]
-    fn peer_entries_follow_the_state() {
-        let mut state = State::default();
+    fn the_menu_of_a_running_service() {
+        let mut state = running();
+        let without = [
+            "Perry is running",
+            "No device connected",
+            "-",
+            "Set up a device…",
+            "-",
+            "Stop",
+            "Restart",
+            "-",
+        ];
+        assert_menu(&state, &without);
         state.apply(peer(3, true));
-        let menu = menu_model(&state);
-        assert!(labels(&menu).contains(&"windows-pc (right)"));
-        let actions = actions(&menu);
-        assert!(actions.contains(&Action::SetActive(3, false)));
-        assert!(actions.contains(&Action::SetPosition(3, Position::Top)));
+        state.apply(FrontendEvent::ClipboardStatus(ClipboardStatus::Enabled));
+        let with = [
+            "Perry is running",
+            "No device connected",
+            "-",
+            "windows-pc (right)",
+            "Share clipboard text",
+            "-",
+            "Stop",
+            "Restart",
+            "-",
+        ];
+        assert_menu(&state, &with);
+        state.apply(FrontendEvent::Controlling(true));
+        assert!(labels(&menu_model(&state, true)).contains(&"Controlling windows-pc"));
+    }
 
-        let positions = menu
-            .iter()
-            .find_map(|e| match e {
-                Entry::Submenu { entries, .. } => Some(entries),
-                _ => None,
-            })
-            .unwrap();
-        let checked: Vec<bool> = positions
-            .iter()
-            .map(|e| matches!(e, Entry::Check { checked: true, .. }))
-            .collect();
-        assert_eq!(checked, [false, true, false, false]);
+    #[test]
+    fn a_stopped_service_can_only_be_started() {
+        let mut state = running();
+        state.set_permissions(permissions(false, false, false));
+        state.set_process(Process::Stopped);
+        state.disconnected();
+        assert_menu(&state, &["Perry is stopped", "-", "Start", "-"]);
+    }
 
+    #[test]
+    fn a_foreign_service_can_neither_be_stopped_nor_restarted() {
+        let mut state = running();
+        state.set_process(Process::Adopted);
+        assert_eq!(status(&state), "Perry is running (started elsewhere)");
+        let actions = actions(&menu_model(&state, true));
+        for action in [Action::Start, Action::Stop, Action::Restart] {
+            assert!(!actions.contains(&action), "{action:?}");
+        }
+    }
+
+    #[test]
+    fn a_failing_service_says_so_and_can_be_stopped() {
+        let retry_in = Duration::from_secs(1);
+        let exited = Process::Exited {
+            code: None,
+            retry_in,
+        };
+        let error = "no such file".to_owned();
+        let unstartable = Process::SpawnFailed { error, retry_in };
+        for process in [exited, unstartable] {
+            let mut state = State::default();
+            state.set_process(process);
+            assert!(status(&state).starts_with("Perry is not working: "));
+            let actions = actions(&menu_model(&state, true));
+            assert!(actions.contains(&Action::Stop));
+            assert!(actions.contains(&Action::Restart));
+        }
+    }
+
+    #[test]
+    fn a_suspended_service_can_be_stopped_but_not_restarted() {
+        let mut state = State::default();
+        state.set_permissions(permissions(false, false, false));
+        state.set_process(Process::Suspended);
+        assert_eq!(status(&state), "Perry needs Accessibility");
+        let actions = actions(&menu_model(&state, true));
+        assert!(actions.contains(&Action::Stop));
+        assert!(!actions.contains(&Action::Restart));
+    }
+
+    #[test]
+    fn device_entries_follow_the_state() {
+        let mut state = running();
+        state.apply(peer(3, true));
+        let menu = menu_model(&state, true);
+        assert!(actions(&menu).contains(&Action::SetActive(3, false)));
+        assert!(!labels(&menu).contains(&"Set up a device…"));
         state.apply(FrontendEvent::Deleted(3));
-        assert!(labels(&menu_model(&state)).contains(&"No peers configured"));
+        assert!(labels(&menu_model(&state, true)).contains(&"Set up a device…"));
     }
 
     #[test]
-    fn re_enable_only_when_disabled() {
-        let mut state = State::default();
-        state.apply(FrontendEvent::CaptureStatus(Status::Disabled));
-        state.apply(FrontendEvent::EmulationStatus(Status::Enabled));
-        let menu = menu_model(&state);
-        assert!(labels(&menu).contains(&"Capture: Disabled"));
-        assert!(labels(&menu).contains(&"Emulation: Enabled"));
-        assert!(actions(&menu).contains(&Action::EnableCapture));
-        assert!(!actions(&menu).contains(&Action::EnableEmulation));
+    fn disabled_input_is_a_failure_once_it_lasts() {
+        let mut state = running();
+        for (capture, emulation) in [
+            (Status::Disabled, Status::Enabled),
+            (Status::Enabled, Status::Disabled),
+            (Status::Disabled, Status::Disabled),
+        ] {
+            report(&mut state, capture, emulation);
+            let early = menu_model(&state, false);
+            assert_eq!(labels(&early)[0], "Perry is starting…");
+            assert!(status(&state).starts_with("Perry is not working: "));
+            // restarting covers it for our own service
+            assert!(!actions(&menu_model(&state, true)).contains(&Action::TryAgain));
+            state.set_process(Process::Adopted);
+            assert!(actions(&menu_model(&state, true)).contains(&Action::TryAgain));
+            // which cannot help without the permission
+            let mut denied = State::default();
+            denied.set_process(Process::Adopted);
+            denied.connected(1);
+            denied.set_permissions(permissions(false, false, false));
+            report(&mut denied, capture, emulation);
+            assert!(!actions(&menu_model(&denied, true)).contains(&Action::TryAgain));
+            state.set_process(Process::Spawned);
+        }
     }
 
     #[test]
-    fn fingerprint_and_approval_entries() {
-        let mut state = State::default();
-        state.apply(FrontendEvent::PublicKeyFingerprint("11:22".to_owned()));
+    fn approval_entries() {
+        let mut state = running();
         let fp = "aa:bb:cc:dd:ee:ff".to_owned();
         for _ in 0..2 {
             state.apply(FrontendEvent::ConnectionAttempt {
                 fingerprint: fp.clone(),
             });
         }
-        let menu = menu_model(&state);
-        assert!(actions(&menu).contains(&Action::CopyFingerprint));
+        let menu = menu_model(&state, true);
         let approvals: Vec<_> = labels(&menu)
             .into_iter()
             .filter(|l| l.starts_with("Approve"))
             .collect();
-        assert_eq!(approvals, ["Approve connection from aa:bb:cc:dd…"]);
+        assert_eq!(approvals, ["Approve new device aa:bb:cc:dd…"]);
         assert!(actions(&menu).contains(&Action::Approve(fp.clone())));
 
         state.approve(&fp);
-        assert!(!actions(&menu_model(&state)).contains(&Action::Approve(fp)));
-    }
-
-    #[test]
-    fn restart_only_for_an_owned_daemon() {
-        let mut state = State::default();
-        state.set_process(Process::Adopted);
-        assert!(!actions(&menu_model(&state)).contains(&Action::RestartDaemon));
-        state.set_process(Process::Spawned);
-        assert!(actions(&menu_model(&state)).contains(&Action::RestartDaemon));
+        assert!(!actions(&menu_model(&state, true)).contains(&Action::Approve(fp)));
     }
 
     fn permissions(accessibility: bool, input_monitoring: bool, post_event: bool) -> Permissions {
@@ -486,359 +489,187 @@ mod tests {
         }
     }
 
-    /// a daemon that claims everything works, as it does with dummy emulation
-    fn enabled_state() -> State {
-        let mut state = State::default();
-        state.apply(FrontendEvent::CaptureStatus(Status::Enabled));
-        state.apply(FrontendEvent::EmulationStatus(Status::Enabled));
-        state
-    }
-
     #[test]
-    fn missing_accessibility_overrides_the_daemon_status() {
-        let mut state = enabled_state();
-        state.set_permissions(permissions(false, false, false));
-        let menu = menu_model(&state);
-        let labels = labels(&menu);
-        assert!(labels.contains(&"Capture: needs Accessibility"));
-        assert!(labels.contains(&"Emulation: needs Accessibility"));
-        assert!(!labels.iter().any(|l| l.ends_with("Enabled")));
-        let actions = actions(&menu);
-        assert!(actions.contains(&Action::GrantAccessibility));
-        assert!(!actions.contains(&Action::GrantInputMonitoring));
-        assert!(!actions.contains(&Action::Relaunch), "not from a bundle");
-
-        // re-enabling cannot help either
-        state.apply(FrontendEvent::CaptureStatus(Status::Disabled));
-        state.apply(FrontendEvent::EmulationStatus(Status::Disabled));
-        let actions = self::actions(&menu_model(&state));
-        assert!(!actions.contains(&Action::EnableCapture));
-        assert!(!actions.contains(&Action::EnableEmulation));
-    }
-
-    #[test]
-    fn missing_input_monitoring_only_affects_capture() {
-        let mut state = enabled_state();
-        state.set_permissions(permissions(true, false, true));
-        let menu = menu_model(&state);
-        assert!(labels(&menu).contains(&"Capture: needs Input Monitoring"));
-        assert!(labels(&menu).contains(&"Emulation: Enabled"));
-        let actions = actions(&menu);
-        assert!(actions.contains(&Action::GrantInputMonitoring));
-        assert!(!actions.contains(&Action::GrantAccessibility));
-    }
-
-    #[test]
-    fn missing_input_control_only_affects_emulation() {
-        let mut state = enabled_state();
-        state.set_permissions(permissions(true, true, false));
-        let menu = menu_model(&state);
-        assert!(labels(&menu).contains(&"Capture: Enabled"));
-        assert!(labels(&menu).contains(&"Emulation: needs input control (Accessibility)"));
-        assert!(actions(&menu).contains(&Action::GrantAccessibility));
+    fn a_missing_permission_overrides_what_the_service_reports() {
+        // it claims that everything works, as it does with dummy emulation
+        let accessibility = Action::GrantAccessibility;
+        let input_monitoring = Action::GrantInputMonitoring;
+        for (granted, needs, offered, other) in [
+            (
+                permissions(false, false, false),
+                "Perry needs Accessibility",
+                &accessibility,
+                &input_monitoring,
+            ),
+            (
+                permissions(true, false, true),
+                "Perry needs Input Monitoring",
+                &input_monitoring,
+                &accessibility,
+            ),
+            (
+                permissions(true, true, false),
+                "Perry needs Accessibility",
+                &accessibility,
+                &input_monitoring,
+            ),
+        ] {
+            let mut state = running();
+            state.set_permissions(granted);
+            assert_eq!(status(&state), needs);
+            let actions = actions(&menu_model(&state, true));
+            assert!(actions.contains(offered));
+            assert!(!actions.contains(other));
+            assert!(!actions.contains(&Action::Relaunch), "not from a bundle");
+        }
     }
 
     #[test]
     fn full_permissions_add_nothing() {
-        let mut state = enabled_state();
+        let mut state = running();
         state.set_relaunchable(true);
-        let without = menu_model(&state);
+        let without = menu_model(&state, true);
         state.set_permissions(permissions(true, true, true));
-        assert_eq!(menu_model(&state), without);
+        assert_eq!(menu_model(&state, true), without);
     }
 
     #[test]
-    fn a_grant_does_not_make_an_adopted_daemon_emulate() {
-        const RESTART: &str = "Emulation: Lan Mouse service needs a restart to apply permissions";
-        let mut state = enabled_state();
+    fn a_grant_does_not_make_a_foreign_service_emulate() {
+        const HINT: &str = "If this Mac cannot be controlled, quit the other Lan Mouse";
+        let hinted = |state: &State| labels(&menu_model(state, true)).contains(&HINT);
+        let mut state = running();
         state.set_process(Process::Adopted);
-        state.set_permissions(permissions(false, false, false));
-        assert!(labels(&menu_model(&state)).contains(&"Emulation: needs Accessibility"));
-
-        // granted after adoption; the daemon still says "Enabled"
+        // Windows has no such fallback
+        assert!(!hinted(&state));
         state.set_permissions(permissions(true, true, true));
-        let menu = menu_model(&state);
-        assert!(labels(&menu).contains(&RESTART));
-        assert!(!labels(&menu).contains(&"Emulation: Enabled"));
-        assert!(labels(&menu).contains(&"Capture: Enabled"));
-
-        // nor can it be told for one adopted with all grants already there
-        let mut fresh = enabled_state();
-        fresh.set_permissions(permissions(true, true, true));
-        fresh.set_process(Process::Adopted);
-        assert!(labels(&menu_model(&fresh)).contains(&RESTART));
-
-        // what the daemon says about not emulating is believed
-        state.apply(FrontendEvent::EmulationStatus(Status::Disabled));
-        assert!(labels(&menu_model(&state)).contains(&"Emulation: Disabled"));
-
-        // our own daemon is restarted on a grant, so it can be believed
-        state.apply(FrontendEvent::EmulationStatus(Status::Enabled));
+        assert!(hinted(&state));
+        // what it says about not emulating is believed
+        report(&mut state, Status::Enabled, Status::Disabled);
+        assert!(!hinted(&state));
+        // our own one is restarted on a grant
+        report(&mut state, Status::Enabled, Status::Enabled);
         state.set_process(Process::Spawned);
-        let menu = menu_model(&state);
-        assert!(labels(&menu).contains(&"Emulation: Enabled"));
-        assert!(!labels(&menu).contains(&RESTART));
-    }
-
-    #[test]
-    fn without_permissions_an_adopted_daemon_is_believed() {
-        // Windows
-        let mut state = enabled_state();
-        state.set_process(Process::Adopted);
-        assert!(labels(&menu_model(&state)).contains(&"Emulation: Enabled"));
+        assert!(!hinted(&state));
     }
 
     #[test]
     fn relaunch_is_offered_while_something_is_stuck() {
-        let mut state = enabled_state();
+        let mut state = running();
         state.set_relaunchable(true);
         state.set_permissions(permissions(false, false, false));
-        assert!(actions(&menu_model(&state)).contains(&Action::Relaunch));
-
-        // granted, but the daemon still did not come up
+        let offered = |state: &State| actions(&menu_model(state, true)).contains(&Action::Relaunch);
+        assert!(offered(&state));
         state.set_permissions(permissions(true, true, true));
-        state.apply(FrontendEvent::CaptureStatus(Status::Disabled));
-        let actions = actions(&menu_model(&state));
-        assert!(actions.contains(&Action::Relaunch));
-        assert!(actions.contains(&Action::EnableCapture));
+        assert!(!offered(&state));
+        // granted, but the service still did not come up
+        report(&mut state, Status::Disabled, Status::Enabled);
+        assert!(offered(&state));
     }
 
     #[test]
-    fn a_suspended_daemon_cannot_be_restarted_from_the_menu() {
-        let mut state = State::default();
-        state.set_process(Process::Suspended);
-        assert!(!actions(&menu_model(&state)).contains(&Action::RestartDaemon));
-    }
-
-    #[test]
-    fn launch_at_login_is_hidden_where_unsupported() {
-        let state = State::default();
-        assert!(!labels(&menu_model(&state)).contains(&"Launch at login"));
-    }
-
-    #[test]
-    fn launch_at_login_follows_the_state() {
-        let mut state = State::default();
-        state.set_login_item(Some(LoginItem::default()));
-        let off = menu_model(&state);
-        assert!(actions(&off).contains(&Action::SetLaunchAtLogin(true)));
-        assert!(!actions(&off).contains(&Action::OpenLoginItems));
-
-        state.set_login_item(Some(LoginItem {
-            enabled: true,
-            needs_approval: false,
-        }));
-        let on = menu_model(&state);
-        assert!(actions(&on).contains(&Action::SetLaunchAtLogin(false)));
-        assert_eq!(menu_update(Some(&off), &on), Update::InPlace);
-
-        state.set_login_item(Some(LoginItem {
-            enabled: false,
-            needs_approval: true,
-        }));
-        let waiting = menu_model(&state);
-        assert!(actions(&waiting).contains(&Action::OpenLoginItems));
-    }
-
-    #[test]
-    fn a_pending_login_registration_can_be_cancelled() {
-        let mut state = State::default();
-        state.set_login_item(Some(LoginItem {
-            enabled: false,
-            needs_approval: true,
-        }));
-        let menu = menu_model(&state);
-        assert!(menu.contains(&Entry::Check {
-            label: "Launch at login (needs approval)".to_owned(),
-            checked: true,
-            enabled: true,
-            // a click unregisters, rather than registering again
-            action: Action::SetLaunchAtLogin(false),
-        }));
-        assert!(!actions(&menu).contains(&Action::SetLaunchAtLogin(true)));
-
-        state.set_login_item(Some(LoginItem::default()));
-        assert!(menu_model(&state).contains(&Entry::Check {
-            label: "Launch at login".to_owned(),
-            checked: false,
-            enabled: true,
-            action: Action::SetLaunchAtLogin(true),
-        }));
-    }
-
-    #[test]
-    fn the_clipboard_item_follows_the_daemon() {
+    fn the_clipboard_item_follows_the_service() {
         let entry = |state: &State| {
-            menu_model(state).into_iter().find(|entry| {
+            menu_model(state, true).into_iter().find(|entry| {
                 matches!(entry, Entry::Check { label, .. } if label.starts_with("Share clipboard"))
             })
         };
-        let mut state = State::default();
+        let mut state = running();
         assert_eq!(entry(&state), None);
         let mut set = |status| {
             state.apply(FrontendEvent::ClipboardStatus(status));
-            (entry(&state), menu_model(&state))
+            (entry(&state), menu_model(&state, true))
         };
-        let check = |label: &str, checked, action| {
+        let check = |checked| {
             Some(Entry::Check {
-                label: label.to_owned(),
+                label: "Share clipboard text".to_owned(),
                 checked,
                 enabled: true,
-                action,
+                action: Action::ShareClipboard(!checked),
             })
         };
 
         assert_eq!(set(ClipboardStatus::Unsupported).0, None);
         let (on, shown) = set(ClipboardStatus::Enabled);
-        let action = Action::ShareClipboard(false);
-        assert_eq!(on, check("Share clipboard text", true, action));
+        assert_eq!(on, check(true));
         let (off, next) = set(ClipboardStatus::Disabled);
-        let action = Action::ShareClipboard(true);
-        assert_eq!(off, check("Share clipboard text", false, action));
+        assert_eq!(off, check(false));
         assert_eq!(menu_update(Some(&shown), &next), Update::InPlace);
         // it can still be switched off, and there is a way to allow it
         let (denied, menu) = set(ClipboardStatus::AccessDenied);
-        let action = Action::ShareClipboard(false);
-        assert_eq!(denied, check("Share clipboard text", true, action));
+        assert_eq!(denied, check(true));
         assert!(actions(&menu).contains(&Action::GrantClipboard));
         assert!(!actions(&shown).contains(&Action::GrantClipboard));
 
-        // a new daemon has to report it again
+        // a new service has to report it again
         state.disconnected();
         assert_eq!(entry(&state), None);
     }
 
-    fn uac_entry(menu: &[Entry]) -> Option<&Entry> {
-        menu.iter().find(|entry| {
-            matches!(entry, Entry::Check { label, .. } if label.starts_with("Allow input on UAC"))
-        })
-    }
-
-    fn uac_state(installed: bool, running: bool, busy: bool) -> State {
-        let mut state = State::default();
-        state.set_uac_helper(Some(UacHelper { installed, running }));
-        state.set_uac_helper_busy(busy);
-        state
-    }
-
     #[test]
-    fn the_uac_item_is_hidden_where_unsupported() {
-        let menu = menu_model(&State::default());
-        assert!(uac_entry(&menu).is_none());
-        // the helper may be hidden again after it was shown
-        let mut state = uac_state(false, false, false);
-        state.set_uac_helper(None);
-        assert!(uac_entry(&menu_model(&state)).is_none());
-    }
-
-    #[test]
-    fn the_uac_item_offers_the_install_while_off() {
-        let menu = menu_model(&uac_state(false, false, false));
-        assert_eq!(
-            uac_entry(&menu),
-            Some(&Entry::Check {
-                label: "Allow input on UAC prompts".to_owned(),
-                checked: false,
-                enabled: true,
-                action: Action::InstallUacHelper,
-            })
-        );
-    }
-
-    #[test]
-    fn the_uac_item_offers_the_removal_while_running() {
-        let menu = menu_model(&uac_state(true, true, false));
-        assert_eq!(
-            uac_entry(&menu),
-            Some(&Entry::Check {
-                label: "Allow input on UAC prompts".to_owned(),
-                checked: true,
-                enabled: true,
-                action: Action::RemoveUacHelper,
-            })
-        );
-    }
-
-    #[test]
-    fn an_installed_but_stopped_service_is_repaired_by_a_click() {
-        let menu = menu_model(&uac_state(true, false, false));
-        assert_eq!(
-            uac_entry(&menu),
-            Some(&Entry::Check {
-                label: "Allow input on UAC prompts (not running)".to_owned(),
-                checked: true,
-                enabled: true,
-                action: Action::InstallUacHelper,
-            })
-        );
-    }
-
-    #[test]
-    fn the_uac_item_is_disabled_while_a_change_is_under_way() {
-        for (installed, running) in [(false, false), (true, true), (true, false)] {
-            let menu = menu_model(&uac_state(installed, running, true));
-            assert!(
-                matches!(uac_entry(&menu), Some(Entry::Check { enabled: false, .. })),
-                "{installed} {running}"
-            );
+    fn no_jargon() {
+        let mut states = vec![State::default(), running()];
+        let mut foreign = running();
+        foreign.set_process(Process::Adopted);
+        foreign.set_permissions(permissions(true, true, true));
+        states.push(foreign);
+        for (capture, emulation) in [
+            (Status::Disabled, Status::Enabled),
+            (Status::Enabled, Status::Disabled),
+            (Status::Disabled, Status::Disabled),
+        ] {
+            let mut state = running();
+            state.set_process(Process::Adopted);
+            report(&mut state, capture, emulation);
+            states.push(state);
         }
-    }
-
-    #[test]
-    fn the_uac_item_changes_in_place() {
-        let off = menu_model(&uac_state(false, false, false));
-        let busy = menu_model(&uac_state(false, false, true));
-        let on = menu_model(&uac_state(true, true, false));
-        let stopped = menu_model(&uac_state(true, false, false));
-        for next in [&busy, &on, &stopped] {
-            assert_eq!(menu_update(Some(&off), next), Update::InPlace);
+        for state in &states {
+            for label in labels(&menu_model(state, true)) {
+                let label = label.to_lowercase();
+                for word in ["daemon", "peer", "client", "capture", "emulation"] {
+                    assert!(!label.contains(word), "{label}");
+                }
+            }
         }
-        assert_eq!(menu_update(Some(&on), &stopped), Update::InPlace);
-        // appearing or disappearing needs a new menu
-        let hidden = menu_model(&State::default());
-        assert_eq!(menu_update(Some(&hidden), &off), Update::Replace);
     }
 
     #[test]
     fn long_errors_are_truncated() {
         let mut state = State::default();
         state.set_error("é".repeat(200));
-        let menu = menu_model(&state);
+        let menu = menu_model(&state, true);
         let error = labels(&menu)
             .into_iter()
-            .find(|l| l.starts_with("Error: "))
+            .find(|l| l.starts_with("Problem: "))
             .unwrap();
-        assert_eq!(error.chars().count(), "Error: ".len() + MAX_ERROR_CHARS + 1);
+        assert_eq!(
+            error.chars().count(),
+            "Problem: ".len() + MAX_ERROR_CHARS + 1
+        );
     }
 
     #[test]
     fn unchanged_structure_updates_in_place() {
-        let mut state = State::default();
+        let mut state = running();
         state.apply(peer(1, false));
-        let before = menu_model(&state);
+        let before = menu_model(&state, true);
         assert_eq!(menu_update(None, &before), Update::Replace);
         assert_eq!(menu_update(Some(&before), &before), Update::Keep);
 
-        // check mark and the flag in its action
+        // check mark and the flag in its action, and the texts
         state.apply(peer(1, true));
-        let after = menu_model(&state);
-        assert_eq!(menu_update(Some(&before), &after), Update::InPlace);
-
-        // label texts and an enabled flag
-        state.apply(FrontendEvent::PublicKeyFingerprint("11:22".to_owned()));
-        state.apply(FrontendEvent::CaptureStatus(Status::Enabled));
-        let after = menu_model(&state);
+        state.apply(FrontendEvent::Controlling(true));
+        let after = menu_model(&state, true);
         assert_eq!(menu_update(Some(&before), &after), Update::InPlace);
     }
 
     #[test]
     fn changed_structure_replaces_the_menu() {
-        let mut state = State::default();
+        let mut state = running();
         state.apply(peer(1, false));
-        let before = menu_model(&state);
+        let before = menu_model(&state, true);
         let replaced = |state: &State| {
             assert_eq!(
-                menu_update(Some(&before), &menu_model(state)),
+                menu_update(Some(&before), &menu_model(state, true)),
                 Update::Replace
             );
         };
@@ -855,13 +686,22 @@ mod tests {
     }
 
     #[test]
+    fn start_does_not_take_the_place_of_stop() {
+        let one = |action| vec![item("", action)];
+        assert_eq!(
+            menu_update(Some(&one(Action::Stop)), &one(Action::Start)),
+            Update::Replace
+        );
+    }
+
+    #[test]
     fn another_fingerprint_replaces_the_menu() {
         let model = |fp: &str| {
             let mut state = State::default();
             state.apply(FrontendEvent::ConnectionAttempt {
                 fingerprint: fp.to_owned(),
             });
-            menu_model(&state)
+            menu_model(&state, true)
         };
         assert_eq!(
             menu_update(Some(&model("aa")), &model("bb")),

@@ -8,6 +8,8 @@ mod app;
 #[cfg(any(target_os = "macos", windows))]
 mod autostart;
 #[cfg(any(target_os = "macos", windows))]
+mod files;
+#[cfg(any(target_os = "macos", windows))]
 mod instance;
 #[cfg(any(target_os = "macos", windows))]
 mod ipc;
@@ -21,6 +23,8 @@ mod platform;
 mod supervisor;
 #[cfg(any(target_os = "macos", windows))]
 mod tray;
+#[cfg(any(target_os = "macos", windows))]
+mod window_host;
 #[cfg(windows)]
 mod windows;
 

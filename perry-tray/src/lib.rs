@@ -8,5 +8,7 @@ pub mod menu;
 pub mod orphan;
 pub mod paths;
 pub mod permissions;
+pub mod run_value;
+pub mod settings;
 pub mod state;
 pub mod uac_helper;

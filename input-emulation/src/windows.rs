@@ -458,7 +458,8 @@ fn linux_keycode_to_windows_scancode(linux_keycode: u32) -> Option<u16> {
     let linux_scancode = match scancode::Linux::try_from(linux_keycode) {
         Ok(s) => s,
         Err(_) => {
-            log::warn!("unknown keycode: {linux_keycode}");
+            log::trace!("unknown: {linux_keycode}");
+            log::warn!("skipping an unknown key");
             return None;
         }
     };
@@ -466,7 +467,7 @@ fn linux_keycode_to_windows_scancode(linux_keycode: u32) -> Option<u16> {
     let windows_scancode = match scancode::Windows::try_from(linux_scancode) {
         Ok(s) => s,
         Err(_) => {
-            log::warn!("failed to translate linux code into windows scancode: {linux_scancode:?}");
+            log::warn!("skipping a key that Windows does not know");
             return None;
         }
     };

@@ -460,12 +460,12 @@ fn to_key_event(wparam: WPARAM, lparam: LPARAM) -> Option<KeyboardEvent> {
         scan_code |= 0xE000;
     }
     let Ok(win_scan_code) = scancode::Windows::try_from(scan_code) else {
-        log::warn!("failed to translate to windows scancode: {scan_code}");
+        log::warn!("skipping a key with an unknown scan code");
         return None;
     };
     log::trace!("windows_scan: {win_scan_code:?}");
     let Ok(linux_scan_code): Result<Linux, ()> = win_scan_code.try_into() else {
-        log::warn!("failed to translate into linux scancode: {win_scan_code:?}");
+        log::warn!("skipping a key that cannot be translated");
         return None;
     };
     log::trace!("windows_scan: {linux_scan_code:?}");

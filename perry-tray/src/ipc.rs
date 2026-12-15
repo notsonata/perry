@@ -10,7 +10,7 @@ use std::{
         mpsc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use lan_mouse_ipc::{
@@ -51,9 +51,18 @@ pub enum Message {
 #[derive(Clone)]
 pub struct Reconnect(mpsc::Sender<u64>);
 
+/// sent instead of a session, which count from 1
+const SOON: u64 = 0;
+
 impl Reconnect {
     pub fn session_over(&self, session: u64) {
         let _ = self.0.send(session);
+    }
+
+    /// A daemon was just started: if there is no connection, don't wait for long with
+    /// the next attempts.
+    pub fn soon(&self) {
+        let _ = self.0.send(SOON);
     }
 }
 
@@ -120,7 +129,24 @@ fn run(
                 }
             }
         }
-        thread::sleep(backoff.next_delay());
+        if wait(&over, backoff.next_delay()) {
+            backoff.reset();
+            failures = 0;
+        }
+    }
+}
+
+/// Wait for `delay`, or less if there is a call of [`Reconnect::soon`]: then it returns
+/// `true`.
+fn wait(over: &mpsc::Receiver<u64>, delay: Duration) -> bool {
+    let until = Instant::now() + delay;
+    loop {
+        match over.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            Ok(SOON) => return true,
+            // about a session that is over anyway
+            Ok(_) => {}
+            Err(_) => return false,
+        }
     }
 }
 
@@ -242,6 +268,19 @@ mod tests {
         // dropping does not wait for the stuck write either
         drop(writer);
         drop(release);
+    }
+
+    #[test]
+    fn only_a_started_daemon_shortens_the_wait() {
+        let (over, waiting) = mpsc::channel();
+        let reconnect = Reconnect(over);
+        reconnect.session_over(1);
+        assert!(!wait(&waiting, Duration::from_millis(50)));
+        reconnect.session_over(2);
+        reconnect.soon();
+        let started = Instant::now();
+        assert!(wait(&waiting, TIMEOUT));
+        assert!(started.elapsed() < TIMEOUT);
     }
 
     #[test]

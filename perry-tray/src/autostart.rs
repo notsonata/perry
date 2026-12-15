@@ -7,12 +7,11 @@ use perry_tray::state::LoginItem;
 
 pub use imp::{open_approval_settings, set};
 
-/// how often the state is read again; it can be changed in System Settings
+/// how often the state is read again; it can be changed outside of Perry
 const POLL: Duration = Duration::from_secs(10);
 
 /// Report the state on a thread of its own until `report` returns `false`. Every
 /// round is reported, as the menu may have changed the state in between.
-#[cfg_attr(windows, allow(dead_code))]
 pub fn watch(report: impl Fn(Option<LoginItem>) -> bool + Send + 'static) -> io::Result<()> {
     thread::Builder::new()
         .name("login-item".into())
@@ -151,15 +150,28 @@ mod imp {
     }
 }
 
+/// a value of the `Run` key
 #[cfg(windows)]
 mod imp {
-    // TODO(A3): the `HKCU\...\Run` value.
+    use crate::windows::run_key;
+
     pub fn state() -> Option<bool> {
-        None
+        match run_key::is_set() {
+            Ok(set) => Some(set),
+            Err(e) => {
+                log::debug!("cannot read the Run key: {e}");
+                None
+            }
+        }
     }
 
-    pub fn set(_enabled: bool) -> Result<(), String> {
-        Err("not implemented on Windows yet".to_owned())
+    pub fn set(enabled: bool) -> Result<(), String> {
+        let result = if enabled {
+            run_key::set()
+        } else {
+            run_key::remove()
+        };
+        result.map_err(|e| e.to_string())
     }
 
     pub fn needs_approval() -> bool {

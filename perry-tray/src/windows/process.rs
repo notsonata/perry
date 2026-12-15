@@ -1,6 +1,6 @@
 //! Stub: on Windows no launch is recorded and a running daemon is never
-//! recognized as Perry's own, so it is adopted and left alone.
-// TODO(A3): not needed for orphans once the child is in a kill-on-close Job Object.
+//! recognized as Perry's own, so it is adopted and left alone. There are no orphans to
+//! recognize: the child ends with Perry ([`super::job`]).
 
 use std::time::Duration;
 

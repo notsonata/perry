@@ -1,10 +1,10 @@
-//! The tray icon: which of three states to show, and the platypus drawn in code
+//! The tray icon: which state to show, and the platypus drawn in code
 //! for each of them. The artwork is `design/icons/platypus/`: the polygons, stroke
 //! widths and colors below are read off its SVGs and PNGs.
 
 use std::time::{Duration, Instant};
 
-use crate::state::{Attention, State};
+use crate::state::{Attention, Process, State};
 
 /// What the icon says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,6 +15,8 @@ pub enum IconState {
     Active,
     /// something needs the user: a permission, the daemon, capture or emulation
     Attention,
+    /// the user stopped the service
+    Stopped,
 }
 
 impl IconState {
@@ -23,6 +25,7 @@ impl IconState {
             IconState::Idle => "Perry",
             IconState::Active => "Perry: controlling the other computer",
             IconState::Attention => "Perry: needs attention",
+            IconState::Stopped => "Perry: stopped",
         }
     }
 }
@@ -30,6 +33,9 @@ impl IconState {
 /// Which icon to show. Attention wins over active. `settled`: a [`Settle`] says
 /// that what [`Attention::Settling`] found has lasted.
 pub fn icon_state(state: &State, settled: bool) -> IconState {
+    if *state.process() == Process::Stopped {
+        return IconState::Stopped;
+    }
     let attention = match state.attention() {
         Attention::Now => true,
         Attention::Settling => settled,
@@ -87,12 +93,12 @@ const CANVAS: f32 = 100.0;
 /// `TEMPLATE_SIZE`² RGBA pixels for a macOS template image, which only uses the
 /// alpha channel and recolours the icon to match the menu bar. As in
 /// `menubar-*.svg`: an outline, the slightly larger solid body, or the outline
-/// and an exclamation mark.
+/// and an exclamation mark. Stopped is the outline, faded.
 pub fn template_rgba(state: IconState) -> Vec<u8> {
     let ink = [0, 0, 0];
     let mut layers = Vec::new();
     match state {
-        IconState::Idle | IconState::Attention => {
+        IconState::Idle | IconState::Attention | IconState::Stopped => {
             layers.push(Layer::new(stroke(&OUTLINE, OUTLINE_WIDTH), ink));
         }
         IconState::Active => layers.push(Layer::new(vec![SOLID.to_vec()], ink)),
@@ -101,7 +107,17 @@ pub fn template_rgba(state: IconState) -> Vec<u8> {
         let bang = [(81.0, 9.0, 8.0, 15.0), (81.0, 28.0, 8.0, 7.0)];
         layers.push(Layer::new(bang.map(rect).to_vec(), ink));
     }
-    render(TEMPLATE_SIZE, CANVAS, &layers)
+    faded(state, render(TEMPLATE_SIZE, CANVAS, &layers))
+}
+
+/// a stopped service looks switched off, as disabled items of both systems do
+fn faded(state: IconState, mut pixels: Vec<u8>) -> Vec<u8> {
+    if state == IconState::Stopped {
+        for pixel in pixels.chunks_mut(4) {
+            pixel[3] = (pixel[3] as u32 * 2 / 5) as u8;
+        }
+    }
+    pixels
 }
 
 const BONE: [u8; 3] = [0xF4, 0xF0, 0xE8];
@@ -109,7 +125,7 @@ const INK: [u8; 3] = [0x18, 0x1B, 0x20];
 
 /// `COLOR_SIZE`² RGBA pixels for the Windows notification area: the bone coloured
 /// platypus with an ink contour (as `tray-*.png`). Active swaps the two; needing
-/// attention adds an exclamation mark badge. Both colours are visible on a light
+/// attention adds an exclamation mark badge, and stopped is faded. Both colours are visible on a light
 /// and on a dark taskbar, because each is next to the other.
 pub fn color_rgba(state: IconState) -> Vec<u8> {
     // the badge below is laid out in pixels
@@ -118,7 +134,7 @@ pub fn color_rgba(state: IconState) -> Vec<u8> {
     // paint-order: stroke first, so only the outer half of the stroke shows
     let (fill, line) = match state {
         IconState::Active => (INK, BONE),
-        IconState::Idle | IconState::Attention => (BONE, INK),
+        IconState::Idle | IconState::Attention | IconState::Stopped => (BONE, INK),
     };
     let mut layers = vec![
         Layer::new(stroke(&silhouette, CONTOUR_WIDTH * K), line),
@@ -131,7 +147,7 @@ pub fn color_rgba(state: IconState) -> Vec<u8> {
         let bang = [(25.0, 2.0, 2.0, 4.0), (25.0, 7.0, 2.0, 2.0)];
         layers.push(Layer::new(bang.map(rect).to_vec(), BONE));
     }
-    render(COLOR_SIZE, COLOR_SIZE as f32, &layers)
+    faded(state, render(COLOR_SIZE, COLOR_SIZE as f32, &layers))
 }
 
 type Point = (f32, f32);
@@ -328,9 +344,14 @@ mod tests {
     use lan_mouse_ipc::{FrontendEvent, Status};
 
     use super::*;
-    use crate::{permissions::Permissions, state::Process};
+    use crate::permissions::Permissions;
 
-    const STATES: [IconState; 3] = [IconState::Idle, IconState::Active, IconState::Attention];
+    const STATES: [IconState; 4] = [
+        IconState::Idle,
+        IconState::Active,
+        IconState::Attention,
+        IconState::Stopped,
+    ];
 
     const ALL: Permissions = Permissions {
         accessibility: true,
@@ -428,6 +449,21 @@ mod tests {
     }
 
     #[test]
+    fn a_stopped_service_is_inactive_not_an_alarm() {
+        let mut state = healthy();
+        state.set_process(Process::Stopped);
+        state.disconnected();
+        assert_eq!(state.attention(), Attention::None);
+        assert_eq!(icon_state(&state, true), IconState::Stopped);
+        // nor does a permission matter before it is started again
+        state.set_permissions(Permissions {
+            accessibility: false,
+            ..ALL
+        });
+        assert_eq!(icon_state(&state, true), IconState::Stopped);
+    }
+
+    #[test]
     fn attention_wins_over_active() {
         let mut state = healthy();
         state.apply(FrontendEvent::Controlling(true));
@@ -520,6 +556,7 @@ mod tests {
             "Perry: controlling the other computer"
         );
         assert_eq!(IconState::Attention.tooltip(), "Perry: needs attention");
+        assert_eq!(IconState::Stopped.tooltip(), "Perry: stopped");
     }
 
     #[test]
@@ -529,7 +566,8 @@ mod tests {
             assert_eq!(pixels.len(), (TEMPLATE_SIZE * TEMPLATE_SIZE * 4) as usize);
             assert!(pixels.chunks(4).all(|p| p[..3] == [0, 0, 0]));
             assert!(pixels.chunks(4).any(|p| p[3] == 0));
-            assert!(pixels.chunks(4).any(|p| p[3] == u8::MAX));
+            let solid = pixels.chunks(4).any(|p| p[3] == u8::MAX);
+            assert_eq!(solid, state != IconState::Stopped, "{state:?}");
             // antialiased edges
             assert!(pixels.chunks(4).any(|p| p[3] > 0 && p[3] < u8::MAX));
         }

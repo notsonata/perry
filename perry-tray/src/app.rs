@@ -3,7 +3,8 @@
 //! Nothing here may block on the daemon, or Quit would stop responding.
 
 use std::{
-    path::PathBuf,
+    io,
+    path::{Path, PathBuf},
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -12,10 +13,12 @@ use lan_mouse_ipc::{FrontendEvent, FrontendRequest};
 #[cfg(windows)]
 use perry_tray::uac_helper;
 use perry_tray::{
+    control::{Page, ToApp},
     icon::{IconState, Settle, icon_state},
     menu::{Action, menu_model},
     paths,
     permissions::{Permissions, Reaction, reactions},
+    settings::Settings,
     state::{LoginItem, Process, State, UacHelper, approval_description, short_fingerprint},
     uac_helper::{Command, Outcome},
 };
@@ -33,10 +36,11 @@ use crate::macos::{privacy, process};
 #[cfg(windows)]
 use crate::windows::{process, uac};
 use crate::{
-    autostart, instance, ipc, logging,
+    autostart, files, instance, ipc, logging,
     platform::{self, Decision},
     supervisor::{self, Supervisor},
     tray::Tray,
+    window_host::{self, WindowHost},
 };
 
 enum UserEvent {
@@ -45,8 +49,7 @@ enum UserEvent {
     /// the macOS grants changed
     #[cfg_attr(windows, allow(dead_code))]
     Permissions(Permissions),
-    /// "Launch at login" may have been changed in System Settings
-    #[cfg_attr(windows, allow(dead_code))]
+    /// "Launch at login" may have been changed outside of Perry
     LoginItem(Option<LoginItem>),
     /// the helper service for UAC prompts was found changed
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -55,6 +58,10 @@ enum UserEvent {
     #[cfg_attr(not(windows), allow(dead_code))]
     UacHelperDone(Outcome),
     Menu(MenuId),
+    /// from the settings window with this number
+    Window(u64, window_host::Event),
+    /// ask the daemon about its connections
+    Poll,
     /// the answer to a dialog opened during `session`
     Approval {
         session: u64,
@@ -79,6 +86,10 @@ fn daemon_record() -> Option<PathBuf> {
     None
 }
 
+/// How often the daemon is asked for the list of peers: it does not tell by itself when
+/// a connection to one of them begins or ends.
+const POLL: Duration = Duration::from_secs(5);
+
 /// how soon to try again to replace an open menu
 const MENU_RETRY: Duration = Duration::from_millis(200);
 
@@ -101,6 +112,11 @@ pub fn run() {
             std::process::exit(1);
         }
     };
+
+    let logs = [logging::TRAY_LOG, logging::DAEMON_LOG].map(|name| log_dir.join(name));
+    if let Err(e) = logging::limit_sizes(logs.to_vec()) {
+        log::error!("cannot watch the size of the logs: {e}");
+    }
 
     #[allow(unused_mut)]
     let mut event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
@@ -129,7 +145,14 @@ pub fn run() {
         }
     }
 
+    let settings_file = paths::settings_file(cfg!(windows), env);
+    let window_proxy = proxy.clone();
     let mut app = App {
+        settings: load_settings(settings_file.as_deref()),
+        settings_file,
+        window: WindowHost::new(move |id, event| {
+            let _ = window_proxy.send_event(UserEvent::Window(id, event));
+        }),
         proxy,
         log_dir,
         state: State::default(),
@@ -162,6 +185,12 @@ pub fn run() {
                     *control_flow = ControlFlow::Exit;
                 }
             }
+            Event::UserEvent(UserEvent::Window(id, event)) => {
+                if app.window_event(id, event) {
+                    app.shutdown();
+                    *control_flow = ControlFlow::Exit;
+                }
+            }
             Event::UserEvent(event) => app.handle(event),
             // also reached when the system ends the app (logout, shutdown)
             Event::LoopDestroyed => app.shutdown(),
@@ -170,8 +199,31 @@ pub fn run() {
     })
 }
 
+/// a missing or broken file means the defaults
+fn load_settings(file: Option<&Path>) -> Settings {
+    let Some(file) = file else {
+        return Settings::default();
+    };
+    match files::read(file) {
+        Ok(contents) => Settings::decode(&contents).unwrap_or_else(|| {
+            log::warn!("ignoring {}: it is damaged", file.display());
+            Settings::default()
+        }),
+        Err(e) => {
+            if e.kind() != io::ErrorKind::NotFound {
+                log::warn!("cannot read {}: {e}", file.display());
+            }
+            Settings::default()
+        }
+    }
+}
+
 struct App {
     proxy: EventLoopProxy<UserEvent>,
+    settings: Settings,
+    /// where they are kept
+    settings_file: Option<PathBuf>,
+    window: WindowHost,
     log_dir: PathBuf,
     state: State,
     tray: Option<Tray>,
@@ -214,6 +266,7 @@ impl App {
                 let options = supervisor::Options {
                     binary: paths::daemon_binary(&exe, |key| std::env::var(key).ok()),
                     log_file: Some(self.log_dir.join(logging::DAEMON_LOG)),
+                    settings: self.settings,
                     record: daemon_record(),
                     is_running: lan_mouse_ipc::is_service_running,
                     server_pid: process::server_pid,
@@ -223,15 +276,22 @@ impl App {
                     let _ = proxy.send_event(UserEvent::Daemon(process));
                 }) {
                     Ok(supervisor) => self.supervisor = Some(supervisor),
-                    Err(e) => self.report_error(format!("cannot supervise the daemon: {e}")),
+                    Err(e) => self.report_error(format!("cannot watch over the service: {e}")),
                 }
             }
-            Err(e) => self.report_error(format!("cannot locate the daemon: {e}")),
+            Err(e) => self.report_error(format!("cannot locate the service: {e}")),
         }
         #[cfg(target_os = "macos")]
-        {
-            self.watch_permissions();
-            self.watch_login_item();
+        self.watch_permissions();
+        self.watch_login_item();
+        let proxy = self.proxy.clone();
+        let polling = thread::Builder::new().name("poll".into()).spawn(move || {
+            while proxy.send_event(UserEvent::Poll).is_ok() {
+                thread::sleep(POLL);
+            }
+        });
+        if let Err(e) = polling {
+            self.report_error(format!("cannot follow connections: {e}"));
         }
         self.refresh();
         Ok(())
@@ -269,8 +329,7 @@ impl App {
         privacy::initial_prompts();
     }
 
-    /// follow changes made in System Settings, where there is a login item
-    #[cfg(target_os = "macos")]
+    /// follow changes made outside of Perry, where there is a login item
     fn watch_login_item(&mut self) {
         if self.state.login_item().is_none() {
             return;
@@ -294,7 +353,7 @@ impl App {
         for reaction in reactions(before, now, adopted) {
             match reaction {
                 Reaction::Hold if adopted => self.report_error(
-                    "Accessibility revoked: stop the daemon Perry did not start".to_owned(),
+                    "Accessibility revoked: quit the Lan Mouse that Perry did not start".to_owned(),
                 ),
                 Reaction::Hold | Reaction::Reload => {}
                 Reaction::Reenable => {
@@ -306,8 +365,10 @@ impl App {
         }
     }
 
-    /// stop the daemon we spawned and remove the icon; safe to call twice
+    /// end the window and the daemon we spawned, and remove the icon; safe to call twice
     fn shutdown(&mut self) {
+        // ends while the daemon is being stopped
+        self.window.begin_close();
         // drop the session first: queued requests are discarded, not sent
         // while the daemon is being stopped
         if self.writer.take().is_some() {
@@ -320,6 +381,7 @@ impl App {
             supervisor.stop();
             log::info!("bye");
         }
+        self.window.finish();
         self.tray = None;
     }
 
@@ -337,16 +399,173 @@ impl App {
         icon_state(&self.state, self.settle.settled(now))
     }
 
-    /// bring the icon and the menu up to date
+    /// bring the icon, the menu and the window up to date
     fn refresh(&mut self) {
         let icon = self.icon_state();
+        if self.window.is_open() {
+            let status = self.window_status();
+            self.window.set_status(status);
+        }
+        let settled = self.settled();
         let Some(tray) = &mut self.tray else { return };
         tray.set_icon_state(icon);
-        match tray.update(menu_model(&self.state)) {
+        match tray.update(menu_model(&self.state, settled)) {
             Ok(true) => {}
             Ok(false) => self.retry_menu_later(),
             Err(e) => log::error!("cannot update the menu: {e}"),
         }
+    }
+
+    /// see [`Settle`]; only [`App::icon_state`] updates it
+    fn settled(&self) -> bool {
+        self.settle.settled(Instant::now())
+    }
+
+    fn window_status(&self) -> perry_tray::control::Status {
+        self.state.window_status(
+            self.settled(),
+            &self.settings,
+            &self.log_dir.join(logging::DAEMON_LOG),
+            &self.log_dir.join(logging::TRAY_LOG),
+        )
+    }
+
+    fn open_window(&mut self, page: Page) {
+        let status = self.window_status();
+        let app_log = self.log_dir.join(logging::TRAY_LOG);
+        let command = || window_host::command(&app_log);
+        if let Err(e) = self.window.show(page, status, command) {
+            self.report_error(format!("cannot open the window: {e}"));
+        }
+    }
+
+    /// Returns `true` to quit. What a window said before it was closed still counts, but
+    /// nothing from one that was replaced.
+    fn window_event(&mut self, id: u64, event: window_host::Event) -> bool {
+        if !self.window.is_current(id) {
+            return false;
+        }
+        let quit = match event {
+            window_host::Event::Message(message) => self.window_request(message),
+            window_host::Event::Closed => {
+                self.window.closed();
+                false
+            }
+        };
+        if !quit {
+            self.refresh();
+        }
+        quit
+    }
+
+    /// returns `true` to quit
+    fn window_request(&mut self, message: ToApp) -> bool {
+        match &message {
+            ToApp::IgnoreDevice(fp) => log::info!("window: ignore {}", short_fingerprint(fp)),
+            other => {
+                log::info!("window: {other:?}");
+                self.state.clear_error();
+            }
+        }
+        match message {
+            ToApp::StartService => self.start_service(),
+            ToApp::StopService => self.stop_service(),
+            ToApp::RestartService => self.restart_service(),
+            ToApp::SetDetailedLogs(enabled) => self.set_detailed_logs(enabled),
+            ToApp::SetLaunchAtLogin(enabled) => self.set_launch_at_login(enabled),
+            ToApp::OpenLoginItems => autostart::open_approval_settings(),
+            ToApp::InstallUacHelper => self.change_uac_helper(Command::Install),
+            ToApp::RemoveUacHelper => self.change_uac_helper(Command::Uninstall),
+            ToApp::GrantAccessibility => platform::open_accessibility_settings(),
+            ToApp::GrantInputMonitoring => platform::open_input_monitoring_settings(),
+            ToApp::GrantClipboard => platform::open_clipboard_settings(),
+            ToApp::IgnoreDevice(fingerprint) => self.state.ignore(&fingerprint),
+            ToApp::Relaunch => return self.relaunch(),
+            ToApp::OpenConfig => {
+                match paths::config_file(cfg!(windows), |key| std::env::var(key).ok()) {
+                    Some(path) => platform::open_text_file(&path, self.error_sender()),
+                    None => self.report_error("cannot locate the config file".to_owned()),
+                }
+            }
+            ToApp::OpenLogFolder => platform::open_folder(&self.log_dir, self.error_sender()),
+        }
+        false
+    }
+
+    /// returns `true` to quit, which the new instance waits for
+    fn relaunch(&mut self) -> bool {
+        match platform::relaunch() {
+            Ok(()) => true,
+            Err(e) => {
+                self.report_error(format!("cannot relaunch: {e}"));
+                false
+            }
+        }
+    }
+
+    fn start_service(&mut self) {
+        self.change_settings(|settings| settings.stopped = false);
+        if let Some(supervisor) = &self.supervisor {
+            supervisor.handle().start();
+        }
+    }
+
+    fn stop_service(&mut self) {
+        if self.refuse_foreign() {
+            return;
+        }
+        self.change_settings(|settings| settings.stopped = true);
+        if let Some(supervisor) = &self.supervisor {
+            supervisor.handle().stop();
+        }
+    }
+
+    fn restart_service(&mut self) {
+        if self.refuse_foreign() {
+            return;
+        }
+        self.change_settings(|settings| settings.stopped = false);
+        if let Some(supervisor) = &self.supervisor {
+            supervisor.handle().restart();
+        }
+    }
+
+    /// Neither the menu nor the window offers it, but a click may be late.
+    fn refuse_foreign(&mut self) -> bool {
+        let foreign = *self.state.process() == Process::Adopted;
+        if foreign {
+            self.report_error("Perry did not start this service and cannot stop it".to_owned());
+        }
+        foreign
+    }
+
+    fn set_detailed_logs(&mut self, enabled: bool) {
+        self.change_settings(|settings| settings.detailed_logs = enabled);
+        if let Some(supervisor) = &self.supervisor {
+            supervisor.handle().set_detailed_logs(enabled);
+        }
+    }
+
+    fn change_settings(&mut self, change: impl FnOnce(&mut Settings)) {
+        let before = self.settings;
+        change(&mut self.settings);
+        let Some(file) = self
+            .settings_file
+            .as_ref()
+            .filter(|_| self.settings != before)
+        else {
+            return;
+        };
+        if let Err(e) = files::write(file, &self.settings.encode()) {
+            self.report_error(format!("this will not be remembered: {e}"));
+        }
+    }
+
+    fn set_launch_at_login(&mut self, enabled: bool) {
+        if let Err(e) = autostart::set(enabled) {
+            self.report_error(format!("launch at login: {e}"));
+        }
+        self.state.set_login_item(autostart::item());
     }
 
     fn retry_menu_later(&mut self) {
@@ -369,7 +588,12 @@ impl App {
     fn handle(&mut self, event: UserEvent) {
         match event {
             UserEvent::Ipc(message) => self.ipc(message),
-            UserEvent::Daemon(process) => self.state.set_process(process),
+            UserEvent::Daemon(process) => {
+                if let (Process::Spawned, Some(reconnect)) = (&process, &self.reconnect) {
+                    reconnect.soon();
+                }
+                self.state.set_process(process);
+            }
             UserEvent::Permissions(permissions) => self.permissions_changed(permissions),
             UserEvent::LoginItem(login_item) => self.state.set_login_item(login_item),
             UserEvent::UacHelper(helper) => self.state.set_uac_helper(helper),
@@ -387,9 +611,14 @@ impl App {
             } => self.decide(session, fingerprint, decision),
             UserEvent::Error(error) => self.report_error(error),
             UserEvent::MenuRetry => self.retrying_menu = false,
+            UserEvent::Poll => {
+                if self.writer.is_some() {
+                    self.request(FrontendRequest::Enumerate());
+                }
+            }
             UserEvent::Refresh => {}
             // handled by the event loop, which has to exit
-            UserEvent::Menu(_) | UserEvent::Quit => {}
+            UserEvent::Menu(_) | UserEvent::Window(..) | UserEvent::Quit => {}
         }
         self.refresh();
     }
@@ -402,6 +631,9 @@ impl App {
                 mut writer,
             } => {
                 self.state.connected(session);
+                if let Some(supervisor) = &self.supervisor {
+                    supervisor.handle().connected();
+                }
                 let proxy = self.proxy.clone();
                 let writer = ipc::Writer::spawn(
                     move |request| writer.request(request),
@@ -428,7 +660,7 @@ impl App {
                 self.disconnected();
             }
             ipc::Message::WriteFailed { session, error } if self.state.is_current(session) => {
-                self.drop_session(format!("cannot reach the daemon: {error}"));
+                self.drop_session(format!("cannot reach the service: {error}"));
             }
             ipc::Message::Unreachable => self.disconnected(),
             ipc::Message::Event { session, .. }
@@ -481,11 +713,11 @@ impl App {
     /// queue a request; failures show up in the menu
     fn request(&mut self, request: FrontendRequest) -> bool {
         let Some(writer) = &self.writer else {
-            self.report_error("not connected to the daemon".to_owned());
+            self.report_error("not connected to the service".to_owned());
             return false;
         };
         if let Err(e) = writer.try_send(request) {
-            self.drop_session(format!("the daemon is not taking requests: {e}"));
+            self.drop_session(format!("the service does not respond: {e}"));
             return false;
         }
         true
@@ -499,7 +731,7 @@ impl App {
         };
         // A late click on the menu that was just replaced is honored, except
         // for actions on a peer: its handle may no longer mean the same peer.
-        if retired && matches!(action, Action::SetActive(..) | Action::SetPosition(..)) {
+        if retired && matches!(action, Action::SetActive(..)) {
             log::info!("ignoring {action:?} from a replaced menu");
             let _ = self.proxy.send_event(UserEvent::Refresh);
             return false;
@@ -512,35 +744,28 @@ impl App {
         self.state.clear_error();
         match action {
             Action::Quit => return true,
-            Action::Relaunch => match platform::relaunch() {
-                Ok(()) => return true,
-                Err(e) => self.report_error(format!("cannot relaunch: {e}")),
-            },
+            Action::Relaunch => {
+                if self.relaunch() {
+                    return true;
+                }
+            }
+            Action::Start => self.start_service(),
+            Action::Stop => self.stop_service(),
+            Action::Restart => self.restart_service(),
+            Action::TryAgain => {
+                self.request(FrontendRequest::EnableCapture);
+                self.request(FrontendRequest::EnableEmulation);
+            }
+            Action::OpenWindow(page) => self.open_window(page),
             Action::GrantAccessibility => platform::open_accessibility_settings(),
             Action::GrantInputMonitoring => platform::open_input_monitoring_settings(),
-            Action::SetLaunchAtLogin(enabled) => {
-                if let Err(e) = autostart::set(enabled) {
-                    self.report_error(format!("launch at login: {e}"));
-                }
-                self.state.set_login_item(autostart::item());
-            }
-            Action::OpenLoginItems => autostart::open_approval_settings(),
+            Action::GrantClipboard => platform::open_clipboard_settings(),
             Action::ShareClipboard(enabled) => {
                 self.request(FrontendRequest::ShareClipboard(enabled));
             }
-            Action::GrantClipboard => platform::open_clipboard_settings(),
-            Action::InstallUacHelper => self.change_uac_helper(Command::Install),
-            Action::RemoveUacHelper => self.change_uac_helper(Command::Uninstall),
             Action::SetActive(handle, active) => {
                 self.request(FrontendRequest::Activate(handle, active));
             }
-            Action::SetPosition(handle, pos) => {
-                // every request rewrites config.toml, so skip no-ops
-                if self.state.peer(handle).is_some_and(|p| p.config.pos != pos) {
-                    self.request(FrontendRequest::UpdatePosition(handle, pos));
-                }
-            }
-            Action::CopyFingerprint => self.copy_fingerprint(),
             Action::Approve(fingerprint) => {
                 if !self.asking {
                     self.asking = true;
@@ -554,24 +779,6 @@ impl App {
                             decision,
                         });
                     });
-                }
-            }
-            Action::EnableCapture => {
-                self.request(FrontendRequest::EnableCapture);
-            }
-            Action::EnableEmulation => {
-                self.request(FrontendRequest::EnableEmulation);
-            }
-            Action::OpenConfig => {
-                match paths::config_file(cfg!(windows), |key| std::env::var(key).ok()) {
-                    Some(path) => platform::open_text_file(&path, self.error_sender()),
-                    None => self.report_error("cannot locate the config file".to_owned()),
-                }
-            }
-            Action::OpenLogs => platform::open_folder(&self.log_dir, self.error_sender()),
-            Action::RestartDaemon => {
-                if let Some(supervisor) = &self.supervisor {
-                    supervisor.handle().restart();
                 }
             }
         }
@@ -657,21 +864,13 @@ impl App {
             let _ = proxy.send_event(UserEvent::Error(error));
         }
     }
-
-    fn copy_fingerprint(&mut self) {
-        let Some(fingerprint) = self.state.fingerprint() else {
-            return;
-        };
-        let copied = arboard::Clipboard::new().and_then(|mut c| c.set_text(fingerprint));
-        if let Err(e) = copied {
-            self.report_error(format!("cannot copy to the clipboard: {e}"));
-        }
-    }
 }
 
+/// Only what is needed to follow what happens: names, addresses and keys stay out.
 fn log_event(event: &FrontendEvent) {
     match event {
-        FrontendEvent::Enumerate(clients) => log::info!("daemon has {} client(s)", clients.len()),
+        // the answer to every poll
+        FrontendEvent::Enumerate(clients) => log::debug!("daemon has {} client(s)", clients.len()),
         FrontendEvent::CaptureStatus(status) => log::info!("capture: {status:?}"),
         FrontendEvent::EmulationStatus(status) => log::info!("emulation: {status:?}"),
         FrontendEvent::ClipboardStatus(status) => log::info!("clipboard: {status:?}"),
@@ -681,6 +880,6 @@ fn log_event(event: &FrontendEvent) {
             log::debug!("connection attempt from {}", short_fingerprint(fingerprint))
         }
         FrontendEvent::Error(e) => log::warn!("daemon error: {e}"),
-        other => log::debug!("event: {other:?}"),
+        _ => {}
     }
 }

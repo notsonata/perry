@@ -25,9 +25,7 @@ pub fn config_file(windows: bool, env: impl Fn(&str) -> Option<String>) -> Optio
 /// `~/Library/Logs/Perry` or `%LOCALAPPDATA%\Perry\logs`.
 pub fn log_dir(windows: bool, env: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
     let path = if windows {
-        let app_data = env("LOCALAPPDATA")
-            .or_else(|| env("USERPROFILE").map(|p| format!("{p}\\AppData\\Local")))?;
-        format!("{app_data}\\Perry\\logs")
+        format!("{}\\Perry\\logs", local_app_data(env)?)
     } else {
         format!("{}/Library/Logs/Perry", env("HOME")?)
     };
@@ -50,6 +48,25 @@ pub fn daemon_record(env: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
         "{}/Library/Application Support/Perry/daemon.record",
         env("HOME")?
     )))
+}
+
+/// what the app itself remembers ([`crate::settings`]):
+/// `~/Library/Application Support/Perry/settings.json` or
+/// `%LOCALAPPDATA%\Perry\settings.json`
+pub fn settings_file(windows: bool, env: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    let path = if windows {
+        format!("{}\\Perry\\settings.json", local_app_data(env)?)
+    } else {
+        format!(
+            "{}/Library/Application Support/Perry/settings.json",
+            env("HOME")?
+        )
+    };
+    Some(PathBuf::from(path))
+}
+
+fn local_app_data(env: impl Fn(&str) -> Option<String>) -> Option<String> {
+    env("LOCALAPPDATA").or_else(|| env("USERPROFILE").map(|p| format!("{p}\\AppData\\Local")))
 }
 
 /// the `<name>.app` that `current_exe` is inside of (`Contents/MacOS/`), if any
@@ -151,6 +168,23 @@ mod tests {
             path("/Users/me/Library/Application Support/Perry/daemon.record")
         );
         assert_eq!(daemon_record(env(&[])), None);
+    }
+
+    #[test]
+    fn settings_files() {
+        assert_eq!(
+            settings_file(false, env(&[("HOME", "/Users/me")])),
+            path("/Users/me/Library/Application Support/Perry/settings.json")
+        );
+        assert_eq!(
+            settings_file(true, env(&[("LOCALAPPDATA", "C:\\L")])),
+            path("C:\\L\\Perry\\settings.json")
+        );
+        assert_eq!(
+            settings_file(true, env(&[("USERPROFILE", "C:\\me")])),
+            path("C:\\me\\AppData\\Local\\Perry\\settings.json")
+        );
+        assert_eq!(settings_file(false, env(&[])), None);
     }
 
     #[test]

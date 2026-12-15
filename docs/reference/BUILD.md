@@ -233,8 +233,8 @@ On each machine, use Perry's menu:
    ips = ["192.168.1.20"]
    activate_on_startup = true
    ```
-2. Move the pointer across the edge. The other machine shows **Approve connection from …**. Compare the code with
-   **Copy this device's fingerprint** on the first machine, then allow it.
+2. Move the pointer across the edge. The other machine shows **Approve new device …**. Compare the code with
+   the one in Perry's settings (**Settings… → Devices**) on the first machine, then allow it.
 3. Both machines must approve each other, so the first one asks as well. Perry sends nothing to a machine you have not approved.
 
 ## Modifier remap and scrolling

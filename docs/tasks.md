@@ -19,9 +19,9 @@ Work that needs the Windows machine, in order. Read `AGENTS.md`, `docs/reference
    - **No lost releases (PC → Mac):** hold Shift, shake the mouse hard for 5 s, release, cross back. Nothing stays held on the Mac. Repeat with a mouse button.
    - **Admin windows (Mac → PC):** with Task Manager or an admin terminal focused, type from the Mac. Perry stays responsive and logs one "refused" warning, not a flood. Press a key in a normal window, focus the admin window, release it, go back: the key is released.
    - **Approval:** remove the Mac's key on the PC, cross the edge, approve again from the menu. It works without a restart.
-4. **A3 Windows packaging:** a kill-on-close Job Object for the daemon child, launch at login through `HKCU\...\Run`, an icon resource, and a zip into `%LOCALAPPDATA%\Programs\Perry\`.
+4. **A3 Windows packaging:** an icon resource and a zip into `%LOCALAPPDATA%\Programs\Perry\`. (Job Object and launch at login are done, see "Menu and settings window".)
 
-Launch at login has a ready interface to fill in: the `TODO(A3)` stub in `perry-tray/src/autostart.rs`. Keep Windows code in Windows-only modules (e.g. `perry-tray/src/windows/`, `scripts/windows/`), and keep edits to shared files (`perry-tray/src/app.rs`, `supervisor.rs`, `platform.rs`) to small hook lines.
+Keep Windows code in Windows-only modules (e.g. `perry-tray/src/windows/`, `scripts/windows/`), and keep edits to shared files (`perry-tray/src/app.rs`, `supervisor.rs`, `platform.rs`) to small hook lines.
 
 ## Next: App shell (menu bar / notification-area app)
 

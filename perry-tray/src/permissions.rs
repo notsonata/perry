@@ -14,6 +14,22 @@ pub struct Permissions {
     pub post_event: bool,
 }
 
+impl Permissions {
+    /// The first one to ask for, by the name of its pane in System Settings. Input control
+    /// is granted through Accessibility as well.
+    pub fn missing(&self) -> Option<&'static str> {
+        if !self.accessibility {
+            Some("Accessibility")
+        } else if !self.input_monitoring {
+            Some("Input Monitoring")
+        } else if !self.post_event {
+            Some("Accessibility")
+        } else {
+            None
+        }
+    }
+}
+
 /// something to do about a permission change
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reaction {

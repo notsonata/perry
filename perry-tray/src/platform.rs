@@ -66,8 +66,8 @@ const DIALOG_TITLE: &str = "Allow this device?";
 fn approval_text(fingerprint: &str) -> String {
     format!(
         "A device with this fingerprint is not approved yet:\n\n{fingerprint}\n\n\
-         Allow it only if this matches your other computer. To check, open Perry there and \
-         choose \"Copy this device's fingerprint\".\n\n\
+         Allow it only if this matches your other computer. To check, open Perry's settings \
+         there, which show the fingerprint of that device.\n\n\
          An allowed device can control this computer, and can receive what you type here and \
          text you copy here."
     )

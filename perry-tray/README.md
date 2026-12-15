@@ -23,11 +23,21 @@ cargo clippy -p perry-tray --all-targets -- -D warnings
 |---|---|
 | `PERRY_LAN_MOUSE_BIN` | daemon binary to spawn; default is `lan-mouse[.exe]` next to `perry` |
 | `PERRY_LOG_LEVEL` | tray log level, default `info` |
-| `LAN_MOUSE_LOG_LEVEL` | daemon log level (inherited by the child) |
+| `LAN_MOUSE_LOG_LEVEL` | daemon log level (inherited by the child); wins over "Detailed logs" |
 | `XDG_CONFIG_HOME` | macOS: config directory of the spawned daemon, e.g. a temp dir for testing |
 
 Logs (`perry.log`, `lan-mouse.log`) are appended in `~/Library/Logs/Perry/` or
-`%LOCALAPPDATA%\Perry\logs\`.
+`%LOCALAPPDATA%\Perry\logs\`. Once a file is larger than 5 MB, its content is moved to
+`perry.old.log` or `lan-mouse.old.log` (the one before is overwritten) and the file is
+emptied in place, so the daemon and the window go on writing to it. A line written at that
+very instant can be lost.
+
+"Detailed logs" sets `LAN_MOUSE_LOG_LEVEL` for the daemon to `debug` for Perry's own crates,
+never to `trace`, where typed keys appear.
+
+The app remembers two things itself, "stopped by the user" and "detailed logs", in
+`~/Library/Application Support/Perry/settings.json` or `%LOCALAPPDATA%\Perry\settings.json`.
+If the file is missing or damaged, the daemon runs, without detailed logs.
 
 For real use on macOS, start `/Applications/Perry.app` from Finder or with
 `open`. Do not run `Perry.app/Contents/MacOS/perry` (or `lan-mouse`) directly from
@@ -35,8 +45,34 @@ a terminal: macOS then attributes the permissions to that terminal, not to Perry
 The commands above are for development only, and may show permission dialogs for
 the terminal.
 
+## Menu
+
+The same on both systems, from one model (`src/menu.rs`); see
+[ADR 0005](../docs/decisions/0005-menu-and-settings-window.md):
+
+- A status line, and one for the connection: "Controlling …", "Connected to …" or "No
+  device connected". The connection line is left out when it cannot be told, for example for
+  connections made before Perry connected to a running daemon. The daemon does not report
+  when its own connections begin or end, so it is asked for the device list every 5 s.
+- When needed: the last problem, missing permissions, "Relaunch Perry", access to the
+  clipboard, "Approve new device …", and "Try again" for a daemon Perry cannot restart.
+- A switch per device, and "Share clipboard text". Without a device: "Set up a device…".
+- "Start", or "Stop" and "Restart"; none of them for a daemon Perry did not start.
+- "Settings…", "Logs…", "Quit Perry".
+
+## Settings window
+
+`perry --window`, a process of its own that the app starts and that talks to it over its
+stdin and stdout (`src/control.rs`). `src/window_host.rs` is the app's side. There is one
+window at most. It is told the status first and after every change. If it does not read, only
+the latest status is kept for it. On Quit its input is closed, and it is killed if it has not
+ended after 1 s. Its stderr goes to `perry.log`.
+
 ## Behavior
 
+- "Stop" is the user's and lasts until "Start" or "Restart", also when Perry is started
+  again. It is independent of the stop for a missing permission: a grant does not start what
+  the user stopped, and "Start" does not start anything while the permission is missing.
 - Reclaimed (macOS only): exactly the daemon a Perry of this user launched and
   did not see exit, for example after a force quit. Perry records each launch (pid,
   process start time, executable) in
@@ -51,7 +87,9 @@ the terminal.
 - Any other running daemon is adopted: one started by hand, even from Perry's own
   binary, one with no matching record, or one that cannot be identified. It is
   never signalled, stopped or restarted by the tray. If it goes away, the tray
-  starts its own.
+  starts its own, unless the user had stopped that.
+- On Windows the daemon is in a Job Object that Windows closes with Perry, so it also ends
+  when Perry crashes. Programs started by its enter and leave hooks are not in the job.
 - A spawned daemon is restarted when it exits (1 s, doubling to 30 s) and stopped
   on Quit: SIGINT then SIGKILL after 3 s on macOS, kill on Windows. A revoked
   Accessibility grant kills it at once, also while Quit is waiting for it.
@@ -63,7 +101,7 @@ the terminal.
   fingerprint until Perry restarts.
 - An "Allow" given after the daemon connection changed is dropped; the peer
   retries and the entry comes back.
-- "Open config file" shows the daemon's default config. An adopted daemon started
+- "Open config file" in the window shows the daemon's default config. An adopted daemon started
   with `--config` uses a different file.
 
 ## macOS permissions
@@ -78,15 +116,15 @@ Perry checks the grants of its own process, which also cover the daemon it spawn
   reloads the daemon; prompts and registrations run on separate one-shot threads.
   If the polling thread cannot be started, the spawned daemon is stopped and the
   menu says why.
-- While a grant is missing, the status lines say "needs …" instead of what the
+- While a grant is missing, the status line says "Perry needs …" instead of what the
   daemon reports (without Accessibility it falls back to a dummy emulation backend
-  and still says "Enabled"). "Grant Accessibility…" or "Grant Input Monitoring…"
+  and still says "Enabled"). "Allow Accessibility…" or "Allow Input Monitoring…"
   opens the matching pane in System Settings.
 - On a grant, a spawned daemon is restarted. An adopted one is asked to re-enable
   capture and emulation.
-- While a daemon is adopted, the menu never says emulation is "Enabled": it may
-  run the dummy backend, and the tray cannot tell. It says the Lan Mouse service
-  needs a restart instead; stop that service and Perry starts its own.
+- An adopted daemon may run the dummy backend, and the tray cannot tell. The menu says
+  that it was started elsewhere and to quit it if this Mac cannot be controlled; Perry
+  then starts its own.
 - At startup a daemon is spawned even without Accessibility (it cannot create an
   event tap then). If Accessibility is revoked later, a spawned daemon is killed
   at once (a live event tap can wedge input), straight from the polling thread,
@@ -107,6 +145,7 @@ state does, and the tooltip says the same in words. The app icon of `Perry.app`
 | idle | `Perry` | outline | bone body, ink contour |
 | active | `Perry: controlling the other computer` | solid | ink body, bone contour |
 | needs attention | `Perry: needs attention` | outline and "!" | idle plus a "!" badge |
+| stopped | `Perry: stopped` | faded outline | faded idle |
 
 - **Active:** this computer's keyboard and mouse are controlling the other one.
   The daemon sends `FrontendEvent::Controlling(bool)` when capture enters or leaves
@@ -116,34 +155,36 @@ state does, and the tooltip says the same in words. The app icon of `Perry.app`
   daemon exited, could not be spawned or is held after a revoke; or, once it has
   lasted 5 s, the daemon is unreachable or capture or emulation is disabled. The
   5 s keep the icon calm while the daemon starts or restarts, for example after a
-  permission grant.
+  permission grant. The menu's status line says "starting" for as long.
+- **Stopped** by the user: nothing else matters then, not even a missing permission.
 
 ## Launch at login
 
-macOS registers the app itself with `SMAppService`. The check item is hidden
-outside an app bundle, such as for `target/debug/perry`. If macOS wants the user
-to allow it, the item is checked and reads "Launch at login (needs approval)",
-and the menu offers "Open Login Items settings…"; clicking the item takes the
-registration back. The state is read again every 10 s. On Windows the item is
-hidden until the `Run` key is implemented.
+macOS registers the app itself with `SMAppService`. It is not offered
+outside an app bundle, such as for `target/debug/perry`. macOS may want the user to
+allow it in the Login Items settings. On Windows it is the value `Perry` of
+`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, and counts as enabled only if it
+starts this very `perry.exe`. Switching Perry off in Task Manager is not noticed. The state
+is read again every 10 s. The switch is in the window.
 
 ## Code
 
 `src/lib.rs` holds the UI-free, unit-tested parts (`state`, `menu`, `paths`,
-`permissions`, `orphan`, `backoff`, `icon`). The binary adds the `tao` event loop (`app`), the IPC
+`permissions`, `orphan`, `backoff`, `icon`, `control`, `settings`, `run_value`). The binary adds the `tao` event loop (`app`), the IPC
 connection, reader and writer threads (`ipc`), the child process (`supervisor`),
-the single-instance guard (`instance`), native menu items (`tray`), launch at
-login (`autostart`), per-OS calls (`platform`), the macOS privacy, process and
-relaunch calls (`macos/`) and the Windows stubs (`windows/`).
+the settings window's process (`window_host`), the single-instance guard (`instance`),
+native menu items (`tray`), launch at login (`autostart`), the logs and their size
+(`logging`), small files (`files`), per-OS calls (`platform`), the macOS privacy, process and
+relaunch calls (`macos/`), and the Job Object, `Run` key and UAC helper calls (`windows/`).
 
 The menu is updated in place while its items stay the same, and replaced only
 when they change. On Windows a replacement waits until the popup is closed.
 
 ## Not done yet
 
-See `docs/decisions/0001-app-shell.md` (hooks are marked `TODO(A3)`):
+See `docs/decisions/0001-app-shell.md`:
 
 - macOS: app bundle and signing. The permission and launch-at-login behavior above
   has not been verified on real hardware yet.
-- Windows: Job Object for the child, `Run` key, icon resource for the exe, custom
-  dialog button labels, zip.
+- Windows: icon resource for the exe, custom dialog button labels, zip. The Job Object
+  and the `Run` key have not been verified on real hardware yet.

@@ -1,11 +1,8 @@
 //! Runs `lan-mouse daemon` as a child of the tray, or adopts a running one.
 
 use std::{
-    collections::hash_map::RandomState,
-    fs::{self, OpenOptions},
-    hash::{BuildHasher, Hasher},
-    io::{self, Read, Write},
-    path::{Path, PathBuf},
+    fs, io,
+    path::PathBuf,
     process::{Child, Command, ExitStatus, Stdio},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
@@ -19,8 +16,11 @@ use perry_tray::{
     backoff::Backoff,
     orphan::{self, Identity, Verdict},
     permissions::{Permissions, Reaction, reactions},
+    settings::{Settings, service_log_level},
     state::Process,
 };
+
+use crate::{files, logging};
 
 #[cfg(target_os = "macos")]
 use crate::macos::process;
@@ -35,8 +35,9 @@ const STABLE_UPTIME: Duration = Duration::from_secs(60);
 const ADOPTED_RECHECK: Duration = Duration::from_secs(1);
 /// how long a daemon gets to exit after SIGINT before it is killed
 const STOP_TIMEOUT: Duration = Duration::from_secs(3);
-/// a launch record is one line; anything longer is not one
-const RECORD_LIMIT: u64 = 4096;
+
+/// read by the daemon
+const LOG_LEVEL_ENV: &str = "LAN_MOUSE_LOG_LEVEL";
 
 pub struct Options {
     pub binary: PathBuf,
@@ -45,6 +46,8 @@ pub struct Options {
     /// Where the child is recorded while it runs, so that a later tray knows it
     /// as its own. Without it, no running daemon is ever reclaimed.
     pub record: Option<PathBuf>,
+    /// whether the user had stopped the daemon, and how much it logs
+    pub settings: Settings,
     /// normally [`lan_mouse_ipc::is_service_running`]
     pub is_running: fn() -> bool,
     /// the process serving the IPC endpoint; normally [`process::server_pid`]
@@ -54,18 +57,33 @@ pub struct Options {
 enum Request {
     Restart,
     Hold,
-    ConnectionLost,
+    /// by the user: [`Handle::start`] and [`Handle::stop`]
+    Start,
     Stop,
+    /// restart a running child, so that it gets the new log level
+    NewLogLevel,
+    Connected,
+    ConnectionLost,
+    Quit,
 }
 
 /// Whether children may be spawned. The worker holds the lock while it spawns,
 /// so no child can appear after the caller has closed the gate.
+///
+/// The three reasons are independent: a child runs only if there is none. So a
+/// permission that is granted does not start what the user stopped, and the user
+/// cannot start what is held for a missing permission.
 #[derive(Default)]
 struct Gate {
     /// [`Supervisor::stop`] was called
-    stopping: bool,
-    /// [`Supervisor::hold`] was called, and no [`Supervisor::reload`] since
+    quitting: bool,
+    /// [`Handle::hold`] was called, and no [`Handle::reload`] since
     held: bool,
+    /// [`Handle::stop`] was called, and neither [`Handle::start`] nor
+    /// [`Handle::restart`] since
+    stopped: bool,
+    /// for the next child
+    detailed_logs: bool,
 }
 
 type SharedGate = Arc<Mutex<Gate>>;
@@ -83,9 +101,37 @@ pub struct Handle {
 }
 
 impl Handle {
-    /// restart the child; no effect on an adopted daemon
+    fn send(&self, request: Request) {
+        let _ = self.requests.send(request);
+    }
+
+    /// Restart the child, also if the user had stopped it. No effect on an adopted
+    /// daemon, and none is started during a hold.
     pub fn restart(&self) {
-        let _ = self.requests.send(Request::Restart);
+        lock(&self.gate).stopped = false;
+        self.send(Request::Restart);
+    }
+
+    /// Start a child if there is none. Like [`Handle::restart`], but a running one is
+    /// left alone.
+    pub fn start(&self) {
+        lock(&self.gate).stopped = false;
+        self.send(Request::Start);
+    }
+
+    /// Stop the child and spawn none until [`Handle::start`]. An adopted daemon is
+    /// left alone, but is not replaced if it goes away.
+    pub fn stop(&self) {
+        lock(&self.gate).stopped = true;
+        self.send(Request::Stop);
+    }
+
+    /// also restarts a running child if that changes how much it logs
+    pub fn set_detailed_logs(&self, detailed: bool) {
+        let before = std::mem::replace(&mut lock(&self.gate).detailed_logs, detailed);
+        if log_level(before) != log_level(detailed) {
+            self.send(Request::NewLogLevel);
+        }
     }
 
     /// Kill the child at once and spawn none until [`Handle::reload`]. An
@@ -93,21 +139,33 @@ impl Handle {
     #[cfg_attr(windows, allow(dead_code))]
     pub fn hold(&self) {
         lock(&self.gate).held = true;
-        let _ = self.requests.send(Request::Hold);
+        self.send(Request::Hold);
     }
 
-    /// lift a hold and (re)start the child; no effect on an adopted daemon
+    /// Lift a hold and (re)start the child, unless the user stopped it. No effect on
+    /// an adopted daemon.
     #[cfg_attr(windows, allow(dead_code))]
     pub fn reload(&self) {
         lock(&self.gate).held = false;
-        self.restart();
+        self.send(Request::Restart);
+    }
+
+    /// Something serves the IPC endpoint. While we run no child, that is a daemon
+    /// somebody else started.
+    pub fn connected(&self) {
+        self.send(Request::Connected);
     }
 
     /// the IPC connection dropped, which is the only sign that an adopted
     /// daemon went away
     pub fn connection_lost(&self) {
-        let _ = self.requests.send(Request::ConnectionLost);
+        self.send(Request::ConnectionLost);
     }
+}
+
+/// `None`: whatever the environment says
+fn log_level(detailed: bool) -> Option<&'static str> {
+    service_log_level(detailed, std::env::var_os(LOG_LEVEL_ENV).is_some())
 }
 
 /// What the thread watching the grants does with a change: hold or reload the
@@ -145,7 +203,7 @@ pub fn require_watcher(supervisor: Option<&Handle>, started: io::Result<()>) -> 
         if let Some(supervisor) = supervisor {
             supervisor.hold();
         }
-        format!("daemon stopped, cannot watch permissions (relaunch Perry): {e}")
+        format!("stopped, as permissions cannot be watched (relaunch Perry): {e}")
     })
 }
 
@@ -157,7 +215,11 @@ pub struct Supervisor {
 impl Supervisor {
     pub fn start(options: Options, report: impl Fn(Process) + Send + 'static) -> io::Result<Self> {
         let (requests, rx) = mpsc::channel();
-        let gate = SharedGate::default();
+        let gate = Arc::new(Mutex::new(Gate {
+            stopped: options.settings.stopped,
+            detailed_logs: options.settings.detailed_logs,
+            ..Default::default()
+        }));
         let worker_gate = gate.clone();
         let thread = thread::Builder::new()
             .name("supervisor".into())
@@ -178,8 +240,8 @@ impl Supervisor {
         if let Some(thread) = self.thread.take() {
             // cancels any relaunch, including one the worker is about to do
             // before it gets to the message
-            lock(&self.handle.gate).stopping = true;
-            let _ = self.handle.requests.send(Request::Stop);
+            lock(&self.handle.gate).quitting = true;
+            self.handle.send(Request::Quit);
             if thread.join().is_err() {
                 log::error!("the supervisor thread panicked");
             }
@@ -206,8 +268,10 @@ enum Daemon {
     },
     /// no child until the hold is lifted
     Held,
-    /// a launch was cancelled by a stop request
+    /// no child until the user wants one
     Stopped,
+    /// a launch was cancelled because the tray quits
+    Quitting,
 }
 
 struct Worker<F> {
@@ -215,6 +279,9 @@ struct Worker<F> {
     report: F,
     backoff: Backoff,
     gate: SharedGate,
+    /// ends the children with the tray, even if that crashes
+    #[cfg(windows)]
+    job: Option<crate::windows::job::Job>,
 }
 
 impl<F: Fn(Process)> Worker<F> {
@@ -223,6 +290,10 @@ impl<F: Fn(Process)> Worker<F> {
             options,
             report,
             gate,
+            #[cfg(windows)]
+            job: crate::windows::job::Job::new()
+                .map_err(|e| log::error!("cannot create a job for the daemon: {e}"))
+                .ok(),
             backoff: Backoff::new(Duration::from_secs(1), Duration::from_secs(30)),
         }
     }
@@ -231,7 +302,7 @@ impl<F: Fn(Process)> Worker<F> {
         let mut daemon = self.launch();
         loop {
             match requests.recv_timeout(TICK) {
-                Ok(Request::Stop) | Err(RecvTimeoutError::Disconnected) => break,
+                Ok(Request::Quit) | Err(RecvTimeoutError::Disconnected) => break,
                 Ok(Request::Restart) => {
                     if !matches!(daemon, Daemon::Adopted { .. }) {
                         log::info!("restarting the daemon");
@@ -239,6 +310,37 @@ impl<F: Fn(Process)> Worker<F> {
                             self.stop_owned(child, || lock(&self.gate).held);
                         }
                         self.backoff.reset();
+                        daemon = self.launch();
+                    }
+                }
+                Ok(Request::Start) => {
+                    if !matches!(daemon, Daemon::Adopted { .. } | Daemon::Running { .. }) {
+                        self.backoff.reset();
+                        daemon = self.launch();
+                    }
+                }
+                Ok(Request::Stop) => {
+                    daemon = match daemon {
+                        Daemon::Running { child, .. } => {
+                            log::info!("stopping the daemon for the user");
+                            self.stop_owned(child, || lock(&self.gate).held);
+                            self.stopped()
+                        }
+                        Daemon::Waiting { .. } | Daemon::Held => self.stopped(),
+                        other => other,
+                    };
+                }
+                Ok(Request::NewLogLevel) => {
+                    if let Daemon::Running { child, .. } = daemon {
+                        log::info!("restarting the daemon with another log level");
+                        self.stop_owned(child, || lock(&self.gate).held);
+                        daemon = self.launch();
+                    }
+                }
+                Ok(Request::Connected) => {
+                    // unless that was our child just before it ended
+                    let idle = matches!(daemon, Daemon::Stopped | Daemon::Held);
+                    if idle && (self.options.is_running)() {
                         daemon = self.launch();
                     }
                 }
@@ -299,7 +401,7 @@ impl<F: Fn(Process)> Worker<F> {
             log::warn!("cannot identify the daemon (pid {pid}), not recording it");
             return;
         };
-        if let Err(e) = write_record(path, &record) {
+        if let Err(e) = files::write(path, &record) {
             log::warn!("cannot write {}: {e}", path.display());
         }
     }
@@ -318,7 +420,7 @@ impl<F: Fn(Process)> Worker<F> {
 
     fn recorded(&self) -> Option<Identity> {
         let path = self.options.record.as_ref()?;
-        let record = read_record(path)
+        let record = files::read(path)
             .map_err(|e| {
                 if e.kind() != io::ErrorKind::NotFound {
                     log::warn!("cannot read {}: {e}", path.display());
@@ -331,6 +433,11 @@ impl<F: Fn(Process)> Worker<F> {
     fn suspended(&self) -> Daemon {
         (self.report)(Process::Suspended);
         Daemon::Held
+    }
+
+    fn stopped(&self) -> Daemon {
+        (self.report)(Process::Stopped);
+        Daemon::Stopped
     }
 
     fn check(&mut self, daemon: Daemon) -> Daemon {
@@ -390,7 +497,7 @@ impl<F: Fn(Process)> Worker<F> {
     }
 
     /// Replace our own orphan or adopt another running daemon, else spawn one
-    /// unless stopping or held.
+    /// unless quitting, stopped by the user or held.
     fn launch(&mut self) -> Daemon {
         if (self.options.is_running)() && !self.reclaim() {
             log::info!("a daemon is already running, adopting it");
@@ -402,14 +509,18 @@ impl<F: Fn(Process)> Worker<F> {
         // input. A hold is for a revoke during the run, when a tap may be live.
         let spawned = {
             let gate = lock(&self.gate);
-            if gate.stopping {
-                return Daemon::Stopped;
+            if gate.quitting {
+                return Daemon::Quitting;
+            }
+            if gate.stopped {
+                drop(gate);
+                return self.stopped();
             }
             if gate.held {
                 drop(gate);
                 return self.suspended();
             }
-            self.spawn()
+            self.spawn(log_level(gate.detailed_logs))
         };
         match spawned {
             Ok(child) => {
@@ -437,13 +548,21 @@ impl<F: Fn(Process)> Worker<F> {
         }
     }
 
-    fn spawn(&self) -> io::Result<Child> {
+    /// The log files are handed to the child itself rather than copied from a pipe by the
+    /// tray. Its output then neither depends on the tray nor waits for it: a tray that
+    /// hangs would leave a pipe full and block the daemon in the middle of handling input,
+    /// and one that crashed would leave it closed, so every write fails, also those of the
+    /// programs the daemon starts. [`crate::logging`] keeps the files small from outside.
+    fn spawn(&self, log_level: Option<&str>) -> io::Result<Child> {
         let mut command = Command::new(&self.options.binary);
         command.arg("daemon").stdin(Stdio::null());
+        if let Some(level) = log_level {
+            command.env(LOG_LEVEL_ENV, level);
+        }
 
         let log_file = self.options.log_file.as_ref().and_then(|path| {
             let open = || {
-                let out = OpenOptions::new().create(true).append(true).open(path)?;
+                let out = logging::open(path)?;
                 let err = out.try_clone()?;
                 io::Result::Ok((out, err))
             };
@@ -467,60 +586,13 @@ impl<F: Fn(Process)> Worker<F> {
             std::os::windows::process::CommandExt::creation_flags(&mut command, CREATE_NO_WINDOW);
         }
 
-        // TODO(A3): put the Windows child into a kill-on-close Job Object here.
-        command.spawn()
+        let child = command.spawn()?;
+        #[cfg(windows)]
+        if let Some(Err(e)) = self.job.as_ref().map(|job| job.add(&child)) {
+            log::error!("the daemon would outlive a crash of Perry: {e}");
+        }
+        Ok(child)
     }
-}
-
-/// Replace `path` with `contents`, so that a reader sees all of it or nothing
-/// new. The temporary file is created exclusively under a random name, so a
-/// leftover symlink or FIFO is neither followed nor opened.
-///
-/// Not synced to disk, which can take long and would delay a hold: the record
-/// only matters while the process it names runs, which no power loss survives.
-fn write_record(path: &Path, contents: &str) -> io::Result<()> {
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
-    }
-    let random = RandomState::new().build_hasher().finish();
-    let temporary = path.with_extension(format!("{random:016x}.tmp"));
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut file = options.open(&temporary)?;
-    let written = file
-        .write_all(contents.as_bytes())
-        .and_then(|()| fs::rename(&temporary, path));
-    if written.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    written
-}
-
-/// The contents of a regular file of at most [`RECORD_LIMIT`] bytes. A symlink
-/// is not followed, and a FIFO does not block.
-fn read_record(path: &Path) -> io::Result<String> {
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = options.open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::other("not a regular file"));
-    }
-    let mut contents = String::new();
-    file.take(RECORD_LIMIT + 1).read_to_string(&mut contents)?;
-    if contents.len() as u64 > RECORD_LIMIT {
-        return Err(io::Error::other("too large"));
-    }
-    Ok(contents)
 }
 
 /// SIGINT first so the daemon can release keys and clean up, then SIGKILL, at
@@ -575,13 +647,24 @@ mod tests {
         sync::atomic::{AtomicU32, Ordering},
     };
 
+    use std::path::Path;
+
     use super::*;
 
     fn start(binary: &str, is_running: fn() -> bool) -> (Supervisor, mpsc::Receiver<Process>) {
+        start_with(binary, is_running, Settings::default())
+    }
+
+    fn start_with(
+        binary: &str,
+        is_running: fn() -> bool,
+        settings: Settings,
+    ) -> (Supervisor, mpsc::Receiver<Process>) {
         let (tx, rx) = mpsc::channel();
         let options = Options {
             binary: PathBuf::from(binary),
             log_file: None,
+            settings,
             record: None,
             is_running,
             server_pid: || None,
@@ -630,20 +713,21 @@ mod tests {
         let options = Options {
             binary: PathBuf::from("/usr/bin/false"),
             log_file: None,
+            settings: Settings::default(),
             record: None,
             is_running: || false,
             server_pid: || None,
         };
         let report = |p| panic!("unexpected report: {p:?}");
         let gate = Gate {
-            stopping: true,
-            held: false,
+            quitting: true,
+            ..Default::default()
         };
         let mut worker = Worker::new(options, report, Arc::new(Mutex::new(gate)));
         let daemon = worker.check(Daemon::Waiting {
             until: Instant::now(),
         });
-        assert!(matches!(daemon, Daemon::Stopped));
+        assert!(matches!(daemon, Daemon::Quitting));
     }
 
     #[test]
@@ -885,7 +969,7 @@ mod tests {
     fn recorded(name: &str, pid: u32) -> PathBuf {
         let path = temp_dir(name).join("daemon.record");
         let identity = process::identity(pid).unwrap();
-        write_record(&path, &identity.encode().unwrap()).unwrap();
+        files::write(&path, &identity.encode().unwrap()).unwrap();
         path
     }
 
@@ -895,6 +979,7 @@ mod tests {
             Options {
                 binary: PathBuf::from($binary),
                 log_file: None,
+                settings: Settings::default(),
                 record: Some($record),
                 is_running: || !process::exited($pid.load(Ordering::SeqCst)),
                 server_pid: || Some($pid.load(Ordering::SeqCst)),
@@ -956,7 +1041,7 @@ mod tests {
         let record = recorded("reused", other.id());
         let mut earlier = process::identity(other.id()).unwrap();
         earlier.started.0 -= 60;
-        write_record(&record, &earlier.encode().unwrap()).unwrap();
+        files::write(&record, &earlier.encode().unwrap()).unwrap();
         assert_left_alone(served_by!(PID, "/bin/sleep", record.clone()), other);
         fs::remove_dir_all(record.parent().unwrap()).unwrap();
     }
@@ -981,8 +1066,8 @@ mod tests {
             let _ = tx.send(p);
         };
         let gate = Gate {
-            stopping: false,
             held: true,
+            ..Default::default()
         };
         let record = recorded("held-orphan", orphan.id());
         let options = served_by!(PID, "/bin/sleep", record.clone());
@@ -1012,6 +1097,7 @@ mod tests {
         let options = Options {
             binary,
             log_file: None,
+            settings: Settings::default(),
             record: Some(record.to_owned()),
             is_running: || false,
             server_pid: || None,
@@ -1111,81 +1197,202 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// fail instead of hanging if `f` blocks, as opening a FIFO can
-    fn promptly<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
-        let (tx, rx) = mpsc::channel();
-        thread::spawn(move || tx.send(f()));
-        rx.recv_timeout(Duration::from_secs(10)).expect("blocked")
-    }
+    const STOPPED: Settings = Settings {
+        stopped: true,
+        detailed_logs: false,
+    };
 
-    fn fifo(path: &Path) {
-        use std::os::unix::ffi::OsStrExt;
-
-        let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
-        // SAFETY: a NUL terminated path
-        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    fn assert_quiet(rx: &mpsc::Receiver<Process>) {
+        let report = rx.recv_timeout(Duration::from_millis(700));
+        assert!(report.is_err(), "{report:?}");
     }
 
     #[test]
-    fn writing_a_record_neither_follows_nor_blocks_on_leftovers() {
-        use std::os::unix::fs::{FileTypeExt, PermissionsExt, symlink};
-
-        let dir = temp_dir("write-record");
+    fn the_user_stops_and_starts_the_child() {
+        let dir = temp_dir("user-stop");
         let record = dir.join("daemon.record");
-        let old_temporary = dir.join("daemon.tmp");
-        let victim = dir.join("victim");
-        fs::write(&victim, "keep me").unwrap();
-        let write = || {
-            let record = record.clone();
-            promptly(move || write_record(&record, "new\n")).unwrap();
-        };
+        let binary = script(&dir, "exec sleep 30");
+        let (mut supervisor, rx) = recording(binary, &record);
+        assert_eq!(next(&rx), Process::Spawned);
+        let pid = Identity::decode(&fs::read_to_string(&record).unwrap())
+            .unwrap()
+            .pid;
+        // already running
+        supervisor.handle().start();
+        assert_quiet(&rx);
 
-        // at the old, predictable temporary path
-        symlink(&victim, &old_temporary).unwrap();
-        write();
-        assert!(old_temporary.symlink_metadata().unwrap().is_symlink());
-        fs::remove_file(&old_temporary).unwrap();
-        fifo(&old_temporary);
-        write();
-        let kind = old_temporary.symlink_metadata().unwrap().file_type();
-        assert!(kind.is_fifo());
+        supervisor.handle().stop();
+        assert_eq!(next(&rx), Process::Stopped);
+        assert!(process::exited(pid));
+        assert!(!record.exists());
+        supervisor.handle().stop();
+        supervisor.handle().connection_lost();
+        supervisor.handle().connected();
+        assert_quiet(&rx);
 
-        // at the record itself: replaced, not written through
-        fs::remove_file(&record).unwrap();
-        symlink(&victim, &record).unwrap();
-        write();
-        fs::remove_file(&record).unwrap();
-        fifo(&record);
-        write();
-
-        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep me");
-        let metadata = record.symlink_metadata().unwrap();
-        assert!(metadata.is_file());
-        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
-        assert_eq!(read_record(&record).unwrap(), "new\n");
-        // record, victim and the old path: no temporary file is left
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
+        supervisor.handle().start();
+        assert_eq!(next(&rx), Process::Spawned);
+        supervisor.handle().stop();
+        assert_eq!(next(&rx), Process::Stopped);
+        supervisor.handle().restart();
+        assert_eq!(next(&rx), Process::Spawned);
+        supervisor.stop();
+        assert!(!record.exists(), "no child is left");
         fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
-    fn only_a_small_regular_file_is_read_as_a_record() {
-        let dir = temp_dir("read-record");
-        let largest = dir.join("largest");
-        fs::write(&largest, "x".repeat(RECORD_LIMIT as usize)).unwrap();
-        assert_eq!(read_record(&largest).unwrap().len() as u64, RECORD_LIMIT);
+    fn a_stop_is_remembered_from_the_last_run() {
+        let (mut supervisor, rx) = start_with("/bin/sleep", || false, STOPPED);
+        assert_eq!(next(&rx), Process::Stopped);
+        assert_quiet(&rx);
+        supervisor.handle().start();
+        assert_eq!(next(&rx), Process::Spawned);
+        supervisor.stop();
+    }
 
-        let oversized = dir.join("oversized");
-        fs::write(&oversized, "x".repeat(RECORD_LIMIT as usize + 1)).unwrap();
-        let link = dir.join("link");
-        std::os::unix::fs::symlink(&largest, &link).unwrap();
-        let pipe = dir.join("pipe");
-        fifo(&pipe);
-        for path in [oversized, link, pipe, dir.clone()] {
-            let read = path.clone();
-            let result = promptly(move || read_record(&read));
-            assert!(result.is_err(), "{path:?}");
+    #[test]
+    fn a_stop_during_the_restart_backoff_cancels_the_relaunch() {
+        let (mut supervisor, rx) = start("/usr/bin/false", || false);
+        assert_eq!(next(&rx), Process::Spawned);
+        assert!(matches!(next(&rx), Process::Exited { .. }));
+        supervisor.handle().stop();
+        assert_eq!(next(&rx), Process::Stopped);
+        assert!(rx.recv_timeout(Duration::from_millis(1500)).is_err());
+        supervisor.stop();
+    }
+
+    #[test]
+    fn permissions_do_not_start_what_the_user_stopped() {
+        let dir = temp_dir("stop-hold");
+        let binary = script(&dir, "exec sleep 30");
+        let (mut supervisor, rx) = start(binary.to_str().unwrap(), || false);
+        let handle = supervisor.handle().clone();
+        assert_eq!(next(&rx), Process::Spawned);
+        handle.stop();
+        assert_eq!(next(&rx), Process::Stopped);
+
+        // revoked: stays the user's stop; granted: still stopped
+        handle.hold();
+        assert_quiet(&rx);
+        handle.reload();
+        assert_eq!(next(&rx), Process::Stopped);
+        assert_quiet(&rx);
+
+        // starting does not get around a missing permission
+        handle.hold();
+        handle.start();
+        assert_eq!(next(&rx), Process::Suspended);
+        assert_quiet(&rx);
+        // now it is only the permission
+        handle.reload();
+        assert_eq!(next(&rx), Process::Spawned);
+
+        // the other way round: held first, then stopped by the user
+        handle.hold();
+        assert_eq!(next(&rx), Process::Suspended);
+        handle.stop();
+        assert_eq!(next(&rx), Process::Stopped);
+        handle.reload();
+        assert_eq!(next(&rx), Process::Stopped);
+        handle.start();
+        assert_eq!(next(&rx), Process::Spawned);
+        supervisor.stop();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn quitting_stops_a_child_that_was_started_again() {
+        let dir = temp_dir("stop-quit");
+        let pid_file = dir.join("pid");
+        let body = format!("echo $$ > '{}'\nexec sleep 30", pid_file.display());
+        let binary = script(&dir, &body);
+        let (mut supervisor, rx) = start_with(binary.to_str().unwrap(), || false, STOPPED);
+        assert_eq!(next(&rx), Process::Stopped);
+        supervisor.handle().start();
+        assert_eq!(next(&rx), Process::Spawned);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let pid: u32 = loop {
+            let written = fs::read_to_string(&pid_file).unwrap_or_default();
+            if let Ok(pid) = written.trim().parse() {
+                break pid;
+            }
+            assert!(Instant::now() < deadline, "the fake daemon did not start");
+            thread::sleep(Duration::from_millis(20));
+        };
+        supervisor.stop();
+        assert!(process::exited(pid));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_foreign_daemon_is_used_while_stopped_and_not_replaced_afterwards() {
+        use std::sync::atomic::AtomicBool;
+
+        static FOREIGN: AtomicBool = AtomicBool::new(false);
+        let is_running = || FOREIGN.load(Ordering::SeqCst);
+        let (mut supervisor, rx) = start_with("/bin/sleep", is_running, STOPPED);
+        assert_eq!(next(&rx), Process::Stopped);
+        FOREIGN.store(true, Ordering::SeqCst);
+        supervisor.handle().connected();
+        assert_eq!(next(&rx), Process::Adopted);
+        supervisor.handle().stop();
+        supervisor.handle().restart();
+        supervisor.handle().stop();
+        assert_quiet(&rx);
+        FOREIGN.store(false, Ordering::SeqCst);
+        supervisor.handle().connection_lost();
+        assert_eq!(next(&rx), Process::Stopped);
+        supervisor.stop();
+    }
+
+    #[test]
+    fn detailed_logs_restart_the_child_with_another_level() {
+        if std::env::var_os(LOG_LEVEL_ENV).is_some() {
+            return; // which takes precedence
         }
+        let dir = temp_dir("log-level");
+        let binary = script(&dir, "echo \"level=$LAN_MOUSE_LOG_LEVEL\"\nexec sleep 30");
+        let log_file = dir.join("service.log");
+        let (tx, rx) = mpsc::channel();
+        let options = Options {
+            binary,
+            log_file: Some(log_file.clone()),
+            settings: Settings::default(),
+            record: None,
+            is_running: || false,
+            server_pid: || None,
+        };
+        let mut supervisor = Supervisor::start(options, move |p| {
+            let _ = tx.send(p);
+        })
+        .unwrap();
+        let logged = |lines: usize| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let log = fs::read_to_string(&log_file).unwrap_or_default();
+                if log.lines().count() == lines {
+                    return log.lines().last().unwrap().to_owned();
+                }
+                assert!(Instant::now() < deadline, "{log}");
+                thread::sleep(Duration::from_millis(20));
+            }
+        };
+        assert_eq!(next(&rx), Process::Spawned);
+        assert_eq!(logged(1), "level=");
+        supervisor.handle().set_detailed_logs(false);
+        assert_quiet(&rx);
+        supervisor.handle().set_detailed_logs(true);
+        assert_eq!(next(&rx), Process::Spawned);
+        let detailed = format!("level={}", perry_tray::settings::DETAILED_LOG_LEVEL);
+        assert_eq!(logged(2), detailed);
+
+        // a stopped one is not started for it
+        supervisor.handle().stop();
+        assert_eq!(next(&rx), Process::Stopped);
+        supervisor.handle().set_detailed_logs(false);
+        assert_quiet(&rx);
+        supervisor.stop();
         fs::remove_dir_all(&dir).unwrap();
     }
 }
