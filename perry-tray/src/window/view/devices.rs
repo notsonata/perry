@@ -420,6 +420,14 @@ impl View {
     }
 
     pub fn dialogs(&mut self, ctx: &Context) {
+        self.show_dialog(ctx);
+        // nobody asks for the results of syncs without its dialog
+        if !matches!(self.dialog, Some(Dialog::Sync(_))) {
+            self.model.forget_syncs();
+        }
+    }
+
+    fn show_dialog(&mut self, ctx: &Context) {
         // what they are about is gone, or has become another device
         let same = |target: &Target| self.model.is_same_device(target.handle, &target.identity);
         let about = match &self.dialog {
@@ -431,7 +439,7 @@ impl View {
             self.dialog = None;
         }
         if let Some(Dialog::Sync(dialog)) = &mut self.dialog {
-            if !dialog.update(&self.model) {
+            if !dialog.update(&mut self.model) {
                 self.dialog = None;
             }
         }

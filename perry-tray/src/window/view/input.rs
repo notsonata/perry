@@ -121,7 +121,7 @@ impl View {
             .inner
             .on_disabled_hover_text("Add a device under Devices first.");
         if button.clicked() {
-            self.dialog = Some(Dialog::Sync(SyncDialog::new(&self.model)));
+            self.dialog = Some(Dialog::Sync(SyncDialog::new(&self.model, self.sync_wait)));
         }
     }
 }

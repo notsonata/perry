@@ -2,8 +2,8 @@ use crate::client::ClientManager;
 use crate::clipboard::{Clipboard, ClipboardConnection};
 use crate::config::local_commit;
 use crate::crypto::{self, AuthorizedKeys};
-use crate::listen::decode_event;
-use crate::settings_sync::{self, SettingsConnection, SettingsSync};
+use crate::listen::{LOCAL_IP, decode_event};
+use crate::settings_sync::{self, Opened, SettingsConnection, SettingsSync, is_same_device};
 use input_event::Event;
 use input_stream::{Acknowledgement, CAPABILITY, Message, RECEIVE_BUFFER_SIZE};
 use lan_mouse_ipc::{ClientConfig, ClientHandle, ClientState, DEFAULT_PORT};
@@ -377,7 +377,7 @@ async fn connect(
 ) -> Result<(PeerConn, SocketAddr), (SocketAddr, LanMouseConnectionError)> {
     log::info!("connecting to {addr} ...");
     let conn = Arc::new(
-        UdpSocket::bind("0.0.0.0:0")
+        UdpSocket::bind((LOCAL_IP, 0))
             .await
             .map_err(|e| (addr, e.into()))?,
     );
@@ -482,6 +482,10 @@ impl Connector {
         self.client_manager.get_state(handle)
     }
 
+    pub(crate) fn clients(&self) -> Vec<(ClientHandle, ClientConfig, ClientState)> {
+        self.client_manager.get_client_states()
+    }
+
     /// Does nothing if there is a connection, or an attempt is under way or has just failed.
     pub(crate) async fn connect(&self, handle: ClientHandle) {
         if let Some(addr) = self.client_manager.active_addr(handle) {
@@ -492,7 +496,9 @@ impl Connector {
         let mut connecting = self.connecting.lock().await;
         if !connecting.contains(&handle) && !self.auth.must_wait(handle) {
             connecting.insert(handle);
-            spawn_local(connect_to_handle(self.clone(), handle));
+            // what it is dialled for, as of now
+            let device = self.client_manager.get_state(handle).map(|(c, _)| c);
+            spawn_local(connect_to_handle(self.clone(), handle, device));
         }
     }
 }
@@ -696,6 +702,7 @@ impl LanMouseConnection {
 async fn connect_to_handle(
     connector: Connector,
     handle: ClientHandle,
+    device: Option<ClientConfig>,
 ) -> Result<(), LanMouseConnectionError> {
     let Connector {
         cert,
@@ -726,6 +733,19 @@ async fn connect_to_handle(
                 return Err(e);
             }
         };
+        // It took a while. Switched off, removed or given to another device, the client is
+        // not who this was for: no input goes there, and the clipboard must not.
+        let wanted = client_manager
+            .get_state(handle)
+            .is_some_and(|(config, state)| {
+                state.active && device.as_ref().is_some_and(|d| is_same_device(d, &config))
+            });
+        if !wanted {
+            log::info!("client ({handle}) connected @ {addr}, but is not wanted any more");
+            connecting.lock().await.remove(&handle);
+            peer.close().await;
+            return Err(LanMouseConnectionError::NotConnected);
+        }
         log::info!("client ({handle}) connected @ {addr}");
         client_manager.set_active_addr(handle, Some(addr));
         conns.lock().await.insert(addr, peer.clone());
@@ -745,8 +765,16 @@ async fn connect_to_handle(
         }
 
         let clipboard_conn = clipboard.opened(peer.conn.clone(), peer.fingerprint.clone());
-        let settings_conn =
-            settings.opened(peer.conn.clone(), addr, true, peer.fingerprint.clone());
+        let opened_for = device.map(|device| Opened {
+            client: handle,
+            device,
+        });
+        let settings_conn = settings.opened(
+            peer.conn.clone(),
+            addr,
+            opened_for,
+            peer.fingerprint.clone(),
+        );
 
         // poll connection for active
         spawn_local(ping_pong(
@@ -1178,6 +1206,8 @@ pub(crate) mod tests {
         ) -> Self {
             let client_manager = ClientManager::default();
             let handle = client_manager.add_client();
+            // connections are only wanted for clients that are on
+            client_manager.activate_client(handle);
             client_manager.set_fix_ips(handle, vec![peer.ip()]);
             client_manager.set_port(handle, peer.port());
             let (refused_tx, refused) = channel();
@@ -1278,6 +1308,46 @@ pub(crate) mod tests {
             assert!(peer.records.borrow().contains(&APPLICATION_DATA));
             assert_eq!(peer.attempts.borrow().len(), 1);
             local.assert_nothing_reported().await;
+        })
+        .await
+    }
+
+    /// The handshake takes a while, and the client may be another by the time it is done.
+    #[tokio::test]
+    async fn a_client_that_is_not_wanted_any_more_is_not_connected() {
+        local(async {
+            let (here, there) = (certificate(), certificate());
+            let config = server_config(there.clone(), keys([&here]), |_| {});
+            let peer = Peer::start(config).await;
+            let local = Local::new(here, keys([&there]), &peer);
+            let connector = local.connection.connector();
+            let manager = &local.client_manager;
+            let changes: [&dyn Fn(); 3] = [
+                &|| assert!(manager.deactivate_client(local.handle)),
+                &|| assert!(manager.set_hostname(local.handle, Some("other".to_owned()))),
+                &|| assert!(manager.remove_client(local.handle).is_some()),
+            ];
+            for change in changes {
+                let attempts = peer.attempts.borrow().len();
+                connector.connect(local.handle).await;
+                change();
+                until(async || connector.connecting.lock().await.is_empty()).await;
+                assert!(manager.active_addr(local.handle).is_none());
+                assert!(local.connection.conns.lock().await.is_empty());
+                // a client that is gone is not even dialled
+                if manager.get_state(local.handle).is_none() {
+                    break;
+                }
+                assert_eq!(peer.attempts.borrow().len(), attempts + 1);
+                manager.set_hostname(local.handle, None);
+                manager.activate_client(local.handle);
+            }
+            let handle = manager.add_client();
+            manager.activate_client(handle);
+            manager.set_fix_ips(handle, vec![peer.addr.ip()]);
+            manager.set_port(handle, peer.addr.port());
+            connector.connect(handle).await;
+            until(async || manager.active_addr(handle).is_some()).await;
         })
         .await
     }

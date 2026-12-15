@@ -331,9 +331,35 @@ pub enum FrontendRequest {
     ShareClipboard(bool),
     /// change `[incoming.default]`; values out of range are refused with an `Error`
     SetIncoming(IncomingSettings),
-    /// Replace `[incoming.default]` of these clients by the one of this computer. `id` is
-    /// chosen by the frontend and comes back with each [`FrontendEvent::IncomingSynced`].
-    SyncIncoming { id: u64, clients: Vec<ClientHandle> },
+    /// Replace `[incoming.default]` of these clients by `settings`, which are what the user
+    /// confirmed. `id` is chosen by the frontend and comes back with each
+    /// [`FrontendEvent::IncomingSynced`].
+    SyncIncoming {
+        id: u64,
+        settings: IncomingSettings,
+        targets: Vec<SyncTarget>,
+    },
+}
+
+/// A client, as the user saw it when they chose it. If its handle belongs to another device
+/// by the time the request is handled, that one gets nothing.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SyncTarget {
+    pub client: ClientHandle,
+    pub hostname: Option<String>,
+    pub port: u16,
+    pub fix_ips: Vec<IpAddr>,
+}
+
+impl SyncTarget {
+    pub fn new(client: ClientHandle, config: &ClientConfig) -> Self {
+        Self {
+            client,
+            hostname: config.hostname.clone(),
+            port: config.port,
+            fix_ips: config.fix_ips.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]

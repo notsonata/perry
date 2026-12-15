@@ -12,8 +12,8 @@ use crate::{
 };
 use futures::StreamExt;
 use lan_mouse_ipc::{
-    AsyncFrontendListener, ClientHandle, FrontendEvent, FrontendRequest, IncomingSettings,
-    IpcError, IpcListenerCreationError, Position, Status,
+    AsyncFrontendListener, ClientConfig, ClientHandle, FrontendEvent, FrontendRequest,
+    IncomingSettings, IpcError, IpcListenerCreationError, Position, Status,
 };
 use local_channel::mpsc::{Receiver, channel};
 use log;
@@ -290,16 +290,28 @@ impl Service {
                 }
                 self.notify_incoming();
             }
-            FrontendRequest::SyncIncoming { id, clients } => {
-                let settings = self.config.incoming_default();
-                for client in clients {
+            FrontendRequest::SyncIncoming {
+                id,
+                settings,
+                targets,
+            } => {
+                for target in targets {
+                    let client = target.client;
                     // the same that activating it does, in case that failed
                     let state = self.client_manager.get_state(client);
                     if state.is_some_and(|(_, s)| s.active && s.ips.is_empty()) {
                         self.resolve(client);
                     }
+                    // what the user chose, not whatever has the handle by now
+                    let device = ClientConfig {
+                        hostname: target.hostname,
+                        port: target.port,
+                        fix_ips: target.fix_ips,
+                        ..Default::default()
+                    };
                     let connector = self.connector.clone();
-                    (self.settings_sync).send(id, client, settings.clone(), connector);
+                    let sync = &self.settings_sync;
+                    sync.send(id, client, device, settings.clone(), connector);
                 }
             }
         }

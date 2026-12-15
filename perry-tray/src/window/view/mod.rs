@@ -43,6 +43,8 @@ pub struct View {
     /// how long its buttons stay off after it appeared or moved, so that a click meant for
     /// another card does not answer this one
     pub settle: Duration,
+    /// how long "Sync settings" waits for the service
+    pub sync_wait: Duration,
     /// which text was copied when
     copied: Option<(&'static str, Instant)>,
     /// a text field had the focus in the last frame
@@ -61,6 +63,7 @@ impl View {
             names: HashMap::new(),
             cards: HashMap::new(),
             settle: Duration::from_secs(1),
+            sync_wait: sync::ANSWER_WAIT,
             copied: None,
             typing: false,
             out: Vec::new(),

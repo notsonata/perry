@@ -9,7 +9,7 @@ use egui_kittest::{
 };
 use lan_mouse_ipc::{
     ClientConfig, ClientState, ClipboardStatus, FrontendEvent, FrontendRequest, IncomingSettings,
-    ModifierKey, Position, SyncResult,
+    ModifierKey, Position, SyncResult, SyncTarget,
 };
 use perry_tray::{
     control::{LaunchAtLogin, Page, Service, ToApp, Trouble, UacHelper},
@@ -589,8 +589,19 @@ fn is_off(window: &Window, label: &str) -> bool {
 
 /// the devices the settings were sent to, and the number of the request
 fn synced(window: &mut Window) -> (u64, Vec<u64>) {
-    match &sent(window)[..] {
-        [Effect::Service(FrontendRequest::SyncIncoming { id, clients })] => (*id, clients.clone()),
+    let (id, _, targets) = synced_settings(window);
+    (id, targets.iter().map(|t| t.client).collect())
+}
+
+fn synced_settings(window: &mut Window) -> (u64, IncomingSettings, Vec<SyncTarget>) {
+    match sent(window).as_slice() {
+        [
+            Effect::Service(FrontendRequest::SyncIncoming {
+                id,
+                settings,
+                targets,
+            }),
+        ] => (*id, settings.clone(), targets.clone()),
         other => panic!("{other:?}"),
     }
 }
@@ -614,8 +625,11 @@ fn settings_are_synced_to_the_only_device_that_is_on() {
     assert!(!is_checked(&window, "192.0.2.31"));
     assert!(is_off(&window, "192.0.2.31"));
     click(&mut window, "Apply");
-    let (id, clients) = synced(&mut window);
-    assert_eq!(clients, [1]);
+    let (id, settings, targets) = synced_settings(&mut window);
+    // what was shown, and who it was shown for
+    assert_eq!(settings.scroll_speed, 1.5);
+    let pc = device("office-pc", Position::Right, true).config;
+    assert_eq!(targets, [SyncTarget::new(1, &pc)]);
     assert!(shows(&window, "Applying…"));
     assert!(is_off(&window, "Apply"));
 
@@ -624,6 +638,8 @@ fn settings_are_synced_to_the_only_device_that_is_on() {
     assert!(shows(&window, "Applying…"));
     answer(&mut window, id, 1, SyncResult::Applied);
     assert!(shows(&window, "Applied"));
+    // the dialog has taken it
+    assert_eq!(window.state_mut().view.model.take_synced(id, 1), None);
     assert!(!shows(&window, "Apply") && !shows(&window, "Cancel"));
     click(&mut window, "Close");
     assert!(!shows(&window, "Applied"));
@@ -656,9 +672,58 @@ fn several_devices_are_chosen_and_those_that_failed_tried_again() {
     let (id, clients) = synced(&mut window);
     assert_eq!(clients, [3]);
     answer(&mut window, id, 3, SyncResult::NotReachable);
-    let text = "Could not be reached. Is Perry running there?";
+    let text = "Could not be reached. Is Perry running there, and have both devices allowed each \
+                other?";
     assert!(shows(&window, text) && shows(&window, "Applied"));
     click(&mut window, "Close");
+}
+
+#[test]
+fn a_service_that_does_not_answer_is_given_up_on() {
+    let mut window = syncing(several(Os::Mac));
+    window.state_mut().view.sync_wait = Duration::from_millis(300);
+    // the dialog was opened with the wait it had then
+    click(&mut window, "Cancel");
+    click(&mut window, "Sync settings…");
+    click(&mut window, "office-pc");
+    click(&mut window, "Apply");
+    let (id, _) = synced(&mut window);
+    assert!(shows(&window, "Applying…"));
+    // the window wakes up by itself
+    let delay = |window: &Window| {
+        let output = window.output();
+        output
+            .viewport_output
+            .values()
+            .map(|v| v.repaint_delay)
+            .min()
+    };
+    assert!(delay(&window).unwrap() <= Duration::from_millis(300));
+
+    std::thread::sleep(Duration::from_millis(350));
+    window.step();
+    let text = "Perry on this computer did not answer. Restart it or update it, then try again.";
+    assert!(shows(&window, text) && !shows(&window, "Applying…"));
+    // it can be tried again, and a late answer to the first does not count
+    answer(&mut window, id, 1, SyncResult::Applied);
+    assert!(shows(&window, text) && !shows(&window, "Applied"));
+    click(&mut window, "Try again");
+    let (again, clients) = synced(&mut window);
+    assert_eq!((clients, again == id), (vec![1], false));
+    answer(&mut window, again, 1, SyncResult::Applied);
+    assert!(shows(&window, "Applied"));
+}
+
+#[test]
+fn results_nobody_asks_for_are_dropped() {
+    let mut window = syncing(ready(Os::Mac));
+    click(&mut window, "Apply");
+    let (id, _) = synced(&mut window);
+    click(&mut window, "Close");
+    assert_eq!(window.state_mut().view.model.take_synced(id, 1), None);
+    // the answer is not kept for a dialog that is not there
+    answer(&mut window, id, 1, SyncResult::Applied);
+    assert_eq!(window.state_mut().view.model.take_synced(id, 1), None);
 }
 
 #[test]
@@ -673,10 +738,16 @@ fn an_edit_is_sent_before_it_is_synced() {
     match &sent(&mut window)[..] {
         [
             Effect::Service(FrontendRequest::SetIncoming(settings)),
-            Effect::Service(FrontendRequest::SyncIncoming { clients, .. }),
+            Effect::Service(FrontendRequest::SyncIncoming {
+                settings: synced,
+                targets,
+                ..
+            }),
         ] => {
             assert!(settings.invert_scroll_vertical);
-            assert_eq!(clients, &[1]);
+            // the same that is shown
+            assert_eq!(synced, settings);
+            assert_eq!(targets.iter().map(|t| t.client).collect::<Vec<_>>(), [1]);
         }
         other => panic!("{other:?}"),
     }

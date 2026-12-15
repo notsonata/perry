@@ -7,7 +7,7 @@ use std::{
 
 use lan_mouse_ipc::{
     ClientConfig, ClientHandle, ClientState, ClipboardStatus, FrontendEvent, FrontendRequest,
-    IncomingSettings, Position, SyncResult,
+    IncomingSettings, Position, SyncResult, SyncTarget,
 };
 use perry_tray::{
     control::{Page, Service, Status, ToApp, ToWindow, Trouble},
@@ -293,26 +293,56 @@ impl Model {
         }
     }
 
-    /// Have these devices use the input settings of this computer, also what was edited a
-    /// moment ago. Returns the number to ask [`Self::synced`] with.
-    pub fn sync(&mut self, clients: Vec<ClientHandle>, now: Instant, out: &mut Vec<Effect>) -> u64 {
+    /// Have these devices use the input settings shown, also what was edited a moment ago.
+    /// Returns the number to ask [`Self::take_synced`] with, or `None` if there is nothing
+    /// to send yet.
+    pub fn sync(
+        &mut self,
+        targets: Vec<SyncTarget>,
+        now: Instant,
+        out: &mut Vec<Effect>,
+    ) -> Option<u64> {
+        let settings = self.remote.as_ref()?.input.get()?.clone();
         // different from those of other frontends
         let id = SystemTime::now().duration_since(UNIX_EPOCH);
         let id = id.map_or(0, |d| d.as_nanos() as u64);
         self.closing(now, out);
         if let Some(remote) = &mut self.remote {
-            let waiting = clients.iter().map(|client| ((id, *client), None));
+            let waiting = targets.iter().map(|t| ((id, t.client), None));
             remote.syncs.extend(waiting);
         }
-        let request = FrontendRequest::SyncIncoming { id, clients };
+        let request = FrontendRequest::SyncIncoming {
+            id,
+            settings,
+            targets,
+        };
         out.push(Effect::Service(request));
-        id
+        Some(id)
     }
 
     /// `None` if the connection it was asked over is gone, and so will be the answer;
-    /// `Some(None)` while it is not answered.
-    pub fn synced(&self, id: u64, client: ClientHandle) -> Option<Option<SyncResult>> {
-        self.remote.as_ref()?.syncs.get(&(id, client)).copied()
+    /// `Some(None)` while it is not answered. The result is only given once.
+    pub fn take_synced(&mut self, id: u64, client: ClientHandle) -> Option<Option<SyncResult>> {
+        let syncs = &mut self.remote.as_mut()?.syncs;
+        let result = syncs.get(&(id, client)).copied()?;
+        if result.is_some() {
+            syncs.remove(&(id, client));
+        }
+        Some(result)
+    }
+
+    /// The answer to this one is no longer awaited, and will be dropped if it comes.
+    pub fn forget_sync(&mut self, id: u64, client: ClientHandle) {
+        if let Some(remote) = &mut self.remote {
+            remote.syncs.remove(&(id, client));
+        }
+    }
+
+    /// Nobody asks for what became of a sync any more, and what comes is not wanted.
+    pub fn forget_syncs(&mut self) {
+        if let Some(remote) = &mut self.remote {
+            remote.syncs.clear();
+        }
     }
 
     pub fn service(&self) -> Option<&Service> {

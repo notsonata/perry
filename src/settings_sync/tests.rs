@@ -15,6 +15,7 @@ use input_emulation::PeerSettings;
 use lan_mouse_ipc::ModifierKey;
 use lan_mouse_proto::ProtoEvent;
 use tokio::time::timeout;
+use wire::Id;
 
 /// a machine's settings, and what its service would do with those it receives
 struct Machine {
@@ -75,11 +76,18 @@ impl Machine {
     /// send `settings` to the only client of `local`, and wait for what becomes of it
     async fn send(&mut self, local: &Local, settings: &IncomingSettings) -> SyncResult {
         let connector = local.connection.connector();
-        self.sync.send(7, local.handle, settings.clone(), connector);
+        let device = device(local);
+        (self.sync).send(7, local.handle, device, settings.clone(), connector);
         let (id, client, result) = self.result().await;
         assert_eq!((id, client), (7, local.handle));
         result
     }
+}
+
+/// what the user saw when they chose the client
+fn device(local: &Local) -> ClientConfig {
+    let state = local.client_manager.get_state(local.handle);
+    state.map(|(config, _)| config).unwrap_or_default()
 }
 
 fn wanted(pointer_speed: f64) -> IncomingSettings {
@@ -170,7 +178,7 @@ async fn a_request_whose_answers_get_lost_is_applied_once() {
         let mut a = Machine::new("once-a", keys([&there]));
         let b = Machine::new("once-b", keys([&here]));
         let remote = remote_side(there, &b).await;
-        // an answer is the only datagram with 10 bytes
+        // an answer is the only datagram with 18 bytes
         let (lost, requests) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
         let (count, seen) = (lost.clone(), requests.clone());
         let relay = relay_to(
@@ -178,7 +186,7 @@ async fn a_request_whose_answers_get_lost_is_applied_once() {
             Rc::new(move |datagram| {
                 let is_data = datagram[0] == 23;
                 seen.set(seen.get() + u32::from(is_data && datagram.len() > 100));
-                let lose = is_data && datagram.len() == 13 + 24 + 10 && count.get() < 3;
+                let lose = is_data && datagram.len() == 13 + 24 + 18 && count.get() < 3;
                 count.set(count.get() + u32::from(lose));
                 lose
             }),
@@ -225,7 +233,7 @@ async fn an_older_peer_that_connects_is_left_alone() {
         let mut b = Machine::new("old-connects", keys([&here]));
         let mut remote = remote_side(there.clone(), &b).await;
         // it ignores what it is told, and announces nothing
-        let peer = old_client(here, remote.addr).await;
+        let peer = old_client(here, remote.addr, usize::MAX).await;
         let back = client_behind(&b);
         until(async || !b.sync.0.conns.borrow().is_empty()).await;
         assert_eq!(b.send(&back, &wanted(2.)).await, SyncResult::TooOld);
@@ -242,8 +250,13 @@ fn encoded(event: ProtoEvent) -> Vec<u8> {
     buf[..len].to_vec()
 }
 
-/// an older build that connects to `addr`: it only pings, and fails on long datagrams
-async fn old_client(cert: webrtc_dtls::crypto::Certificate, addr: SocketAddr) -> ArcConn {
+/// an older build that connects to `addr`: it only pings, `pings` times, and fails on long
+/// datagrams
+async fn old_client(
+    cert: webrtc_dtls::crypto::Certificate,
+    addr: SocketAddr,
+    pings: usize,
+) -> ArcConn {
     let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     socket.connect(addr).await.unwrap();
     let config = webrtc_dtls::config::Config {
@@ -254,9 +267,12 @@ async fn old_client(cert: webrtc_dtls::crypto::Certificate, addr: SocketAddr) ->
     };
     let conn = webrtc_dtls::conn::DTLSConn::new(Arc::new(socket), config, true, None);
     let conn: ArcConn = Arc::new(conn.await.unwrap());
-    let (pings, reads) = (conn.clone(), conn.clone());
+    let (pinger, reads) = (conn.clone(), conn.clone());
     spawn_local(async move {
-        while pings.send(&encoded(ProtoEvent::Ping)).await.is_ok() {
+        for _ in 0..pings {
+            if pinger.send(&encoded(ProtoEvent::Ping)).await.is_err() {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
     });
@@ -340,7 +356,8 @@ async fn a_handle_that_becomes_another_device_gets_nothing() {
     local(async {
         let (local, _remote, mut a, b) = pair("reused", 0).await;
         let connector = local.connection.connector();
-        a.sync.send(1, local.handle, wanted(2.), connector);
+        let device = device(&local);
+        a.sync.send(1, local.handle, device, wanted(2.), connector);
         let other = Some("laptop".to_owned());
         local.client_manager.set_hostname(local.handle, other);
         assert_eq!(
@@ -359,7 +376,9 @@ async fn a_later_request_replaces_the_one_before() {
         let (local, _remote, mut a, b) = pair("later", 0).await;
         for (id, speed) in [(1, 2.), (2, 3.)] {
             let connector = local.connection.connector();
-            a.sync.send(id, local.handle, wanted(speed), connector);
+            let device = device(&local);
+            a.sync
+                .send(id, local.handle, device, wanted(speed), connector);
         }
         assert_eq!(
             a.result().await,
@@ -368,6 +387,226 @@ async fn a_later_request_replaces_the_one_before() {
         assert_eq!(a.result().await, (2, local.handle, SyncResult::Applied));
         assert_eq!(b.settings(), wanted(3.));
         assert_eq!(b.applied.get(), 1);
+    })
+    .await
+}
+
+/// A connection that an older build opened and that has gone quiet since is no reason to say
+/// that the peer is too old: it may be a newer build by now.
+#[tokio::test]
+async fn a_silent_connection_of_the_peer_does_not_make_it_too_old() {
+    local(async {
+        let (here, there) = (certificate(), certificate());
+        let a = Machine::new("quiet-a", keys([&there]));
+        let mut b = Machine::new("quiet-b", keys([&here]));
+        // this side only keeps what is accepted, so that nothing closes it for being silent
+        let port = {
+            let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            socket.local_addr().unwrap().port()
+        };
+        let (keys, sync) = (b.keys.clone(), b.sync.clone());
+        let _listener = crate::listen::LanMouseListener::new(
+            port,
+            there.clone(),
+            keys,
+            Clipboard::unsupported(),
+            sync,
+        )
+        .await
+        .unwrap();
+        let _old = old_client(here.clone(), SocketAddr::from(([127, 0, 0, 1], port)), 1).await;
+        until(async || b.sync.connection_count() == 1).await;
+
+        // the peer, now with support
+        let remote = remote_side(here, &a).await;
+        let local = local_side(there, &b, remote.addr);
+        tokio::time::sleep(ANNOUNCE + Duration::from_millis(200)).await;
+        assert_eq!(b.send(&local, &wanted(2.)).await, SyncResult::Applied);
+        assert_eq!(a.settings(), wanted(2.));
+        assert_eq!(a.applied.get(), 1);
+        assert_eq!(b.applied.get(), 0);
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_connection_is_the_one_it_was_opened_for_wherever_it_connected() {
+    local(async {
+        let (local, _remote, mut a, b) = pair("moved", 0).await;
+        connect(&local).await;
+        until(async || a.sync.0.conns.borrow().iter().any(|c| c.supported.get())).await;
+        // a look-up that gives other addresses than the one input is using
+        let (_, mut state) = local.client_manager.get_state(local.handle).unwrap();
+        state.ips = ["192.0.2.7".parse().unwrap()].into();
+        local.client_manager.set_state(local.handle, state);
+        assert_eq!(a.send(&local, &wanted(2.)).await, SyncResult::Applied);
+        assert_eq!(b.settings(), wanted(2.));
+    })
+    .await
+}
+
+/// the connections that are known and the clients that exist
+struct Lookup {
+    sync: SettingsSync,
+    conns: Vec<SettingsConnection>,
+    clients: Vec<(ClientHandle, ClientConfig, ClientState)>,
+}
+
+fn client(
+    handle: ClientHandle,
+    name: &str,
+    ips: &[&str],
+) -> (ClientHandle, ClientConfig, ClientState) {
+    let config = ClientConfig {
+        hostname: Some(name.to_owned()),
+        ..Default::default()
+    };
+    let ips = ips.iter().map(|ip| ip.parse().unwrap()).collect();
+    (
+        handle,
+        config,
+        ClientState {
+            ips,
+            ..Default::default()
+        },
+    )
+}
+
+impl Lookup {
+    fn new(clients: &[(ClientHandle, &str, &[&str])]) -> Self {
+        let keys = AuthorizedKeys::default();
+        for fingerprint in ["x", "y"] {
+            keys.write()
+                .unwrap()
+                .insert(fingerprint.to_owned(), String::new());
+        }
+        Self {
+            sync: SettingsSync::new(keys).0,
+            conns: vec![],
+            clients: clients
+                .iter()
+                .map(|(h, n, ips)| client(*h, n, ips))
+                .collect(),
+        }
+    }
+
+    /// `opened_for`: the handle of the client, if this side connected
+    async fn open(&mut self, addr: &str, opened_for: Option<ClientHandle>, fingerprint: &str) {
+        let socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let opened_for = opened_for.map(|client| {
+            let (_, device, _) = self.clients.iter().find(|(h, ..)| *h == client).unwrap();
+            Opened {
+                client,
+                device: device.clone(),
+            }
+        });
+        let addr = addr.parse().unwrap();
+        let conn = self
+            .sync
+            .opened(socket, addr, opened_for, fingerprint.to_owned());
+        self.conns.push(conn);
+    }
+
+    /// the ports of the connections that are used for a client
+    fn of(&self, client: ClientHandle) -> Vec<u16> {
+        let (handle, config, state) = self.clients.iter().find(|(h, ..)| *h == client).unwrap();
+        let conns = self
+            .sync
+            .connections_to((*handle, config, state), &self.clients);
+        let mut ports: Vec<_> = conns.iter().map(|c| c.addr.port()).collect();
+        ports.sort();
+        ports
+    }
+}
+
+#[tokio::test]
+async fn an_outgoing_connection_belongs_to_the_client_it_was_opened_for() {
+    let mut lookup = Lookup::new(&[(1, "one", &["10.0.0.1"]), (2, "two", &["10.0.0.2"])]);
+    // wherever it ended up
+    lookup.open("10.9.9.9:1", Some(1), "x").await;
+    assert_eq!(lookup.of(1), [1]);
+    assert_eq!(lookup.of(2), Vec::<u16>::new());
+
+    // another device has the handle, or this one has been set up differently
+    lookup.clients[0].1.hostname = Some("other".to_owned());
+    assert_eq!(lookup.of(1), Vec::<u16>::new());
+    lookup.clients[0].1.hostname = Some("one".to_owned());
+    lookup.clients[0].1.port += 1;
+    assert_eq!(lookup.of(1), Vec::<u16>::new());
+}
+
+#[tokio::test]
+async fn an_incoming_connection_is_not_taken_if_it_may_be_another_clients() {
+    // alone with its address
+    let mut lookup = Lookup::new(&[(1, "one", &["10.0.0.1"]), (2, "two", &["10.0.0.2"])]);
+    lookup.open("10.0.0.1:5", None, "x").await;
+    assert_eq!(lookup.of(1), [5]);
+    assert_eq!(lookup.of(2), Vec::<u16>::new());
+
+    // two clients with that address
+    let mut lookup = Lookup::new(&[(1, "one", &["10.0.0.1"]), (2, "two", &["10.0.0.1"])]);
+    lookup.open("10.0.0.1:5", None, "x").await;
+    assert_eq!(lookup.of(1), Vec::<u16>::new());
+    assert_eq!(lookup.of(2), Vec::<u16>::new());
+
+    // the certificate is that of the connection to the other client
+    let mut lookup = Lookup::new(&[(1, "one", &["10.0.0.1"]), (2, "two", &["10.0.0.2"])]);
+    lookup.open("10.8.8.8:1", Some(1), "x").await;
+    lookup.open("10.0.0.2:5", None, "x").await;
+    assert_eq!(lookup.of(1), [1]);
+    assert_eq!(lookup.of(2), Vec::<u16>::new());
+
+    // both connections of a device, and not those of another one
+    lookup.open("10.0.0.1:6", None, "x").await;
+    lookup.open("10.0.0.1:7", None, "y").await;
+    assert_eq!(lookup.of(1), [1, 6]);
+}
+
+fn request_of(run: u64, count: u64, speed: f64) -> Vec<u8> {
+    wire::request(Id { run, count }, &wanted(speed))
+}
+
+#[tokio::test]
+async fn an_older_request_is_refused_within_a_run_and_a_new_run_is_not() {
+    local(async {
+        let keys = AuthorizedKeys::default();
+        keys.write().unwrap().insert("x".to_owned(), String::new());
+        let (sync, mut events) = SettingsSync::new(keys);
+        let socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr = socket.local_addr().unwrap();
+        let conn = sync.opened(socket, addr, None, "x".to_owned());
+        let mut received = async |datagram: Vec<u8>| {
+            assert!(conn.received(&datagram));
+            let event = timeout(Duration::from_millis(100), events.recv()).await;
+            match event {
+                Ok(Some(SyncEvent::Received(r))) => {
+                    let speed = r.settings.pointer_speed;
+                    sync.answer(r, true);
+                    Some(speed)
+                }
+                Ok(_) => panic!("no event"),
+                Err(_) => None,
+            }
+        };
+        assert_eq!(received(request_of(1, 5, 5.)).await, Some(5.));
+        // overtaken on another connection
+        assert_eq!(received(request_of(1, 3, 3.)).await, None);
+        assert_eq!(received(request_of(1, 4, 4.)).await, None);
+        // the same one again is answered and not applied again
+        assert_eq!(received(request_of(1, 5, 5.)).await, None);
+        assert_eq!(received(request_of(1, 6, 6.)).await, Some(6.));
+        // a sender that has started since, or whose clock was set back
+        assert_eq!(received(request_of(2, 1, 1.)).await, Some(1.));
+        assert_eq!(received(request_of(2, 1, 1.)).await, None);
+        assert_eq!(received(request_of(1, 7, 7.)).await, Some(7.));
+        // one that is not remembered any more is not applied again either
+        for count in 8..=30 {
+            assert!(received(request_of(1, count, 1.)).await.is_some());
+        }
+        for count in [2, 7, 13, 14] {
+            assert_eq!(received(request_of(1, count, 9.)).await, None);
+        }
+        assert_eq!(received(request_of(1, 31, 9.)).await, Some(9.));
     })
     .await
 }

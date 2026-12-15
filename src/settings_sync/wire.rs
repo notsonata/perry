@@ -22,15 +22,40 @@ pub(super) const MAX_DATAGRAM_SIZE: usize = 1100;
 
 const _: () = assert!(MAX_DATAGRAM_SIZE < input_stream::RECEIVE_BUFFER_SIZE);
 
+/// Which request. `run` is chosen at random when the sender starts, `count` goes up with
+/// each request, so that the order only matters within a run, whatever the clocks say.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(super) struct Id {
+    pub(super) run: u64,
+    pub(super) count: u64,
+}
+
+impl Id {
+    fn to_bytes(self) -> [u8; 16] {
+        let mut out = [0; 16];
+        out[..8].copy_from_slice(&self.run.to_be_bytes());
+        out[8..].copy_from_slice(&self.count.to_be_bytes());
+        out
+    }
+
+    fn from_bytes(bytes: &[u8; 16]) -> Self {
+        let (run, count) = bytes.split_at(8);
+        Self {
+            run: u64::from_be_bytes(run.try_into().expect("8 bytes")),
+            count: u64::from_be_bytes(count.try_into().expect("8 bytes")),
+        }
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub(super) enum Message {
     Request {
-        id: u64,
+        id: Id,
         /// or why they cannot be used
         settings: Result<IncomingSettings, String>,
     },
     Answer {
-        id: u64,
+        id: Id,
         applied: bool,
     },
     Announcement,
@@ -44,9 +69,12 @@ impl Message {
         let (kind, data) = datagram.split_first()?;
         let message = match *kind {
             REQUEST => data.split_first_chunk().map(|(id, text)| Self::Request {
-                id: u64::from_be_bytes(*id),
+                id: Id::from_bytes(id),
                 settings: if datagram.len() > MAX_DATAGRAM_SIZE {
                     Err("too long".to_owned())
+                } else if text.trim_ascii_start().first() != Some(&b'{') {
+                    // a list would fit a struct with defaults, as an empty one
+                    Err("not an object".to_owned())
                 } else {
                     serde_json::from_slice::<Settings>(text)
                         .map(Into::into)
@@ -57,7 +85,7 @@ impl Message {
                 .split_first_chunk()
                 .and_then(|(id, result)| match *result {
                     [result] => Some(Self::Answer {
-                        id: u64::from_be_bytes(*id),
+                        id: Id::from_bytes(id),
                         applied: result == APPLIED,
                     }),
                     _ => None,
@@ -73,17 +101,17 @@ impl Message {
     }
 }
 
-pub(super) fn request(id: u64, settings: &IncomingSettings) -> Vec<u8> {
+pub(super) fn request(id: Id, settings: &IncomingSettings) -> Vec<u8> {
     let mut out = vec![REQUEST];
-    out.extend(id.to_be_bytes());
+    out.extend(id.to_bytes());
     let settings = Settings::from(settings);
     out.extend(serde_json::to_vec(&settings).expect("plain data"));
     out
 }
 
-pub(super) fn answer(id: u64, applied: bool) -> Vec<u8> {
+pub(super) fn answer(id: Id, applied: bool) -> Vec<u8> {
     let mut out = vec![ANSWER];
-    out.extend(id.to_be_bytes());
+    out.extend(id.to_bytes());
     out.push(if applied { APPLIED } else { REFUSED });
     out
 }
@@ -174,10 +202,13 @@ mod tests {
 
     fn decode(text: &str) -> Result<IncomingSettings, String> {
         let mut datagram = vec![REQUEST];
-        datagram.extend(7u64.to_be_bytes());
+        datagram.extend(Id { run: 3, count: 7 }.to_bytes());
         datagram.extend(text.as_bytes());
         match Message::decode(&datagram) {
-            Some(Message::Request { id: 7, settings }) => settings,
+            Some(Message::Request {
+                id: Id { run: 3, count: 7 },
+                settings,
+            }) => settings,
             other => panic!("{other:?}"),
         }
     }
@@ -191,16 +222,20 @@ mod tests {
             pointer_speed: 9.876_543_210_987_654,
             ..Default::default()
         };
-        let datagram = request(u64::MAX, &settings);
+        let id = Id {
+            run: u64::MAX,
+            count: 1 << 40,
+        };
+        let datagram = request(id, &settings);
         assert!(datagram.len() < 400, "{}", datagram.len());
-        let id = u64::MAX;
         let Some(Message::Request {
-            id: u64::MAX,
+            id: decoded_id,
             settings: Ok(decoded),
         }) = Message::decode(&datagram)
         else {
             panic!("{datagram:?}");
         };
+        assert_eq!(decoded_id, id);
         assert_eq!(decoded.remap, settings.remap);
         assert!((decoded.scroll_speed - settings.scroll_speed).abs() < 1e-9);
         assert!((decoded.pointer_speed - settings.pointer_speed).abs() < 1e-9);
@@ -234,6 +269,9 @@ mod tests {
             "",
             "[",
             "{} {}",
+            "[]",
+            " [1]",
+            "null",
             r#"{"scroll_speed":null}"#,
             r#"{"scroll_speed":1e999}"#,
             r#"{"scroll_speed":NaN}"#,
@@ -246,8 +284,8 @@ mod tests {
         assert!(decode(&long).is_err());
         for datagram in [
             &[REQUEST, 1][..],
-            &[ANSWER, 0, 0, 0, 0, 0, 0, 0, 0],
-            &[ANSWER, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            &[ANSWER; 17],
+            &[ANSWER; 19],
             &[ANNOUNCEMENT_KIND],
             &[ANNOUNCEMENT_KIND, 0],
         ] {

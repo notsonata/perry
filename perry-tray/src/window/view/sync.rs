@@ -1,9 +1,12 @@
 //! Gives other devices the input settings of this computer.
 
-use std::time::Instant;
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
 
 use eframe::egui::{Align, Label, Layout, RichText, ScrollArea, Ui, vec2};
-use lan_mouse_ipc::{IncomingSettings, SyncResult};
+use lan_mouse_ipc::{ClientConfig, IncomingSettings, SyncResult, SyncTarget};
 
 use super::{
     devices::{Next, Target, dialog_title, status},
@@ -19,20 +22,35 @@ use crate::window::{
 /// another device now starts anew.
 pub struct SyncDialog {
     devices: Vec<Choice>,
+    /// how long to wait for the service
+    wait: Duration,
 }
+
+/// How long the service has to say what became of a request. It does so within seconds,
+/// unless it is of a version that does not know the request.
+pub const ANSWER_WAIT: Duration = Duration::from_secs(15);
 
 struct Choice {
     target: Target,
+    /// as it was chosen
+    config: ClientConfig,
     checked: bool,
-    /// the number of the last request for it
-    request: Option<u64>,
-    result: Option<SyncResult>,
+    /// the number of the last request for it, and when it was made
+    request: Option<(u64, Instant)>,
+    result: Option<Outcome>,
+}
+
+enum Outcome {
+    Result(SyncResult),
+    /// The service did not say anything.
+    NoAnswer,
 }
 
 impl Choice {
     fn new(handle: u64, device: &Device) -> Self {
         Self {
             target: Target::new(handle, device),
+            config: device.config.clone(),
             checked: false,
             request: None,
             result: None,
@@ -45,18 +63,18 @@ impl Choice {
 }
 
 impl SyncDialog {
-    pub fn new(model: &Model) -> Self {
+    pub fn new(model: &Model, wait: Duration) -> Self {
         let mut devices: Vec<_> = devices(model).map(|(h, d)| Choice::new(h, d)).collect();
         let usable = devices_mut(&mut devices, model).filter(|(_, d)| d.state.active);
         if let [(only, _)] = &mut usable.collect::<Vec<_>>()[..] {
             only.checked = true;
         }
-        Self { devices }
+        Self { devices, wait }
     }
 
     /// Follow the model. Returns `false` if the dialog has to end, because there is no
     /// device left or nobody will answer any more.
-    pub fn update(&mut self, model: &Model) -> bool {
+    pub fn update(&mut self, model: &mut Model) -> bool {
         let mut old = std::mem::take(&mut self.devices);
         for (handle, device) in devices(model) {
             let identity = device.identity();
@@ -65,30 +83,47 @@ impl SyncDialog {
             self.devices
                 .push(known.unwrap_or_else(|| Choice::new(handle, device)));
         }
-        for (choice, device) in devices_mut(&mut self.devices, model) {
-            if choice.is_waiting() {
-                let request = choice.request.unwrap_or_default();
-                let Some(result) = model.synced(request, choice.target.handle) else {
+        let active: BTreeMap<_, _> = devices(model).map(|(h, d)| (h, d.state.active)).collect();
+        for choice in &mut self.devices {
+            let Some(&active) = active.get(&choice.target.handle) else {
+                continue;
+            };
+            if let Some((request, at)) = choice.request.filter(|_| choice.is_waiting()) {
+                let handle = choice.target.handle;
+                let Some(result) = model.take_synced(request, handle) else {
                     return false;
                 };
-                choice.result = result;
+                match result {
+                    Some(result) => choice.result = Some(Outcome::Result(result)),
+                    None if at.elapsed() >= self.wait => {
+                        model.forget_sync(request, handle);
+                        choice.result = Some(Outcome::NoAnswer);
+                    }
+                    None => {}
+                }
                 // those that failed stay checked, to be tried again
-                choice.checked &= result != Some(SyncResult::Applied);
+                let applied = matches!(choice.result, Some(Outcome::Result(SyncResult::Applied)));
+                choice.checked &= !applied;
             }
-            choice.checked &= device.state.active || choice.is_waiting();
+            choice.checked &= active || choice.is_waiting();
         }
         !self.devices.is_empty()
     }
 
     pub fn apply(&mut self, model: &mut Model, out: &mut Vec<Effect>) {
         let checked = || self.devices.iter().filter(|c| c.checked);
-        let clients: Vec<_> = checked().map(|c| c.target.handle).collect();
-        if clients.is_empty() {
+        let targets: Vec<_> = checked()
+            .map(|c| SyncTarget::new(c.target.handle, &c.config))
+            .collect();
+        if targets.is_empty() {
             return;
         }
-        let request = model.sync(clients, Instant::now(), out);
+        let now = Instant::now();
+        let Some(request) = model.sync(targets, now, out) else {
+            return;
+        };
         for choice in self.devices.iter_mut().filter(|c| c.checked) {
-            choice.request = Some(request);
+            choice.request = Some((request, now));
             choice.result = None;
         }
     }
@@ -119,6 +154,14 @@ impl SyncDialog {
                 }
             });
         });
+        // the service may never answer
+        let left = self.devices.iter().filter_map(|c| match c.request {
+            Some((_, at)) if c.is_waiting() => Some(self.wait.saturating_sub(at.elapsed())),
+            _ => None,
+        });
+        if let Some(left) = left.min() {
+            ui.ctx().request_repaint_after(left);
+        }
         self.buttons(ui)
     }
 
@@ -178,13 +221,19 @@ fn row(ui: &mut Ui, choice: &mut Choice, device: &Device) {
         _ if choice.is_waiting() => ("Applying…", None),
         _ if !device.state.active => ("Off. Turn it on under Devices first.", None),
         None => status(ui, device),
-        Some(SyncResult::Applied) => ("Applied", Some(p.good)),
-        Some(SyncResult::NotReachable) => {
-            ("Could not be reached. Is Perry running there?", Some(p.bad))
-        }
-        Some(SyncResult::TooOld) => ("Update Perry there first.", Some(p.bad)),
-        Some(SyncResult::Refused) => (
+        Some(Outcome::Result(SyncResult::Applied)) => ("Applied", Some(p.good)),
+        Some(Outcome::Result(SyncResult::NotReachable)) => (
+            "Could not be reached. Is Perry running there, and have both devices allowed each \
+             other?",
+            Some(p.bad),
+        ),
+        Some(Outcome::Result(SyncResult::TooOld)) => ("Update Perry there first.", Some(p.bad)),
+        Some(Outcome::Result(SyncResult::Refused)) => (
             "It did not accept the settings. The logs there say why.",
+            Some(p.bad),
+        ),
+        Some(Outcome::NoAnswer) => (
+            "Perry on this computer did not answer. Restart it or update it, then try again.",
             Some(p.bad),
         ),
     };
