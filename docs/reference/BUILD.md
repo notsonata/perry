@@ -215,10 +215,44 @@ Please report back the exact output and timings.
 - Override with `-c/--config <file>`, `-p/--port`, `--cert-path`, `--capture-backend`, `--emulation-backend`.
 - Any command that loads the config (everything except `--help`/`--version`) creates the config dir
   and an empty `config.toml` if missing.
-- The daemon **hot-reloads** `config.toml` on save (clients, `release_bind`, `authorized_fingerprints`).
+- The daemon **hot-reloads** `config.toml` on save (clients, `release_bind`, `authorized_fingerprints`, `incoming`).
+  A file with an error is ignored on reload. At startup it is skipped, and a copy is kept as `config.toml.bak`.
 - On exit (Ctrl+C) the daemon **rewrites `config.toml`** from its in-memory state, which **strips comments**.
 - Default release chord: LeftCtrl+LeftShift+LeftMeta+LeftAlt (Mac: ⌃⇧⌘⌥; PC: Ctrl+Shift+Win+Alt).
 - Backend names differ between the two places: config uses `"macos"`/`"windows"`/`"dummy"`, but the CLI flag uses `mac-os`/`windows`/`dummy`.
+
+## Pairing with the Perry app
+
+On each machine, use Perry's menu:
+
+1. **Open config file** and add the other machine, then save (`position` is where it sits next to this one):
+   ```toml
+   [[clients]]
+   position = "right"          # on the PC: "left"
+   hostname = "windows-pc"     # optional
+   ips = ["192.168.1.20"]
+   activate_on_startup = true
+   ```
+2. Move the pointer across the edge. The other machine shows **Approve connection from …**. Compare the code with
+   **Copy this device's fingerprint** on the first machine, then allow it.
+3. Both machines must approve each other, so the first one asks as well. Perry sends nothing to a machine you have not approved.
+
+## Modifier remap and scroll direction
+
+Set these on the machine that **receives** the input. For Mac Cmd to act as Ctrl on the PC, edit the PC's `config.toml`:
+
+```toml
+[incoming.default]                          # every machine without its own entry
+remap = { meta = "ctrl", ctrl = "meta" }    # sender's key = key pressed here
+invert_scroll_vertical = false
+invert_scroll_horizontal = false
+
+[incoming."aa:bb:...:99"]                   # optional: one sender, by certificate fingerprint
+remap = { meta = "ctrl" }                   # replaces default for that sender
+```
+
+Names are `ctrl`, `shift`, `alt` and `meta` (Cmd or the Windows key); each covers the left and right key. Without
+`[incoming]`, nothing changes. Saving the file applies it at once and releases any keys being held.
 
 ## Walkthrough: Mac ⇄ Windows pair without GTK
 
@@ -227,7 +261,7 @@ PC `windows-pc` / `192.168.1.20`.
 
 **1. Generate each machine's certificate.** Start the daemon once (`lan-mouse daemon`), then stop it with Ctrl+C.
 
-**2. Read each machine's own fingerprint.** The CLI has no command for this, and the daemon does not log it.
+**2. Read each machine's own fingerprint.** The CLI has no command for this, and the daemon does not log it (the Perry menu can copy it).
 The fingerprint is the lowercase, colon-separated SHA-256 of the DER certificate in `lan-mouse.pem`:
 
 ```sh
@@ -320,8 +354,8 @@ AGENTS.md mentions TCP for connection requests, but the current code uses UDP/DT
 
 ## Gaps compared with the GTK GUI
 
-- **No way to see fingerprints** from the CLI or logs. Neither your own nor an unauthorized peer's
-  (`ConnectionAttempt` goes only to the frontend), so compute them with openssl as above.
+- **No way to see your own fingerprint** from the CLI or logs; compute it with openssl as above. An unapproved
+  machine's fingerprint is logged only when this machine connects to it.
 - **No macOS permission prompts** and no relaunch after granting them. See Permissions.
 - No macOS menu-bar status item. Capture/emulation status and peer commit mismatch are visible only in logs.
 - `cli add-client` cannot set a position, and the CLI only lists clients (no status stream).
@@ -337,5 +371,6 @@ AGENTS.md mentions TCP for connection requests, but the current code uses UDP/DT
   or the Mac hasn't authorized the PC's fingerprint.
 - Nothing happens at the edge (macOS): check the permission errors in the log, and that the client is `active: true` (`cli list`).
 - Handshake failures: compare the fingerprints (lowercase, colons) and check that UDP 4242 is open on the **receiving** side.
+- Log says the peer presented an unapproved certificate: approve it in the Perry menu, or run `lan-mouse cli authorize-key <name> <fingerprint>`.
 - Known Windows caveat (README): with no physical mouse attached, the cursor is invisible on the PC.
 - Elevated windows, UAC prompts and the login screen on Windows don't accept emulated input unless lan-mouse runs elevated.

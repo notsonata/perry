@@ -30,7 +30,7 @@ NEW clipboard (both OSes) ◀──────────Clipboard────
 | `gesture-recognizer` | new crate | Pure state machine: touch frames in, `GestureEvent`s out. No OS dependencies, fully unit-testable |
 | `gesture-capture` | new crate | macOS touch source feeding the recognizer; only active while capture is sending to a peer |
 | `gesture-actions` | new crate | Receiver side: maps `GestureEvent` → configured action and runs it via OS input APIs (Windows first) |
-| `input-remap` | new module or crate | Receiver side: per-peer modifier remap and scroll inversion, applied before emulation |
+| `input-emulation` (`transform.rs`) | new module | Receiver side: per-peer modifier remap and scroll inversion, applied before emulation |
 | `clipboard` | new crate | Watch the local clipboard, send on change, apply incoming, suppress loops |
 | `perry-tray` | new crate, bin `perry` | Menu bar / notification-area app: spawns or attaches to `lan-mouse daemon`, drives it over `lan-mouse-ipc`, handles pairing dialogs, logs, launch at login. See [ADR 0001](../decisions/0001-app-shell.md) |
 | `tools/gesture-recorder` | new bin (dev only) | Records touch-frame traces to JSON for test fixtures |
@@ -68,41 +68,38 @@ Facts from the code that the phases build on. Re-check after each rebase.
 - macOS capture (`input-capture/src/macos.rs`) uses one active `CGEventTap` at `Session` / `HeadInsertEventTap`. Its mask covers mouse buttons, moves and drags, `ScrollWheel`, `KeyDown`/`KeyUp` and `FlagsChanged` only. Gesture-family event types are not in the mask. While the cursor is on a remote client, matched events are dropped locally.
 - macOS scroll capture already reads field 137 (natural scrolling) and normalizes the sign; continuous (trackpad) scroll becomes `PointerEvent::Axis`, line scroll becomes `AxisDiscrete120`. Spike S2 checks whether any extra inversion is needed by default.
 - Emulation tracks pressed keys per client and releases them on disconnect; the README roadmap marks liveness-based key release as done. Phase 1 still has to verify release on edge-cross, not only on disconnect.
-- Known defects that affect a Mac ↔ Windows pair (confirmed in code at `69958c6`; fixes are open upstream PRs, see the survey):
-  - Outgoing DTLS connections set `insecure_skip_verify: true` (`src/connect.rs`), so the dialing side does not verify the peer. Fix before clipboard sync ([#533](https://github.com/feschber/lan-mouse/pull/533)).
-  - Windows capture uses a 10-slot channel (`input-capture/src/windows.rs`) that can drop key releases ([#523](https://github.com/feschber/lan-mouse/pull/523)).
-  - Windows emulation retries `SendInput` forever when it is refused, e.g. while an elevated window has focus ([#516](https://github.com/feschber/lan-mouse/pull/516)).
-  - Held mouse buttons are not released when control leaves ([#572](https://github.com/feschber/lan-mouse/pull/572)).
-  - Both machines must run the same build: a current-`main` sender breaks a v0.11.0 receiver ([#559](https://github.com/feschber/lan-mouse/issues/559)).
+- Upstream defects that affect a Mac ↔ Windows pair, fixed in Perry on 2026-12-15 (none are in upstream `main`):
+  - Outgoing DTLS connections did not verify the peer. Both directions now share one fingerprint check inside the handshake (`src/crypto.rs`).
+  - Windows capture could drop key releases through a 10-slot channel. It now uses a queue that only merges consecutive motion (`input-capture/src/coalesce.rs`).
+  - Windows emulation retried `SendInput` forever when refused. It now tries once and remembers refused releases (`input-emulation/src/held_input.rs`).
+  - Held mouse buttons were not released when control left (`input-emulation/src/transform.rs`).
+- Both machines must run the same build: a current-`main` sender breaks a v0.11.0 receiver ([#559](https://github.com/feschber/lan-mouse/issues/559)).
 - Config already has `release_bind`, per-client `enter_hook` / `leave_hook`, `activate_on_startup`, `ips`, `port`, and `authorized_fingerprints`.
 - The GTK frontend is an optional feature (`gtk`); without it the binary runs as a daemon. A GTK-free build is verified on macOS (see [../reference/BUILD.md](../reference/BUILD.md)). Without GTK there are no macOS permission prompts (the daemon only logs) and no way to see TLS fingerprints except computing them with openssl.
 - The daemon reloads `config.toml` on change and `Config::write_back` (`src/config.rs`) re-serializes `ConfigToml` over the file, dropping comments and any keys the structs don't know. Perry's `remap` / `scroll` / `gestures` sections must therefore be real fields of the config structs, or they get erased on the first write-back.
 
 ## Config (TOML, receiver side)
 
-Extends the existing `config.toml`. Whether this sits under `[[clients]]` or in a keyed table is settled in Phase 1 against upstream's config structs.
+Extends the existing `config.toml`. Settled in Phase 1: receiver settings live in their own `[incoming]` table, not under `[[clients]]`. A sender is identified by its certificate fingerprint, while `[[clients]]` entries describe machines we connect *to* and are matched by address. `default` covers every sender without its own entry, so a two-machine setup never needs a fingerprint. Scroll speed was dropped from Phase 1.
 
 ```toml
-[[clients]]
-hostname = "macbook"
-position = "left"
+[incoming.default]
+remap = { meta = "ctrl", ctrl = "meta" }   # sender's key = key produced here
+invert_scroll_vertical = false
+invert_scroll_horizontal = false
 
-  [clients.remap]
-  # key pressed on the sender = key produced here
-  meta = "ctrl"      # Mac Cmd → Windows Ctrl
-  ctrl = "meta"      # Mac Control → Windows key
-  # alt = "alt"      # unchanged keys can be omitted
+[incoming."<sender fingerprint>"]          # optional; replaces default for that sender
+remap = { meta = "ctrl" }
+```
 
-  [clients.scroll]
-  invert_vertical = false
-  invert_horizontal = false
-  speed = 1.0
+Planned for Phase 2 (names may change; these also belong under `[incoming]`):
 
-  [clients.gestures]
+```toml
+  [incoming.default.gestures]
   enabled = true
   swipe_suppresses_scroll = true   # a recognized 2-finger horizontal swipe does not also scroll
 
-  [clients.gestures.actions]
+  [incoming.default.gestures.actions]
   "swipe.2.left"  = { keys = "Alt+Right" }      # direction convention confirmed in Spike S1
   "swipe.2.right" = { keys = "Alt+Left" }
   "swipe.3.up"    = { keys = "Win+Tab" }
@@ -112,7 +109,7 @@ position = "left"
   "swipe.4.up"    = "none"
   "pinch"         = { zoom = "ctrl_wheel", step = 40 }
 
-  [clients.gestures.tuning]
+  [incoming.default.gestures.tuning]
   swipe_min_distance = 0.15      # fraction of trackpad width/height
   swipe_axis_ratio   = 2.0       # dominant axis must exceed the other by this factor
   swipe_max_duration_ms = 600

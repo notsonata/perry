@@ -14,10 +14,14 @@ Work that needs the Windows machine, in order. Read `AGENTS.md`, `docs/reference
    - a second `perry.exe` exits;
    - Quit stops the daemon.
    Report what works and what doesn't.
-3. **Vanilla two-way control (task 0.1):** pair with the Mac, which runs the same commit, and confirm PC mouse → Mac and Mac trackpad → PC.
+3. **Two-way control (task 0.1):** pair with the Mac, which must run the same commit (see "Pairing with the Perry app" in BUILD.md), and confirm PC mouse → Mac and Mac trackpad → PC.
+   - **Remap:** put `[incoming.default]` with `remap = { meta = "ctrl", ctrl = "meta" }` in the PC's config. Cmd+C on the Mac copies on the PC, Cmd+Tab does not stick, and crossing the edge while holding Cmd or a mouse button leaves nothing stuck on either side.
+   - **No lost releases (PC → Mac):** hold Shift, shake the mouse hard for 5 s, release, cross back. Nothing stays held on the Mac. Repeat with a mouse button.
+   - **Admin windows (Mac → PC):** with Task Manager or an admin terminal focused, type from the Mac. Perry stays responsive and logs one "refused" warning, not a flood. Press a key in a normal window, focus the admin window, release it, go back: the key is released.
+   - **Approval:** remove the Mac's key on the PC, cross the edge, approve again from the menu. It works without a restart.
 4. **A3 Windows packaging:** a kill-on-close Job Object for the daemon child, launch at login through `HKCU\...\Run`, an icon resource, and a zip into `%LOCALAPPDATA%\Programs\Perry\`.
 
-Coordination: the macOS unit A2 (bundle, signing, permissions, launch at login on macOS) is being built on the Mac at the same time. Keep Windows code in Windows-only modules (e.g. `perry-tray/src/windows/`, `scripts/windows/`), and keep edits to shared files (`perry-tray/src/app.rs`, `supervisor.rs`, `platform.rs`) to small hook lines.
+Launch at login has a ready interface to fill in: the `TODO(A3)` stub in `perry-tray/src/autostart.rs`. Keep Windows code in Windows-only modules (e.g. `perry-tray/src/windows/`, `scripts/windows/`), and keep edits to shared files (`perry-tray/src/app.rs`, `supervisor.rs`, `platform.rs`) to small hook lines.
 
 ## Next: App shell (menu bar / notification-area app)
 
@@ -105,7 +109,11 @@ What the fixes added:
 - **Tray:** orphan reclaim only by provenance record (pid + start time + path), revocation handled directly on the watcher thread, and login-item polling on its own thread.
 - **Daemon (upstream):** `src/service.rs` no longer loses a SIGINT.
 
-- **Status**: Active (A2 done and integrated; A0 waiting on the user: run the A0 checklist in `docs/reference/BUILD.md`)
+First real launch, 2026-12-15 (installed with `build-app.sh --install`, opened with `open`): the user granted Accessibility, Input Monitoring and Post Event within seconds. Perry saw each grant and restarted the daemon, which then used the real macOS capture and emulation backends. So the daemon child gets Perry's grants (A0 c), and a fresh daemon sees a new grant without relaunching the app (A0 d). The same day, an update with a different build and the same signing identity kept all grants without a prompt (A0 b). Still open: launch at login (A0 e), revoking Accessibility, menu clicks, and the firewall prompt (the macOS firewall is on and `lan-mouse` is not listed yet).
+
+For agents: start the installed app with a clean environment (`env -i HOME="$HOME" USER="$USER" PATH=/usr/bin:/bin open /Applications/Perry.app`). A plain `open` from an agent shell was killed (SIGKILL, with its daemon) when the agent's turn ended.
+
+- **Status**: Active (A2 done, installed and running; A0 a to d confirmed; e open)
 
 ### [P0] A3 Windows packaging
 
@@ -113,13 +121,13 @@ A no-console child in a Job Object, the Run key, an icon resource and a zip. The
 
 - **Files**: perry-tray/src (Windows), scripts/
 - **Context**: Needs the user on the PC to verify.
-- **Status**: Blocked on A1
+- **Status**: Ready to start on the PC
 
 ## Phase 0: Fork, build, spikes
 
 ### [P0] 0.1 Fork upstream and run vanilla two-way control
 
-Local clone of `feschber/lan-mouse` at `69958c6` (remote `upstream`). Public fork https://github.com/notsonata/perry created by the user on 2026-12-07 and added as `origin` (its `main` is at `69958c6`; nothing pushed yet). Still needed: a build and run on Windows, and confirmation that PC mouse → Mac and Mac trackpad → PC both work unmodified. Both machines must run the same build (upstream #559).
+Local clone of `feschber/lan-mouse` at `69958c6` (remote `upstream`). Public fork https://github.com/notsonata/perry created by the user on 2026-12-07 and added as `origin` and kept up to date. Still needed: a build and run on Windows, and confirmation that PC mouse → Mac and Mac trackpad → PC both work unmodified. Both machines must run the same build (upstream #559).
 
 - **Files**: repository root
 - **Context**: Baseline before any fork changes.
@@ -151,7 +159,17 @@ The survey found defects in our tree that affect a Mac ↔ Windows pair (listed 
 
 - **Files**: src/connect.rs, input-capture/src/windows.rs, input-emulation/src/windows.rs
 - **Context**: Phase 1's stuck-key acceptance tests and Phase 3's clipboard security depend on these.
-- **Status**: Active (decision needed from the user)
+- **Status**: Done 2026-12-15 except #562 (reconnect), which stays for Phase 4. The user asked for the fixes; #533 was adapted, #572 ported, #549 (hook thread startup) added, and #523 and #516 solved with our own design. Runtime checks on the PC are in the handoff list above.
+
+## Phase 1: Remap and scroll inversion
+
+### [P0] 1.1 Receiver-side modifier remap and scroll inversion
+
+`[incoming.default]` and `[incoming."<fingerprint>"]` in `config.toml`, applied in `InputEmulation` (`input-emulation/src/transform.rs`), with held keys and mouse buttons released on leave, disconnect, settings change and shutdown. Usage is in `docs/reference/BUILD.md`.
+
+- **Files**: input-emulation/src/{transform,lib}.rs, src/{config,emulation,service}.rs
+- **Context**: Mac Cmd should act as Ctrl on the PC.
+- **Status**: Active (built and unit-tested 2026-12-15; needs the PC checks in the handoff list)
 
 ### [P0] 0.4 Spike S1: gesture source on macOS
 

@@ -49,3 +49,19 @@ The user decided Perry runs as an app (menu bar / notification area, a simple dr
   - Scripted script tests used throwaway keychains and temporary install directories, covering interruption, rollback, overlap and the running-app checks. The real identity was only re-checked.
   - Reviews: three Codex rounds plus Fable as second reviewer (destructive operations).
   - Not run: install to `/Applications`, launching the app, real permission prompts, and launch at login.
+
+## 2026-12-15: Remap, stuck-input fixes, peer verification, icon, first install
+
+- **Changes**:
+  - Receiver-side modifier remap and scroll inversion per sender: `[incoming.default]` and `[incoming."<fingerprint>"]` (`input-emulation/src/transform.rs`). Held keys and mouse buttons are released on leave, handoff, disconnect, settings change and shutdown. Based on lan-mouse #483, #538 and #572.
+  - Windows: capture no longer drops key releases (`input-capture/src/coalesce.rs`); `SendInput` is tried once, and refused releases are retried every 250 ms (`input-emulation/src/held_input.rs`); the hook thread's message queue exists before it is used (idea from #549).
+  - Outgoing connections check the peer's certificate fingerprint inside the DTLS handshake (based on #533). A refused peer shows up as an approval in the menu.
+  - Input is accepted only from the connection a peer last entered through, and not after a handoff (`src/emulation.rs`).
+  - Config: saves that replace the file are picked up, half-written files are ignored, and an invalid file at startup is kept as `config.toml.bak`.
+  - Icon: a straight-line platypus (`design/icons/platypus`), drawn in code with idle, active and attention states, plus `AppIcon.icns`. A new `FrontendEvent::Controlling` tells the tray when this computer controls the other one. Earlier design rounds were deleted at the user's request (still in git at `4b066bf`).
+- **Impact**: Mac Cmd can act as Ctrl on the PC. Perry is installed on the Mac; its permission grants survived an update.
+- **Validation**:
+  - fmt, clippy (macOS; Windows target for the Windows crates and the tray), and 204 tests.
+  - Two Codex review rounds, plus a Fable review of the certificate check. The last fixes after round two (input gate, single config read) were tested but not reviewed again.
+  - On the Mac: installed, launched, all three permissions granted, real capture and emulation backends in use.
+  - Not run: anything on Windows, two machines connected, menu clicks, launch at login.
