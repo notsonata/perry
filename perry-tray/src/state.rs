@@ -7,7 +7,9 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use lan_mouse_ipc::{ClientConfig, ClientHandle, ClientState, FrontendEvent, Status};
+use lan_mouse_ipc::{
+    ClientConfig, ClientHandle, ClientState, ClipboardStatus, FrontendEvent, Status,
+};
 
 use crate::permissions::Permissions;
 
@@ -150,6 +152,8 @@ pub struct State {
     emulation: Option<Status>,
     /// this computer's keyboard and mouse control another computer
     controlling: bool,
+    /// `None` until the daemon has reported it
+    clipboard: Option<ClipboardStatus>,
     peers: BTreeMap<ClientHandle, Peer>,
     fingerprint: Option<String>,
     /// fingerprints waiting for approval, oldest first
@@ -189,6 +193,7 @@ impl State {
             FrontendEvent::CaptureStatus(status) => self.capture = Some(status),
             FrontendEvent::EmulationStatus(status) => self.emulation = Some(status),
             FrontendEvent::Controlling(controlling) => self.controlling = controlling,
+            FrontendEvent::ClipboardStatus(status) => self.clipboard = Some(status),
             FrontendEvent::PublicKeyFingerprint(fp) => self.fingerprint = Some(fp),
             // the peer keeps retrying, so the same fingerprint arrives repeatedly
             FrontendEvent::ConnectionAttempt { fingerprint } => {
@@ -233,6 +238,7 @@ impl State {
         self.capture = None;
         self.emulation = None;
         self.controlling = false;
+        self.clipboard = None;
         self.peers.clear();
         self.fingerprint = None;
         self.pending.clear();
@@ -348,6 +354,11 @@ impl State {
     /// whether this computer's keyboard and mouse currently control another one
     pub fn controlling(&self) -> bool {
         self.controlling
+    }
+
+    /// whether clipboard text is shared with the peers
+    pub fn clipboard(&self) -> Option<ClipboardStatus> {
+        self.clipboard
     }
 
     /// Whether something needs the user's attention, and whether it may just be

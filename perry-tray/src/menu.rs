@@ -1,6 +1,6 @@
 //! The dropdown as plain data. The binary turns it into native menu items.
 
-use lan_mouse_ipc::{ClientHandle, Position, Status};
+use lan_mouse_ipc::{ClientHandle, ClipboardStatus, Position, Status};
 
 use crate::{
     permissions::Permissions,
@@ -28,6 +28,9 @@ pub enum Action {
     Relaunch,
     SetLaunchAtLogin(bool),
     OpenLoginItems,
+    ShareClipboard(bool),
+    /// open the System Settings pane for access to what other apps copied
+    GrantClipboard,
     /// install the Windows input helper, or repair it
     InstallUacHelper,
     RemoveUacHelper,
@@ -96,6 +99,7 @@ fn same_target(a: &Action, b: &Action) -> bool {
         (Action::SetActive(a, _), Action::SetActive(b, _)) => a == b,
         (Action::SetLaunchAtLogin(_), Action::SetLaunchAtLogin(_)) => true,
         // the same item, whichever way a click would go
+        (Action::ShareClipboard(_), Action::ShareClipboard(_)) => true,
         (
             Action::InstallUacHelper | Action::RemoveUacHelper,
             Action::InstallUacHelper | Action::RemoveUacHelper,
@@ -173,6 +177,28 @@ fn uac_helper_entry(helper: UacHelper, busy: bool) -> Entry {
         enabled: !busy,
         action,
     }
+}
+
+/// Nothing where the daemon cannot use the clipboard.
+fn clipboard_entries(status: ClipboardStatus) -> Vec<Entry> {
+    if status == ClipboardStatus::Unsupported {
+        return vec![];
+    }
+    let on = status != ClipboardStatus::Disabled;
+    let mut entries = vec![Entry::Check {
+        label: "Share clipboard text".to_owned(),
+        checked: on,
+        enabled: true,
+        action: Action::ShareClipboard(!on),
+    }];
+    // texts from the other machine still arrive
+    if status == ClipboardStatus::AccessDenied {
+        entries.push(item(
+            "Allow reading the clipboard in System Settings…",
+            Action::GrantClipboard,
+        ));
+    }
+    entries
 }
 
 pub fn menu_model(state: &State) -> Vec<Entry> {
@@ -280,6 +306,7 @@ pub fn menu_model(state: &State) -> Vec<Entry> {
 
     menu.push(item("Open config file", Action::OpenConfig));
     menu.push(item("Open logs", Action::OpenLogs));
+    menu.extend(state.clipboard().into_iter().flat_map(clipboard_entries));
     if let Some(login_item) = state.login_item() {
         // a registration awaiting approval is one that can still be taken back
         let registered = login_item.enabled || login_item.needs_approval;
@@ -637,6 +664,48 @@ mod tests {
             enabled: true,
             action: Action::SetLaunchAtLogin(true),
         }));
+    }
+
+    #[test]
+    fn the_clipboard_item_follows_the_daemon() {
+        let entry = |state: &State| {
+            menu_model(state).into_iter().find(|entry| {
+                matches!(entry, Entry::Check { label, .. } if label.starts_with("Share clipboard"))
+            })
+        };
+        let mut state = State::default();
+        assert_eq!(entry(&state), None);
+        let mut set = |status| {
+            state.apply(FrontendEvent::ClipboardStatus(status));
+            (entry(&state), menu_model(&state))
+        };
+        let check = |label: &str, checked, action| {
+            Some(Entry::Check {
+                label: label.to_owned(),
+                checked,
+                enabled: true,
+                action,
+            })
+        };
+
+        assert_eq!(set(ClipboardStatus::Unsupported).0, None);
+        let (on, shown) = set(ClipboardStatus::Enabled);
+        let action = Action::ShareClipboard(false);
+        assert_eq!(on, check("Share clipboard text", true, action));
+        let (off, next) = set(ClipboardStatus::Disabled);
+        let action = Action::ShareClipboard(true);
+        assert_eq!(off, check("Share clipboard text", false, action));
+        assert_eq!(menu_update(Some(&shown), &next), Update::InPlace);
+        // it can still be switched off, and there is a way to allow it
+        let (denied, menu) = set(ClipboardStatus::AccessDenied);
+        let action = Action::ShareClipboard(false);
+        assert_eq!(denied, check("Share clipboard text", true, action));
+        assert!(actions(&menu).contains(&Action::GrantClipboard));
+        assert!(!actions(&shown).contains(&Action::GrantClipboard));
+
+        // a new daemon has to report it again
+        state.disconnected();
+        assert_eq!(entry(&state), None);
     }
 
     fn uac_entry(menu: &[Entry]) -> Option<&Entry> {

@@ -525,6 +525,10 @@ impl App {
                 self.state.set_login_item(autostart::item());
             }
             Action::OpenLoginItems => autostart::open_approval_settings(),
+            Action::ShareClipboard(enabled) => {
+                self.request(FrontendRequest::ShareClipboard(enabled));
+            }
+            Action::GrantClipboard => platform::open_clipboard_settings(),
             Action::InstallUacHelper => self.change_uac_helper(Command::Install),
             Action::RemoveUacHelper => self.change_uac_helper(Command::Uninstall),
             Action::SetActive(handle, active) => {
@@ -670,6 +674,7 @@ fn log_event(event: &FrontendEvent) {
         FrontendEvent::Enumerate(clients) => log::info!("daemon has {} client(s)", clients.len()),
         FrontendEvent::CaptureStatus(status) => log::info!("capture: {status:?}"),
         FrontendEvent::EmulationStatus(status) => log::info!("emulation: {status:?}"),
+        FrontendEvent::ClipboardStatus(status) => log::info!("clipboard: {status:?}"),
         FrontendEvent::Controlling(controlling) => log::info!("controlling: {controlling}"),
         FrontendEvent::PublicKeyFingerprint(_) => log::info!("received this device's fingerprint"),
         FrontendEvent::ConnectionAttempt { fingerprint } => {

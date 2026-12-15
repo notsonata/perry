@@ -68,7 +68,8 @@ fn approval_text(fingerprint: &str) -> String {
         "A device with this fingerprint is not approved yet:\n\n{fingerprint}\n\n\
          Allow it only if this matches your other computer. To check, open Perry there and \
          choose \"Copy this device's fingerprint\".\n\n\
-         An allowed device can control this computer, and can receive what you type here."
+         An allowed device can control this computer, and can receive what you type here and \
+         text you copy here."
     )
 }
 
@@ -226,6 +227,12 @@ pub fn open_input_monitoring_settings() {
     crate::macos::privacy::open_input_monitoring_settings();
 }
 
+/// only reachable on macOS, where the menu offers it
+pub fn open_clipboard_settings() {
+    #[cfg(target_os = "macos")]
+    crate::macos::privacy::open_clipboard_settings();
+}
+
 /// schedule a new instance for when this one has quit; macOS only
 pub fn relaunch() -> std::io::Result<()> {
     #[cfg(target_os = "macos")]
@@ -257,6 +264,14 @@ pub fn on_termination_signal(quit: impl Fn() + Send + 'static) -> std::io::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_approval_names_what_is_allowed() {
+        let text = approval_text("aa:bb");
+        for part in ["aa:bb", "control this computer", "type here", "copy here"] {
+            assert!(text.contains(part), "{part}");
+        }
+    }
 
     #[test]
     fn only_yes_allows_in_the_message_box() {

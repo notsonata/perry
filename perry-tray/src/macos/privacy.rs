@@ -169,6 +169,12 @@ pub fn open_input_monitoring_settings() {
     open_privacy_pane("Privacy_ListenEvent");
 }
 
+/// The name of this pane is not documented, but the Privacy & Security settings of macOS
+/// list it. An unknown one would open Privacy & Security itself.
+pub fn open_clipboard_settings() {
+    open_privacy_pane("Privacy_Pasteboard");
+}
+
 fn open_privacy_pane(pane: &str) {
     let url = format!("x-apple.systempreferences:com.apple.preference.security?{pane}");
     match Command::new("/usr/bin/open").arg(url).spawn() {
