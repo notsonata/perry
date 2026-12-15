@@ -40,6 +40,7 @@ pub fn with_status(os: Os, change: impl FnOnce(&mut Status)) -> ToWindow {
     };
     let mut status = Status {
         service: Service::Running,
+        trouble: None,
         detailed_logs: false,
         launch_at_login: Some(LaunchAtLogin {
             enabled: true,

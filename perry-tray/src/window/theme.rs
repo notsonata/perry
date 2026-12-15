@@ -5,8 +5,8 @@ use std::{ops::RangeInclusive, path::Path, sync::Arc};
 use eframe::egui::{
     self, Align, Button, Color32, Context, CornerRadius, CursorIcon, FontData, FontDefinitions,
     FontFamily, FontId, Frame, Galley, Id, Label, Layout, Margin, Painter, Rect, Response,
-    RichText, Sense, Shadow, Slider, Stroke, StrokeKind, TextEdit, TextStyle, Theme, Ui, UiBuilder,
-    Vec2, WidgetInfo, WidgetType, pos2, style::HandleShape, vec2,
+    RichText, Sense, Shadow, Slider, SliderClamping, Stroke, StrokeKind, TextEdit, TextStyle,
+    Theme, Ui, UiBuilder, Vec2, WidgetInfo, WidgetType, pos2, style::HandleShape, vec2,
 };
 use eframe::epaint::text::VariationCoords;
 
@@ -531,6 +531,11 @@ fn layout(ui: &Ui, text: &str, font: FontId, wrap: f32) -> Arc<Galley> {
 
 /// A slider for a factor, with 1 in the middle of 1/n to n. A value beyond its ends is
 /// shown at the end, and only changed when the slider is moved.
+///
+/// `value` is only written after the user used the slider: egui's slider clamps and rounds
+/// what it is given on every draw and then claims a change, which would rewrite the config
+/// file when a page is opened. Dragged or clicked values have two decimals; the arrow
+/// keys move by 0.05.
 pub fn slider(
     ui: &mut Ui,
     value: &mut f64,
@@ -539,9 +544,11 @@ pub fn slider(
     label: &str,
 ) -> Response {
     const KNOB: f32 = 9.;
+    const KEY_STEP: f64 = 0.05;
     let p = palette(ui);
     let (min, max) = (*range.start(), *range.end());
-    let mut slid = value.clamp(min, max);
+    let shown = value.clamp(min, max);
+    let mut slid = shown;
     let show = |ui: &mut Ui| {
         ui.spacing_mut().slider_width = width;
         // gives its own knob a radius just below this one's, which is drawn over it
@@ -558,14 +565,27 @@ pub fn slider(
         }
         let slider = Slider::new(&mut slid, range)
             .logarithmic(true)
-            .step_by(0.05)
+            .clamping(SliderClamping::Never)
+            .max_decimals(2)
             .handle_shape(HandleShape::Circle)
             .show_value(false);
         ui.add(slider)
     };
     let response = ui.scope(show).inner;
-    if response.changed() {
-        *value = slid;
+    let mut changed = response.changed();
+    if response.has_focus() {
+        // the slider's own step is one point of the screen
+        let steps = ui.input(|i| {
+            i.num_presses(egui::Key::ArrowRight) as i32 - i.num_presses(egui::Key::ArrowLeft) as i32
+        });
+        if steps != 0 {
+            slid = shown + f64::from(steps) * KEY_STEP;
+            changed = true;
+        }
+    }
+    if changed {
+        *value = (slid.clamp(min, max) * 100.).round() / 100.;
+        slid = *value;
     }
     name(ui, &response, label);
 

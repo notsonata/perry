@@ -2,7 +2,7 @@ use crate::{
     capture::{Capture, CaptureType, ICaptureEvent},
     client::ClientManager,
     clipboard::Clipboard,
-    config::{Config, ConfigClient},
+    config::{Config, ConfigClient, Reload},
     connect::LanMouseConnection,
     crypto,
     dns::{DnsEvent, DnsResolver},
@@ -183,7 +183,13 @@ impl Service {
                     self.notify_frontend(FrontendEvent::ConnectionAttempt { fingerprint });
                 }
                 _ = self.clipboard.status_changed() => self.notify_clipboard(),
-                _ = self.config.changed() => self.handle_config_change(),
+                reload = self.config.changed() => match reload {
+                    Ok(Reload::Changed) => self.handle_config_change(),
+                    Ok(Reload::Invalid(message)) => {
+                        self.notify_frontend(FrontendEvent::Error(message))
+                    }
+                    Err(e) => log::warn!("config watcher: {e}"),
+                },
                 r = &mut ctrl_c => break r.expect("failed to wait for CTRL+C"),
             }
         }

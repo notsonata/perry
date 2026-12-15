@@ -8,10 +8,11 @@ use egui_kittest::{
     kittest::{NodeT, Queryable},
 };
 use lan_mouse_ipc::{
-    ClipboardStatus, FrontendEvent, FrontendRequest, IncomingSettings, ModifierKey, Position,
+    ClientConfig, ClientState, ClipboardStatus, FrontendEvent, FrontendRequest, IncomingSettings,
+    ModifierKey, Position,
 };
 use perry_tray::{
-    control::{LaunchAtLogin, Page, Service, ToApp, UacHelper},
+    control::{LaunchAtLogin, Page, Service, ToApp, Trouble, UacHelper},
     permissions::Permissions,
 };
 
@@ -61,8 +62,11 @@ fn open_as(model: Model, look: &Look) -> Window {
             ui.ctx().request_repaint();
         }
     };
+    let mut view = View::new(model, |_| 3600);
+    // the buttons of a new device do not wait, unless a test wants to see that
+    view.settle = Duration::ZERO;
     let shown = Shown {
-        view: View::new(model, |_| 3600),
+        view,
         installed: false,
     };
     let mut window = Harness::builder()
@@ -141,6 +145,46 @@ fn the_service_is_controlled_from_every_page() {
         let expected = [ToApp::StopService, ToApp::RestartService].map(Effect::App);
         assert_eq!(sent(&mut window), expected);
     }
+}
+
+#[test]
+fn a_service_that_answers_but_cannot_work_says_so_and_stays_usable() {
+    for (trouble, headline, note) in [
+        (Trouble::Starting, "Starting…", None),
+        (
+            Trouble::Failing("it cannot read the mouse and keyboard".into()),
+            "Perry isn’t working",
+            Some("It cannot read the mouse and keyboard."),
+        ),
+    ] {
+        let mut model = ready(Os::Mac);
+        model.app(with_status(Os::Mac, |s| s.trouble = Some(trouble)));
+        let window = open(model);
+        assert!(shows(&window, headline));
+        assert!(!shows(&window, "Perry is running"));
+        assert!(note.is_none_or(|note| shows(&window, note)));
+        assert!(shows(&window, "Use office-pc"));
+    }
+}
+
+#[test]
+fn a_service_that_does_not_answer_is_not_said_to_have_stopped() {
+    let mut model = ready(Os::Mac);
+    let reason = "its service does not answer";
+    model.app(with_status(Os::Mac, |s| {
+        s.service = Service::Failed(reason.into())
+    }));
+    let mut window = open(model);
+    assert!(shows(
+        &window,
+        "Perry isn’t working: its service does not answer. Restarting it may help."
+    ));
+    assert!(shows(
+        &window,
+        "It may recover by itself. If it does not, restart it."
+    ));
+    click(&mut window, "Restart now");
+    assert_eq!(sent(&mut window), [Effect::App(ToApp::RestartService)]);
 }
 
 #[test]
@@ -268,6 +312,62 @@ fn removing_is_confirmed() {
 }
 
 #[test]
+fn a_question_is_about_the_device_it_was_asked_for() {
+    let mut window = on_page(Os::Mac, Page::Devices);
+    let asked = |window: &mut Window, item: &str| {
+        click(window, "More for office-pc");
+        click(window, item);
+        assert!(shows(window, "Cancel"));
+    };
+    let new = |window: &mut Window, change: &dyn Fn(&mut ClientConfig, &mut ClientState)| {
+        let mut pc = device("office-pc", Position::Right, true);
+        change(&mut pc.config, &mut pc.state);
+        event(window, FrontendEvent::State(1, pc.config, pc.state));
+    };
+    for item in ["Remove…", "Change address…"] {
+        // what the service finds out, and what is the same device still
+        asked(&mut window, item);
+        new(&mut window, &|_, state| {
+            state.active = false;
+            state.ips.insert("192.0.2.99".parse().unwrap());
+            state.alive = true;
+        });
+        assert!(shows(&window, "Cancel"), "{item}");
+        click(&mut window, "Cancel");
+
+        // the handle is somebody else's now
+        for change in [
+            (&|c: &mut ClientConfig, _: &mut ClientState| c.hostname = Some("laptop".into()))
+                as &dyn Fn(&mut ClientConfig, &mut ClientState),
+            &|c, _| c.fix_ips = vec!["192.0.2.50".parse().unwrap()],
+            &|c, _| c.pos = Position::Top,
+        ] {
+            new(&mut window, &|_, _| {});
+            asked(&mut window, item);
+            new(&mut window, change);
+            assert!(!shows(&window, "Cancel"), "{item}");
+            assert!(sent(&mut window).is_empty());
+        }
+        let mut gone = snapshot(Os::Mac).remove(0);
+        if let FrontendEvent::Enumerate(devices) = &mut gone {
+            devices.retain(|(handle, ..)| *handle != 1);
+        }
+        event(&mut window, snapshot(Os::Mac).remove(0));
+        asked(&mut window, item);
+        event(&mut window, gone);
+        assert!(!shows(&window, "Cancel"), "{item}");
+        event(&mut window, snapshot(Os::Mac).remove(0));
+    }
+
+    // also the open menu
+    click(&mut window, "More for office-pc");
+    assert!(shows(&window, "Remove…"));
+    new(&mut window, &|c, _| c.hostname = Some("laptop".into()));
+    assert!(!shows(&window, "Remove…"));
+    assert!(sent(&mut window).is_empty());
+}
+
+#[test]
 fn a_question_ends_with_the_connection_it_is_about() {
     let mut window = on_page(Os::Mac, Page::Devices);
     click(&mut window, "More for office-pc");
@@ -296,6 +396,43 @@ fn a_new_device_is_allowed_with_a_name() {
     let request = FrontendRequest::AuthorizeKey("Laptop".into(), FP_NEW.into());
     assert_eq!(sent(&mut window), [service(request)]);
     assert!(!shows(&window, "Allow"));
+}
+
+#[test]
+fn a_new_device_is_not_answered_by_a_click_meant_for_another() {
+    const SETTLE: Duration = Duration::from_millis(1000);
+    let pending = |fingerprints: &[&str]| {
+        let pending = fingerprints.iter().map(|fp| (*fp).to_owned()).collect();
+        with_status(Os::Mac, |s| s.pending = pending)
+    };
+    let waiting = |window: &Window| {
+        let allow = window.query_all_by_label("Allow");
+        let off: Vec<_> = allow.map(|n| n.accesskit_node().is_disabled()).collect();
+        off
+    };
+    let mut window = open(ready(Os::Mac));
+    window.state_mut().view.settle = SETTLE;
+    window.state_mut().view.model.app(pending(&[FP_NEW]));
+    window.step();
+    assert_eq!(waiting(&window), [true]);
+    click(&mut window, "Allow");
+    assert_eq!(sent(&mut window), []);
+
+    std::thread::sleep(SETTLE + Duration::from_millis(50));
+    window.step();
+    assert_eq!(waiting(&window), [false]);
+
+    // another one comes in above it, and takes its place
+    window
+        .state_mut()
+        .view
+        .model
+        .app(pending(&[FP_LAPTOP, FP_NEW]));
+    window.step();
+    assert_eq!(waiting(&window), [true, true]);
+    std::thread::sleep(SETTLE + Duration::from_millis(50));
+    window.step();
+    assert_eq!(waiting(&window), [false, false]);
 }
 
 #[test]
@@ -365,6 +502,36 @@ fn a_speed_beyond_the_slider_is_shown_and_kept() {
     let settings = edited(&mut window).unwrap();
     assert!(settings.invert_scroll_vertical);
     assert_eq!(settings.pointer_speed, 7.5);
+}
+
+#[test]
+fn drawing_a_speed_changes_nothing() {
+    for speed in [1.33, 1.2, 0.8, 7.5, 0.1] {
+        let mut window = on_page(Os::Mac, Page::Input);
+        let settings = IncomingSettings {
+            pointer_speed: speed,
+            scroll_speed: speed,
+            ..Default::default()
+        };
+        event(&mut window, FrontendEvent::Incoming(settings));
+        window.run_steps(3);
+        assert_eq!(edited(&mut window), None, "{speed}");
+        assert!(sent(&mut window).is_empty(), "{speed}");
+    }
+}
+
+#[test]
+fn a_speed_moves_by_a_step_with_the_arrow_keys() {
+    let mut window = on_page(Os::Mac, Page::Input);
+    control(&window, "Pointer speed").focus();
+    window.run();
+    window.key_press(Key::ArrowRight);
+    window.run();
+    window.key_press(Key::ArrowRight);
+    window.run();
+    window.key_press(Key::ArrowLeft);
+    window.run();
+    assert_eq!(edited(&mut window).unwrap().pointer_speed, 1.05);
 }
 
 #[test]

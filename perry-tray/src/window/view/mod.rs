@@ -15,7 +15,7 @@ use eframe::egui::{
     Panel, Popup, Rect, RichText, ScrollArea, Stroke, StrokeKind, Ui, UiBuilder, ViewportCommand,
     pos2, vec2,
 };
-use perry_tray::control::{Page, Service, ToApp};
+use perry_tray::control::{Page, Service, ToApp, Trouble};
 
 use super::{
     logs::{Log, UtcOffset},
@@ -36,6 +36,11 @@ pub struct View {
     dialog: Option<Dialog>,
     /// names entered for devices waiting for approval, by fingerprint
     names: HashMap<String, String>,
+    /// where a device waiting for approval is on the page, and since when
+    cards: HashMap<String, (f32, Instant)>,
+    /// how long its buttons stay off after it appeared or moved, so that a click meant for
+    /// another card does not answer this one
+    pub settle: Duration,
     /// which text was copied when
     copied: Option<(&'static str, Instant)>,
     /// a text field had the focus in the last frame
@@ -51,6 +56,8 @@ impl View {
             logs: logs::State::default(),
             dialog: None,
             names: HashMap::new(),
+            cards: HashMap::new(),
+            settle: Duration::from_secs(1),
             copied: None,
             typing: false,
             out: Vec::new(),
@@ -129,6 +136,16 @@ impl View {
                 "It was started by another program, so it can’t be stopped or restarted here.",
             ),
             Some(Service::Failed(_)) => (p.bad, "Perry isn’t working", ""),
+        };
+        // the pages are usable while it answers, but it must not look as if all was well
+        let reason;
+        let (colour, text, note) = match self.model.trouble() {
+            Some(Trouble::Starting) => (p.warn, "Starting…", ""),
+            Some(Trouble::Failing(why)) => {
+                reason = sentence(why);
+                (p.bad, "Perry isn’t working", reason.as_str())
+            }
+            None => (colour, text, note),
         };
         let buttons: &[(&str, ToApp)] = match self.model.service() {
             Some(
@@ -255,7 +272,7 @@ impl View {
             ),
             Availability::Failed => (
                 "Perry isn’t working",
-                "It will try to start again by itself.".to_owned(),
+                "It may recover by itself. If it does not, restart it.".to_owned(),
                 Some(("Restart now", ToApp::RestartService)),
             ),
         };
@@ -299,6 +316,13 @@ impl View {
 
 fn title(ui: &mut Ui, text: &str) {
     ui.heading(text);
+}
+
+/// "it cannot do this" as a sentence
+fn sentence(text: &str) -> String {
+    let mut chars = text.chars();
+    let first = chars.next().into_iter().flat_map(char::to_uppercase);
+    first.chain(chars).chain(['.']).collect()
 }
 
 fn shorten(text: &str, limit: usize) -> String {

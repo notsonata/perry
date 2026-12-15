@@ -262,7 +262,7 @@ pub fn menu_model(state: &State, settled: bool) -> Vec<Entry> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::{path::Path, time::Duration};
 
     use lan_mouse_ipc::{ClientConfig, ClientState, FrontendEvent, Position};
 
@@ -431,6 +431,33 @@ mod tests {
         assert!(!labels(&menu).contains(&"Set up a device…"));
         state.apply(FrontendEvent::Deleted(3));
         assert!(labels(&menu_model(&state, true)).contains(&"Set up a device…"));
+    }
+
+    #[test]
+    fn the_window_says_what_the_menu_says() {
+        use crate::control::Trouble;
+
+        let window = |state: &State, settled| {
+            let settings = Default::default();
+            state.window_status(settled, &settings, Path::new("s"), Path::new("a"))
+        };
+        let mut state = running();
+        report(&mut state, Status::Disabled, Status::Enabled);
+        for process in [Process::Spawned, Process::Adopted] {
+            state.set_process(process);
+            for settled in [false, true] {
+                let menu = labels(&menu_model(&state, settled))[0].to_owned();
+                match window(&state, settled).trouble {
+                    Some(Trouble::Starting) => assert_eq!(menu, "Perry is starting…"),
+                    Some(Trouble::Failing(why)) => {
+                        assert_eq!(menu, format!("Perry is not working: {why}"))
+                    }
+                    None => panic!("{menu}"),
+                }
+            }
+        }
+        report(&mut state, Status::Enabled, Status::Enabled);
+        assert_eq!(window(&state, true).trouble, None);
     }
 
     #[test]

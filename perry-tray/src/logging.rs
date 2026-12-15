@@ -41,19 +41,11 @@ fn older(path: &Path) -> PathBuf {
 /// The price: a line written in the instant between the last look at the size and the
 /// emptying is lost, at most once per [`LIMIT`].
 pub fn limit_sizes(paths: Vec<PathBuf>) -> io::Result<()> {
-    let mut failing = false;
+    let mut failing = vec![false; paths.len()];
     let mut check = move || {
-        for path in &paths {
-            match rotate(path, LIMIT) {
-                Ok(_) => failing = false,
-                // once, or the log would grow by the complaints about its size
-                Err(e) if !failing => {
-                    failing = true;
-                    log::error!("cannot shorten {}: {e}", path.display());
-                }
-                Err(_) => {}
-            }
-        }
+        check_sizes(&paths, LIMIT, &mut failing, |path, e| {
+            log::error!("cannot shorten {}: {e}", path.display());
+        });
     };
     check();
     thread::Builder::new()
@@ -65,6 +57,26 @@ pub fn limit_sizes(paths: Vec<PathBuf>) -> io::Result<()> {
             }
         })?;
     Ok(())
+}
+
+/// Rotate what is too large. A file that cannot be is reported once, until it can be, or
+/// the log would grow by the complaints about its size. `failing`: one flag per file.
+fn check_sizes(
+    paths: &[PathBuf],
+    limit: u64,
+    failing: &mut [bool],
+    mut report: impl FnMut(&Path, &io::Error),
+) {
+    for (path, failing) in paths.iter().zip(failing) {
+        match rotate(path, limit) {
+            Ok(_) => *failing = false,
+            Err(e) if !*failing => {
+                *failing = true;
+                report(path, &e);
+            }
+            Err(_) => {}
+        }
+    }
 }
 
 /// Move the content of `path` to its older file if it is larger than `limit`; returns
@@ -112,6 +124,18 @@ impl Write for Tee {
     }
 }
 
+/// The log filter of the app and of the window: `PERRY_LOG_LEVEL`, or `default`.
+pub fn builder(default: &str) -> env_logger::Builder {
+    builder_from(env_logger::Env::default().filter_or("PERRY_LOG_LEVEL", default))
+}
+
+fn builder_from(env: env_logger::Env) -> env_logger::Builder {
+    let mut builder = env_logger::Builder::from_env(env);
+    // it logs whole requests, with names and addresses, at `debug`
+    builder.filter_module("lan_mouse_ipc", log::LevelFilter::Warn);
+    builder
+}
+
 /// log level is `info` unless `PERRY_LOG_LEVEL` says otherwise
 pub fn init(dir: &Path) {
     let file = fs::create_dir_all(dir).and_then(|()| open(&dir.join(TRAY_LOG)));
@@ -119,10 +143,7 @@ pub fn init(dir: &Path) {
         Ok(file) => (Some(file), None),
         Err(e) => (None, Some(e)),
     };
-    let env = env_logger::Env::default().filter_or("PERRY_LOG_LEVEL", "info");
-    env_logger::Builder::from_env(env)
-        // it logs whole requests, with names and addresses, at `debug`
-        .filter_module("lan_mouse_ipc", log::LevelFilter::Warn)
+    builder("info")
         .target(env_logger::Target::Pipe(Box::new(Tee(file))))
         .init();
     if let Some(e) = error {
@@ -185,6 +206,64 @@ mod tests {
         assert_eq!(kept.len(), 125);
         assert!(kept.ends_with(b"end"));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_shortened_is_reported_once_each() {
+        let dir = temp_dir("rotate-failing");
+        let paths: Vec<_> = ["a.log", "b.log", "c.log"]
+            .map(|name| dir.join(name))
+            .into();
+        for path in &paths {
+            fs::write(path, [b'x'; 10]).unwrap();
+        }
+        // where the older file would go
+        for path in &paths[..2] {
+            fs::create_dir(older(path)).unwrap();
+        }
+        let mut failing = vec![false; paths.len()];
+        let mut reported = Vec::new();
+        for _ in 0..3 {
+            check_sizes(&paths, 5, &mut failing, |path, _| {
+                reported.push(path.to_owned())
+            });
+            // the third one is shortened at the first look, and has nothing to say
+            fs::write(&paths[2], [b'x'; 10]).unwrap();
+        }
+        assert_eq!(reported, paths[..2]);
+
+        // when it works again and fails again, it is said again
+        fs::remove_dir(older(&paths[0])).unwrap();
+        check_sizes(&paths, 5, &mut failing, |_, _| panic!("works now"));
+        fs::remove_file(older(&paths[0])).unwrap();
+        fs::create_dir(older(&paths[0])).unwrap();
+        fs::write(&paths[0], [b'x'; 10]).unwrap();
+        check_sizes(&paths, 5, &mut failing, |path, _| {
+            reported.push(path.to_owned())
+        });
+        assert_eq!(reported.len(), 3);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_logs_do_not_hold_what_the_ipc_crate_says() {
+        use log::{Level, Record};
+
+        let env = env_logger::Env::new().filter_or("PERRY_TEST_NO_SUCH_VARIABLE", "debug");
+        let logger = builder_from(env).build();
+        let record = |target| {
+            let args = format_args!("x");
+            logger.matches(
+                &Record::builder()
+                    .target(target)
+                    .level(Level::Debug)
+                    .args(args)
+                    .build(),
+            )
+        };
+        assert!(record("perry::supervisor"));
+        assert!(!record("lan_mouse_ipc"));
+        assert!(!record("lan_mouse_ipc::listen"));
     }
 
     #[test]

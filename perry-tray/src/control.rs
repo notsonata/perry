@@ -50,10 +50,23 @@ pub enum ToApp {
     OpenLogFolder,
 }
 
+impl ToApp {
+    /// whether the service may end because of it, so that what it was not yet told is lost
+    pub fn ends_service(&self) -> bool {
+        matches!(
+            self,
+            Self::StopService | Self::RestartService | Self::SetDetailedLogs(_) | Self::Relaunch
+        )
+    }
+}
+
 /// everything the window shows that the service does not know
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Status {
     pub service: Service,
+    /// What the menu says is wrong with a service that answers. The pages stay usable then,
+    /// which [`Service::Failed`] would not allow.
+    pub trouble: Option<Trouble>,
     pub detailed_logs: bool,
     /// `None`: not available here
     pub launch_at_login: Option<LaunchAtLogin>,
@@ -80,8 +93,19 @@ pub enum Service {
     NeedsPermission,
     /// Running, but not started by this app, which cannot stop or restart it.
     Foreign,
-    /// it keeps ending; the next attempt follows by itself
+    /// it ended, cannot be started or does not answer; the app tries again by itself where
+    /// it can, and Restart is always there
     Failed(String),
+}
+
+/// Only for [`Service::Running`] and [`Service::Foreign`], and only once it has lasted, as for
+/// the menu and the icon.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Trouble {
+    /// it does not yet say whether it can do its work
+    Starting,
+    /// for example "it cannot read the mouse and keyboard"
+    Failing(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

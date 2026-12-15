@@ -57,14 +57,17 @@ enum Event {
 /// how long the last messages may take to be written when the window closes
 const FLUSH: Duration = Duration::from_millis(500);
 
+/// How long a message that ends the service waits for the requests before it.
+const HOLD: Duration = Duration::from_millis(250);
+
 /// After the app is gone, how long the window may take to close by itself. The app kills
 /// it after a second.
 const CLOSE: Duration = Duration::from_millis(800);
 
 pub fn run() {
     // stdout belongs to the app
-    let env = env_logger::Env::default().filter_or("PERRY_LOG_LEVEL", "info,wgpu=warn,naga=warn");
-    env_logger::Builder::from_env(env)
+    // the same filter as the app's, which holds back the whole requests of the IPC crate
+    crate::logging::builder("info,wgpu=warn,naga=warn")
         .target(env_logger::Target::Stderr)
         .init();
     std::panic::set_hook(Box::new(|panic| log::error!("window: {panic}")));
@@ -242,8 +245,10 @@ impl Window {
     }
 
     fn carry_out(&mut self, ctx: &Context) {
-        for effect in std::mem::take(&mut self.view.out) {
+        let effects = std::mem::take(&mut self.view.out);
+        for effect in self.view.model.in_order(Instant::now(), effects) {
             match effect {
+                Effect::Flush => self.service.flush(HOLD),
                 Effect::App(message) => self.app.send(message),
                 Effect::Service(request) => {
                     if !self.service.send(request) {
@@ -321,7 +326,7 @@ impl eframe::App for Window {
                 Effect::Service(request) => {
                     self.service.send(request);
                 }
-                Effect::Copy(_) => {}
+                Effect::Copy(_) | Effect::Flush => {}
             }
         }
         self.service.flush(FLUSH);

@@ -340,6 +340,7 @@ mod tests {
     fn status(service: Service) -> Status {
         Status {
             service,
+            trouble: None,
             detailed_logs: false,
             launch_at_login: None,
             uac_helper: None,

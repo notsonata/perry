@@ -10,7 +10,7 @@ use lan_mouse_ipc::{
     IncomingSettings, Position,
 };
 use perry_tray::{
-    control::{Page, Service, Status, ToApp, ToWindow},
+    control::{Page, Service, Status, ToApp, ToWindow, Trouble},
     state::approval_description,
 };
 
@@ -37,6 +37,8 @@ pub enum Effect {
     App(ToApp),
     Service(FrontendRequest),
     Copy(String),
+    /// wait (not for long) until what was sent to the service is written
+    Flush,
 }
 
 /// what the service said since it was connected
@@ -56,6 +58,9 @@ pub struct Device {
     pub config: ClientConfig,
     pub state: ClientState,
 }
+
+/// host name, addresses and side; not what the service finds out, such as who is active
+pub type Identity = (Address, Position);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Connection {
@@ -83,6 +88,11 @@ impl Device {
         hostname
             .or_else(|| ips.first().map(ToString::to_string))
             .unwrap_or_else(|| "Unnamed device".to_owned())
+    }
+
+    /// What makes it this device and not another one that got the same handle.
+    pub fn identity(&self) -> Identity {
+        (self.address(), self.config.pos)
     }
 
     pub fn connection(&self) -> Connection {
@@ -252,6 +262,21 @@ impl Model {
         input.due().map(|due| due - now)
     }
 
+    /// Before the app ends or restarts the service, it gets what was edited a moment ago, and
+    /// the message is held back until that is written.
+    pub fn in_order(&mut self, now: Instant, effects: Vec<Effect>) -> Vec<Effect> {
+        let ends = |e: &Effect| matches!(e, Effect::App(m) if m.ends_service());
+        let Some(first) = effects.iter().position(ends) else {
+            return effects;
+        };
+        let mut ordered = effects;
+        let mut before = Vec::new();
+        self.closing(now, &mut before);
+        before.push(Effect::Flush);
+        ordered.splice(first..first, before);
+        ordered
+    }
+
     /// what must not get lost when the window closes
     pub fn closing(&mut self, now: Instant, out: &mut Vec<Effect>) {
         let remote = self.remote.as_mut();
@@ -262,6 +287,13 @@ impl Model {
 
     pub fn service(&self) -> Option<&Service> {
         self.status.as_ref().map(|s| &s.service)
+    }
+
+    /// what is wrong with a service that does answer
+    pub fn trouble(&self) -> Option<&Trouble> {
+        let status = self.status.as_ref()?;
+        let answers = matches!(status.service, Service::Running | Service::Foreign);
+        status.trouble.as_ref().filter(|_| answers)
     }
 
     /// whether it is worth connecting to it
@@ -327,6 +359,16 @@ impl Model {
         out.push(Effect::Service(FrontendRequest::Create));
     }
 
+    /// Whether this handle still belongs to the device it was taken from.
+    pub fn is_same_device(&self, handle: ClientHandle, identity: &Identity) -> bool {
+        let devices = self.ready().and_then(|r| r.devices.as_ref());
+        devices
+            .and_then(|d| d.get(&handle))
+            .map(Device::identity)
+            .as_ref()
+            == Some(identity)
+    }
+
     pub fn change_address(&self, handle: ClientHandle, new: &Address, out: &mut Vec<Effect>) {
         let devices = self.ready().and_then(|r| r.devices.as_ref());
         if let Some(device) = devices.and_then(|d| d.get(&handle)) {
@@ -377,7 +419,7 @@ impl Model {
                 }
             }
             if let Service::Failed(error) = &status.service {
-                let text = format!("Perry stopped unexpectedly and will try again: {error}");
+                let text = format!("Perry isn’t working: {error}. Restarting it may help.");
                 return problem(&text, Fix::ShowLogs);
             }
             if let Some(error) = &status.error {

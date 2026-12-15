@@ -529,6 +529,18 @@ pub struct Config {
     /// Kept here (not in `changed`) so that dropping the `changed` future in a
     /// `select!` does not lose a pending reload.
     reload_at: Option<tokio::time::Instant>,
+    /// The content of an invalid file that the frontends were told about, so that the
+    /// same mistake is not reported again.
+    reported_invalid: Option<String>,
+}
+
+/// What [`Config::changed`] found.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Reload {
+    /// the config was replaced by the file's
+    Changed,
+    /// The file has a mistake and is ignored; what to tell the user.
+    Invalid(String),
 }
 
 /// A save is often several events (temp file, write, rename, metadata); the
@@ -645,11 +657,7 @@ impl Config {
                 log::warn!("Continuing without config file ...");
                 // the next `write_back` replaces the file with what is left in
                 // memory, so a typo would otherwise cost the whole config
-                let backup = config_path.with_extension("toml.bak");
-                match fs::copy(&config_path, &backup) {
-                    Ok(_) => log::warn!("kept a copy of the invalid config in {backup:?}"),
-                    Err(e) => log::warn!("could not back up the invalid config: {e}"),
-                }
+                keep_copy(&config_path);
                 None
             }
             Ok(c) => Some(c),
@@ -678,6 +686,7 @@ impl Config {
             watcher,
             watch_rx,
             reload_at: None,
+            reported_invalid: None,
         };
         config.watch()?;
         Ok(config)
@@ -695,13 +704,14 @@ impl Config {
     }
 
     /// Resolves once the config file was changed on disk (and differs from what
-    /// is loaded). Cancel safe.
+    /// is loaded), or has a mistake that was not reported yet. Cancel safe.
     ///
     /// Editors save in place or by writing a temp file and renaming it over the
     /// config, so create, data and rename events all count. A save is read once,
     /// after things have been quiet for [`RELOAD_DEBOUNCE`]. A file that is
-    /// missing, empty or not valid yet keeps the current config.
-    pub async fn changed(&mut self) -> Result<(), notify::Error> {
+    /// missing or empty keeps the current config; one that is not valid keeps it as well,
+    /// but is reported once.
+    pub async fn changed(&mut self) -> Result<Reload, notify::Error> {
         loop {
             let event = match self.reload_at {
                 Some(at) => tokio::select! {
@@ -709,8 +719,8 @@ impl Config {
                     _ = tokio::time::sleep_until(at) => {
                         self.reload_at = None;
                         match self.read_settled() {
-                            Ok(true) => return Ok(()),
-                            Ok(false) => {}
+                            Ok(Some(reload)) => return Ok(reload),
+                            Ok(None) => {}
                             Err(e) => log::warn!(
                                 "could not reload {:?}, keeping the current config: {e}",
                                 self.config_path
@@ -733,14 +743,14 @@ impl Config {
 
     /// [`Self::read_from_disk`], except that a file that is empty (caught
     /// mid-write) is left alone. Reads once: the file can change in between.
-    fn read_settled(&mut self) -> Result<bool, io::Error> {
+    fn read_settled(&mut self) -> Result<Option<Reload>, io::Error> {
         let config = fs::read_to_string(&self.config_path)?;
         if config.trim().is_empty() {
             log::debug!(
                 "{:?} is empty, keeping the current config",
                 self.config_path
             );
-            return Ok(false);
+            return Ok(None);
         }
         Ok(self.load(&config))
     }
@@ -904,38 +914,42 @@ impl Config {
 
     pub fn read_from_disk(&mut self) -> Result<bool, io::Error> {
         let config = fs::read_to_string(&self.config_path)?;
-        Ok(self.load(&config))
+        Ok(self.load(&config) == Some(Reload::Changed))
     }
 
-    /// Replace the loaded config with `config`, unless it is invalid. Returns
-    /// whether anything changed.
-    fn load(&mut self, config: &str) -> bool {
+    /// Replace the loaded config with `config`, unless it is invalid: then the file is
+    /// copied before anything can overwrite it, and the first time for this content the
+    /// user is told.
+    fn load(&mut self, config: &str) -> Option<Reload> {
         log::info!("reading config from {:?}", self.config_path);
 
-        let current_config = match config.parse::<DocumentMut>() {
-            Ok(c) => c,
+        let parsed = config
+            .parse::<DocumentMut>()
+            .map_err(|e| e.to_string())
+            .and_then(|doc| {
+                toml_edit::de::from_document::<ConfigToml>(doc).map_err(|e| e.to_string())
+            });
+        let new = match parsed {
+            Ok(new) => new,
             Err(e) => {
                 log::warn!("{:?} {e}", self.config_path());
-                return false;
+                if self.reported_invalid.as_deref() == Some(config) {
+                    return None;
+                }
+                self.reported_invalid = Some(config.to_owned());
+                let copy = keep_copy(&self.config_path);
+                return Some(Reload::Invalid(describe_mistake(config, copy.as_deref())));
             }
         };
-        let mut changed = false;
-        match toml_edit::de::from_document::<ConfigToml>(current_config) {
-            Ok(current_config) => {
-                changed = self
-                    .config_toml
-                    .as_ref()
-                    .is_none_or(|c| c != &current_config);
-                self.config_toml.replace(current_config);
-            }
-            Err(e) => log::warn!("{:?} {e}", self.config_path()),
-        };
+        self.reported_invalid = None;
+        let changed = self.config_toml.as_ref().is_none_or(|c| c != &new);
+        self.config_toml.replace(new);
         if changed {
             log::info!("config changed");
         } else {
             log::info!("config unchanged");
         }
-        changed
+        changed.then_some(Reload::Changed)
     }
 
     pub fn write_back(&mut self) -> Result<(), io::Error> {
@@ -953,21 +967,97 @@ impl Config {
          * For now we just override the config file.
          */
 
+        // a mistake that was just made in the file is not ours to overwrite
+        if let Ok(text) = fs::read_to_string(&self.config_path) {
+            if !text.trim().is_empty() && mistake(&text).is_some() {
+                keep_copy(&self.config_path);
+            }
+        }
         let _ = self.unwatch();
-        /* write new config to file */
-        if let Some(p) = self.config_path().parent() {
-            fs::create_dir_all(p)?;
-        }
-        {
-            let mut f = File::create(self.config_path())?;
-            f.write_all(new_config.as_bytes())?;
-            f.sync_all()?;
-        }
-
+        let written = write_file(&self.config_path, &new_config);
         let _ = self.watch();
-
-        Ok(())
+        self.reported_invalid = None;
+        written
     }
+}
+
+/// Copy the config file to `config.toml.bak`, for a file that is invalid and would be
+/// overwritten by the next `write_back`.
+fn keep_copy(config_path: &Path) -> Option<PathBuf> {
+    let backup = config_path.with_extension("toml.bak");
+    match fs::copy(config_path, &backup) {
+        Ok(_) => {
+            log::warn!("kept a copy of the invalid config in {backup:?}");
+            Some(backup)
+        }
+        Err(e) => {
+            log::warn!("could not back up the invalid config: {e}");
+            None
+        }
+    }
+}
+
+/// what is wrong with `text` as a config file, and where, if it is
+fn mistake(text: &str) -> Option<(String, Option<usize>)> {
+    let (message, span) = match toml_edit::de::from_str::<ConfigToml>(text) {
+        Ok(_) => return None,
+        Err(e) => (e.message().to_owned(), e.span()),
+    };
+    let line = span.map(|span| {
+        let before = &text.as_bytes()[..span.start.min(text.len())];
+        before.iter().filter(|b| **b == b'\n').count() + 1
+    });
+    Some((message, line))
+}
+
+/// what to tell the user about a config file that cannot be used
+fn describe_mistake(text: &str, copy: Option<&Path>) -> String {
+    let mut message = String::from("The config file has a mistake");
+    if let Some((what, line)) = mistake(text) {
+        if let Some(line) = line {
+            message.push_str(&format!(" in line {line}"));
+        }
+        message.push_str(&format!(": {what}"));
+    }
+    message.push_str(
+        ". Perry ignores the file until it is corrected, and goes on with the settings it \
+         has.",
+    );
+    if let Some(copy) = copy {
+        message.push_str(&format!(" A copy of the file is in {}.", copy.display()));
+    }
+    message
+}
+
+/// Replace the file with `text` in one step, so that a crash leaves the old or the new
+/// content and not half of it. A link is followed, and the file keeps its permissions.
+fn write_file(path: &Path, text: &str) -> io::Result<()> {
+    let is_link = fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink());
+    let target = if is_link {
+        fs::canonicalize(path)?
+    } else {
+        path.to_path_buf()
+    };
+    if let Some(dir) = target.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let name = target.file_name().unwrap_or_default().to_string_lossy();
+    let temp = target.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+    let write = || {
+        let mut f = File::create(&temp)?;
+        f.write_all(text.as_bytes())?;
+        if let Ok(old) = fs::metadata(&target) {
+            f.set_permissions(old.permissions())?;
+        }
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&temp, &target)
+    };
+    let written = write();
+    if written.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    written
 }
 
 #[cfg(test)]
@@ -1021,11 +1111,24 @@ mod tests {
     const QUIET: Duration = Duration::from_millis(900);
 
     async fn assert_reloaded(config: &mut Config, port: u16) {
-        tokio::time::timeout(SEEN, config.changed())
+        let reload = tokio::time::timeout(SEEN, config.changed())
             .await
             .expect("change not noticed")
             .unwrap();
+        assert_eq!(reload, Reload::Changed);
         assert_eq!(config.port(), port);
+    }
+
+    /// the message of a mistake that is reported
+    async fn invalid(config: &mut Config) -> String {
+        let reload = tokio::time::timeout(SEEN, config.changed())
+            .await
+            .expect("mistake not noticed")
+            .unwrap();
+        match reload {
+            Reload::Invalid(message) => message,
+            other => panic!("{other:?}"),
+        }
     }
 
     async fn assert_quiet(config: &mut Config) {
@@ -1084,7 +1187,7 @@ mod tests {
 
         fs::write(dir.path("config.toml"), "port = 50").unwrap();
         fs::write(dir.path("config.toml"), "port = [").unwrap();
-        assert_quiet(&mut config).await;
+        invalid(&mut config).await;
         assert_eq!(config.port(), 1000);
 
         // the file coming back is picked up
@@ -1100,6 +1203,108 @@ mod tests {
         config.write_back().unwrap();
         assert_quiet(&mut config).await;
         assert_eq!(config.authorized_fingerprints().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_mistake_in_the_file_is_kept_and_reported_once() {
+        let dir = TempDir::new("mistake");
+        let mut config = watched_config(&dir);
+        let text = "# my devices\nport = 1000\nclipboard = maybe\n";
+        fs::write(dir.path("config.toml"), text).unwrap();
+        let message = invalid(&mut config).await;
+        assert!(message.contains("line 3"), "{message}");
+        assert!(message.contains("ignores the file until"), "{message}");
+        assert!(message.contains("config.toml.bak"), "{message}");
+        assert_eq!(
+            fs::read_to_string(dir.path("config.toml.bak")).unwrap(),
+            text
+        );
+        assert_eq!(config.port(), 1000);
+
+        // the same content again says nothing
+        fs::write(dir.path("config.toml"), text).unwrap();
+        assert_quiet(&mut config).await;
+
+        // another mistake does, and so does the same one after the file was right in between
+        let other = "port = [\n";
+        fs::write(dir.path("config.toml"), other).unwrap();
+        assert!(invalid(&mut config).await.contains("line"));
+        fs::write(dir.path("config.toml"), "port = 2000\n").unwrap();
+        assert_reloaded(&mut config, 2000).await;
+        fs::write(dir.path("config.toml"), other).unwrap();
+        invalid(&mut config).await;
+    }
+
+    #[tokio::test]
+    async fn a_save_does_not_overwrite_a_mistake_without_a_copy() {
+        let dir = TempDir::new("mistake-save");
+        let mut config = watched_config(&dir);
+        // before the file was read again
+        let text = "port = 1000\nclipboard = maybe\n";
+        fs::write(dir.path("config.toml"), text).unwrap();
+        config.set_authorized_keys(HashMap::from([(FP_A.to_string(), "peer".to_string())]));
+        config.write_back().unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path("config.toml.bak")).unwrap(),
+            text
+        );
+        assert_eq!(config.authorized_fingerprints().len(), 1);
+        assert!(ConfigToml::new(&dir.path("config.toml")).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_save_leaves_a_whole_file_that_can_still_be_edited() {
+        let dir = TempDir::new("atomic");
+        let mut config = watched_config(&dir);
+        config.set_authorized_keys(HashMap::from([(FP_A.to_string(), "peer".to_string())]));
+        config.write_back().unwrap();
+        assert_quiet(&mut config).await;
+        let names: Vec<_> = fs::read_dir(&dir.0)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["config.toml"]);
+        // the watcher goes on after our own write
+        fs::write(dir.path("config.toml"), "port = 2000\n").unwrap();
+        assert_reloaded(&mut config, 2000).await;
+        config.write_back().unwrap();
+        fs::write(dir.path("config.toml"), "port = 2001\n").unwrap();
+        assert_reloaded(&mut config, 2001).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_save_keeps_the_permissions_and_a_link() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = TempDir::new("link");
+        let real = dir.path("real");
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("config.toml"), "port = 1000\n").unwrap();
+        fs::set_permissions(real.join("config.toml"), fs::Permissions::from_mode(0o600)).unwrap();
+        symlink(real.join("config.toml"), dir.path("config.toml")).unwrap();
+        let args = Args::parse_from([
+            "perry-test",
+            "--config",
+            dir.path("config.toml").to_str().unwrap(),
+            "--cert-path",
+            dir.path("cert.pem").to_str().unwrap(),
+        ]);
+        let mut config = Config::from_args(args).unwrap();
+        config.set_authorized_keys(HashMap::from([(FP_A.to_string(), "peer".to_string())]));
+        config.write_back().unwrap();
+        assert!(
+            fs::symlink_metadata(dir.path("config.toml"))
+                .unwrap()
+                .is_symlink()
+        );
+        let mode = fs::metadata(real.join("config.toml"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let written = ConfigToml::new(&real.join("config.toml")).unwrap();
+        assert_eq!(written.authorized_fingerprints.unwrap().len(), 1);
     }
 
     #[tokio::test]

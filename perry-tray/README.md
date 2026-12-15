@@ -72,7 +72,9 @@ ended after 1 s. Its stderr goes to `perry.log`.
 
 - "Stop" is the user's and lasts until "Start" or "Restart", also when Perry is started
   again. It is independent of the stop for a missing permission: a grant does not start what
-  the user stopped, and "Start" does not start anything while the permission is missing.
+  the user stopped. After Accessibility was revoked during the run, the daemon is held
+  and "Start" starts nothing until it is granted again (at launch, a daemon is started
+  without it).
 - Reclaimed (macOS only): exactly the daemon a Perry of this user launched and
   did not see exit, for example after a force quit. Perry records each launch (pid,
   process start time, executable) in
@@ -95,12 +97,16 @@ ended after 1 s. Its stderr goes to `perry.log`.
   Accessibility grant kills it at once, also while Quit is waiting for it.
 - Only one `perry` runs per user: a second one logs "already running" and exits 0
   (macOS: `flock` on `~/Library/Application Support/Perry/perry.lock`; Windows:
-  the mutex `Local\io.github.notsonata.perry`).
+  the mutex `Global\io.github.notsonata.perry`).
 - Only "Allow" (Windows: "Yes") in the approval dialog authorizes; it is not the
   default button. "Ignore"/"No", "Cancel" or closing the dialog hides that
   fingerprint until Perry restarts.
 - An "Allow" given after the daemon connection changed is dropped; the peer
   retries and the entry comes back.
+- A config file that is edited into something invalid is ignored until corrected: the daemon
+  keeps its settings, copies the file to `config.toml.bak` before anything overwrites it, and
+  reports the mistake once as the last problem. The daemon writes the file through a
+  temporary file in the same folder, and keeps its permissions and a link's target.
 - "Open config file" in the window shows the daemon's default config. An adopted daemon started
   with `--config` uses a different file.
 

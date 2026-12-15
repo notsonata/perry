@@ -157,6 +157,36 @@ fn unsent_settings_are_sent_when_the_window_closes() {
 }
 
 #[test]
+fn edits_reach_the_service_before_it_is_ended() {
+    let now = Instant::now();
+    let mut model = ready(Os::Mac);
+    let mut settings = model.ready().unwrap().input.get().unwrap().clone();
+    let other = vec![Effect::App(ToApp::OpenConfig)];
+    assert_eq!(model.in_order(now, other.clone()), other);
+
+    settings.pointer_speed = 2.;
+    model.edit_input(settings.clone(), now);
+    let stop = Effect::App(ToApp::StopService);
+    let ordered = model.in_order(now, vec![other[0].clone(), stop.clone()]);
+    let request = Effect::Service(FrontendRequest::SetIncoming(settings));
+    assert_eq!(
+        ordered,
+        [other[0].clone(), request, Effect::Flush, stop.clone()]
+    );
+
+    // sent once only, but what was sent before is still waited for
+    let ordered = model.in_order(now, vec![stop.clone()]);
+    assert_eq!(ordered, [Effect::Flush, stop]);
+    for message in [
+        ToApp::RestartService,
+        ToApp::SetDetailedLogs(true),
+        ToApp::Relaunch,
+    ] {
+        assert!(message.ends_service());
+    }
+}
+
+#[test]
 fn the_most_important_problem_is_shown() {
     let mut model = ready(Os::Mac);
     assert_eq!(model.problem(), None);

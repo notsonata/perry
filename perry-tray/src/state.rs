@@ -413,6 +413,17 @@ impl State {
         }
     }
 
+    fn trouble(&self, settled: bool) -> Option<control::Trouble> {
+        use control::{Service, Trouble};
+
+        let answers = matches!(self.service(settled), Service::Running | Service::Foreign);
+        match self.health(settled) {
+            Health::Starting if answers => Some(Trouble::Starting),
+            Health::Failing(reason) if answers => Some(Trouble::Failing(reason.to_owned())),
+            _ => None,
+        }
+    }
+
     /// everything the settings window has to be told
     pub fn window_status(
         &self,
@@ -423,6 +434,7 @@ impl State {
     ) -> control::Status {
         control::Status {
             service: self.service(settled),
+            trouble: self.trouble(settled),
             detailed_logs: settings.detailed_logs,
             launch_at_login: self.login_item.map(|item| control::LaunchAtLogin {
                 enabled: item.enabled,
@@ -944,6 +956,7 @@ mod tests {
         let status = state.window_status(false, &settings, Path::new("s"), Path::new("a"));
         let expected = control::Status {
             service: Service::Running,
+            trouble: None,
             detailed_logs: true,
             launch_at_login: None,
             uac_helper: Some(control::UacHelper {

@@ -1,6 +1,6 @@
 //! The devices this computer can control and those that can control it.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, time::Instant};
 
 use eframe::egui::{
     Align, Context, Frame, Id, Key, Label, Layout, Modal, Rect, Response, RichText, Sense, Stroke,
@@ -12,14 +12,29 @@ use perry_tray::state::short_fingerprint;
 use super::{View, set_focus, title};
 use crate::window::{
     address::Address,
-    model::{Connection, Device, Effect, Os, two_lines},
+    model::{Connection, Device, Effect, Identity, Os, two_lines},
     theme::{self, Row, palette},
 };
 
+/// A device as it was when a question about it was asked. Handles are reused, so a question
+/// is only about the device while it still looks like this.
+#[derive(Clone)]
+pub struct Target {
+    handle: ClientHandle,
+    identity: Identity,
+}
+
+impl Target {
+    fn new(handle: ClientHandle, device: &Device) -> Self {
+        let identity = device.identity();
+        Self { handle, identity }
+    }
+}
+
 pub enum Dialog {
-    /// `handle`: the device to change, none to add one
+    /// `target`: the device to change, none to add one
     Device {
-        handle: Option<ClientHandle>,
+        target: Option<Target>,
         address: String,
         position: Position,
         error: Option<String>,
@@ -27,7 +42,7 @@ pub enum Dialog {
         focus: bool,
     },
     Remove {
-        handle: ClientHandle,
+        target: Target,
         name: String,
     },
     Disallow {
@@ -74,9 +89,15 @@ impl View {
         let os = self.model.os;
         let here = os.computer();
 
-        for fingerprint in self.model.pending() {
-            self.pending(ui, &fingerprint);
+        let pending = self.model.pending();
+        // measured from here, which does not move when the page is scrolled
+        let top = ui.cursor().min.y;
+        for fingerprint in &pending {
+            let offset = ui.cursor().min.y - top;
+            ui.push_id(fingerprint, |ui| self.pending(ui, fingerprint, offset));
         }
+        self.cards
+            .retain(|fingerprint, _| pending.contains(fingerprint));
 
         theme::caption_with(ui, "Devices you can control from here", |ui| {
             if !devices.is_empty() && theme::button(ui, "Add device…").clicked() {
@@ -136,7 +157,20 @@ impl View {
         theme::group(ui, |ui| self.allowed(ui, allowed.as_ref()));
     }
 
-    fn pending(&mut self, ui: &mut Ui, fingerprint: &str) {
+    /// `offset`: how far down the page the card is
+    fn pending(&mut self, ui: &mut Ui, fingerprint: &str, offset: f32) {
+        let now = Instant::now();
+        let (at, since) = self
+            .cards
+            .entry(fingerprint.to_owned())
+            .or_insert((offset, now));
+        if (*at - offset).abs() > 0.5 {
+            (*at, *since) = (offset, now);
+        }
+        let wait = self.settle.saturating_sub(since.elapsed());
+        if !wait.is_zero() {
+            ui.ctx().request_repaint_after(wait);
+        }
         ui.add_space(8.);
         theme::group(ui, |ui| {
             theme::cell(ui, |ui| {
@@ -176,12 +210,14 @@ impl View {
                     let field = theme::field(ui, field);
                     theme::name(ui, &field, "Name of the new device");
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if theme::primary_button(ui, "Allow").clicked() {
-                            answer = Some(true);
-                        }
-                        if theme::button(ui, "Ignore").clicked() {
-                            answer = Some(false);
-                        }
+                        ui.add_enabled_ui(wait.is_zero(), |ui| {
+                            if theme::primary_button(ui, "Allow").clicked() {
+                                answer = Some(true);
+                            }
+                            if theme::button(ui, "Ignore").clicked() {
+                                answer = Some(false);
+                            }
+                        });
                     });
                 });
                 if let Some(allow) = answer {
@@ -232,7 +268,10 @@ impl View {
             .height(picker.y);
         row.show(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 14.;
-            self.device_menu(ui, handle, device, &name, more);
+            // a menu that is open belongs to this device, not to the next one with this handle
+            ui.push_id(device.identity().0.text(), |ui| {
+                self.device_menu(ui, handle, device, &name, more)
+            });
             let label = format!("Use {name}");
             if theme::toggle(ui, device.state.active, &label).clicked() {
                 let request = FrontendRequest::Activate(handle, !device.state.active);
@@ -268,7 +307,7 @@ impl View {
             if ui.button("Change address…").clicked() {
                 ui.close();
                 self.dialog = Some(Dialog::Device {
-                    handle: Some(handle),
+                    target: Some(Target::new(handle, device)),
                     address: device.address().text(),
                     position: device.config.pos,
                     error: None,
@@ -278,7 +317,8 @@ impl View {
             if ui.button("Remove…").clicked() {
                 ui.close();
                 let name = name.to_owned();
-                self.dialog = Some(Dialog::Remove { handle, name });
+                let target = Target::new(handle, device);
+                self.dialog = Some(Dialog::Remove { target, name });
             }
         });
     }
@@ -378,7 +418,7 @@ impl View {
 
     fn add_dialog(&mut self) {
         self.dialog = Some(Dialog::Device {
-            handle: None,
+            target: None,
             address: String::new(),
             position: self.model.free_position(),
             error: None,
@@ -387,8 +427,14 @@ impl View {
     }
 
     pub fn dialogs(&mut self, ctx: &Context) {
-        // what they are about is gone
-        if self.model.ready().is_none() {
+        // what they are about is gone, or has become another device
+        let same = |target: &Target| self.model.is_same_device(target.handle, &target.identity);
+        let about = match &self.dialog {
+            Some(Dialog::Device { target, .. }) => target.as_ref(),
+            Some(Dialog::Remove { target, .. }) => Some(target),
+            _ => None,
+        };
+        if self.model.ready().is_none() || about.is_some_and(|t| !same(t)) {
             self.dialog = None;
         }
         let Some(mut dialog) = self.dialog.take() else {
@@ -399,12 +445,12 @@ impl View {
             ui.set_width(380.);
             match &mut dialog {
                 Dialog::Device {
-                    handle,
+                    target,
                     address,
                     position,
                     error,
                     focus,
-                } => self.device_dialog(ui, *handle, address, position, error, focus),
+                } => self.device_dialog(ui, target.is_some(), address, position, error, focus),
                 Dialog::Remove { name, .. } => confirm(
                     ui,
                     &format!("Remove {name}?"),
@@ -438,17 +484,18 @@ impl View {
     fn confirmed(&mut self, dialog: &mut Dialog) -> bool {
         match dialog {
             Dialog::Device {
-                handle,
+                target,
                 address,
                 position,
                 error,
                 focus,
-            } => match (Address::parse(address), *handle) {
+            } => match (Address::parse(address), target.as_ref()) {
                 (Ok(address), None) => {
                     self.model.add_device(address, *position, &mut self.out);
                 }
-                (Ok(address), Some(handle)) => {
-                    self.model.change_address(handle, &address, &mut self.out);
+                (Ok(address), Some(target)) => {
+                    self.model
+                        .change_address(target.handle, &address, &mut self.out);
                 }
                 (Err(e), _) => {
                     *error = Some(e);
@@ -456,8 +503,8 @@ impl View {
                     return false;
                 }
             },
-            Dialog::Remove { handle, .. } => {
-                let request = FrontendRequest::Delete(*handle);
+            Dialog::Remove { target, .. } => {
+                let request = FrontendRequest::Delete(target.handle);
                 self.out.push(Effect::Service(request));
             }
             Dialog::Disallow { fingerprint, .. } => {
@@ -471,15 +518,15 @@ impl View {
     fn device_dialog(
         &self,
         ui: &mut Ui,
-        handle: Option<ClientHandle>,
+        existing: bool,
         address: &mut String,
         position: &mut Position,
         error: &mut Option<String>,
         focus: &mut bool,
     ) -> Next {
-        let (title, action) = match handle {
-            None => ("Add device", "Add"),
-            Some(_) => ("Change address", "Save"),
+        let (title, action) = match existing {
+            false => ("Add device", "Add"),
+            true => ("Change address", "Save"),
         };
         dialog_title(ui, title);
         let label = ui.label("Name or IP address of the other device");
@@ -496,7 +543,7 @@ impl View {
             let text = RichText::new(error.as_str()).small().color(palette(ui).bad);
             ui.add(Label::new(text).wrap());
         }
-        if handle.is_none() {
+        if !existing {
             ui.add_space(6.);
             ui.label("Where is it?");
             ui.horizontal(|ui| {
