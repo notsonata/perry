@@ -6,6 +6,7 @@ use input_event::{
 
 use async_trait::async_trait;
 use perry_input_helper::protocol::InputEvent;
+use std::collections::HashMap;
 use std::ops::BitOrAssign;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -43,8 +44,8 @@ pub(crate) struct WindowsEmulation {
     retry_task: Option<AbortHandle>,
     /// shared with the tasks; see `held_input` for the refusal handling
     injector: Shared,
-    /// fractions of wheel units
-    wheel_carry: Carry,
+    /// fractions of wheel units, for each handle that scrolled
+    wheel_carry: HashMap<EmulationHandle, Carry>,
 }
 
 impl WindowsEmulation {
@@ -53,7 +54,7 @@ impl WindowsEmulation {
             repeat_task: None,
             retry_task: None,
             injector: Arc::new(Mutex::new(Injector::new(send_action))),
-            wheel_carry: Carry::default(),
+            wheel_carry: HashMap::new(),
         })
     }
 
@@ -108,7 +109,11 @@ impl Emulation for WindowsEmulation {
                     axis,
                     value,
                 } => {
-                    let value = self.wheel_carry.whole(axis, value * WHEEL_UNITS_PER_POINT);
+                    let value = self
+                        .wheel_carry
+                        .entry(handle)
+                        .or_default()
+                        .whole(axis, value * WHEEL_UNITS_PER_POINT);
                     if value != 0 {
                         self.submit(handle, Action::Scroll { axis, value });
                     }
@@ -156,6 +161,7 @@ impl Emulation for WindowsEmulation {
         if self.repeat_task.as_ref().is_some_and(|(h, _)| *h == handle) {
             self.kill_repeat_task();
         }
+        self.wheel_carry.remove(&handle);
         lock(&self.injector).release_handle(handle);
         self.ensure_retry_task();
     }

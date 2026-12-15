@@ -6,6 +6,9 @@
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) const WHEEL_UNITS_PER_POINT: f64 = 120. / 100.;
 
+/// More than the rounding errors of a few additions, and far less than a visible distance.
+const ROUNDING: f64 = 1e-9;
+
 /// Turns a stream of fractional amounts into whole ones without losing the rest, which matters
 /// for slow scrolling: there every event is worth a unit or less.
 #[derive(Debug, Default)]
@@ -27,8 +30,10 @@ impl Carry {
             *rest = 0.;
         }
         let total = *rest + amount;
-        *rest = total.fract();
-        total as i32
+        // 5 * 1.2 adds up to a little less than 6
+        let whole = (total + ROUNDING.copysign(total)).trunc();
+        *rest = total - whole;
+        whole as i32
     }
 }
 
@@ -43,6 +48,19 @@ mod tests {
         assert_eq!(steps, [0, 0, 0, 1, 0, 0, 0, 1]);
         let total: i32 = (0..100).map(|_| carry.whole(0, -1.25)).sum();
         assert_eq!(total, -125);
+    }
+
+    #[test]
+    fn rounding_errors_do_not_hold_back_a_unit() {
+        for sign in [1., -1.] {
+            let mut carry = Carry::default();
+            let total: i32 = (0..5)
+                .map(|_| carry.whole(0, sign * WHEEL_UNITS_PER_POINT))
+                .sum();
+            assert_eq!(total, 6 * sign as i32);
+            // and nothing is left that would be sent twice
+            assert_eq!(carry.whole(0, sign * 0.5), 0);
+        }
     }
 
     #[test]
