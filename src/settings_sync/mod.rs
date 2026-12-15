@@ -25,7 +25,8 @@
 //! request is only sent to peers that announced support on this connection. It is repeated
 //! until it is answered. The receiver applies each `id` once, and answers repetitions with
 //! the result it had. Of a run, nothing that is not above the newest request accepted from
-//! the device is accepted, because it was overtaken on another connection or applied before.
+//! the device is accepted, because it was overtaken on another connection or applied before. Nor
+//! is anything of a run that another one came after.
 //!
 //! An allowed device can control this computer anyway, so nobody is asked. The sender must
 //! be allowed at the moment the request arrives, and can change nothing but
@@ -171,8 +172,9 @@ struct Inner {
 struct Requests {
     /// the last ones, to answer repetitions
     recent: VecDeque<(Id, Progress)>,
-    /// The newest that was accepted of each of the last runs. Within a run, nothing that is
-    /// not above it is accepted any more, also if it is no longer in `recent`.
+    /// The newest that was accepted of each of the last runs, the current run last. Within
+    /// it, nothing that is not above it is accepted any more, also if it is no longer in
+    /// `recent`, and nothing at all of the runs before.
     newest: VecDeque<Id>,
 }
 
@@ -463,7 +465,9 @@ impl SettingsConnection {
         // overtaken on another connection, or applied before; only the order within a run is
         // known
         let newest = requests.newest.iter().position(|n| n.run == id.run);
-        if newest.is_some_and(|i| requests.newest[i].count >= id.count) {
+        // a run that another one came after is over
+        let is_over = newest.is_some_and(|i| i + 1 < requests.newest.len());
+        if is_over || newest.is_some_and(|i| requests.newest[i].count >= id.count) {
             log::debug!(
                 "refusing settings from {}: an older request",
                 short(fingerprint)

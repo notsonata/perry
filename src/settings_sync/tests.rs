@@ -598,18 +598,20 @@ async fn an_older_request_is_refused_within_a_run_and_a_new_run_is_not() {
         // a sender that has started since, or whose clock was set back
         assert_eq!(received(request_of(2, 1, 1.)).await, Some(1.));
         assert_eq!(received(request_of(2, 1, 1.)).await, None);
-        assert_eq!(received(request_of(1, 7, 7.)).await, Some(7.));
+        // what was still on its way from before is too late
+        assert_eq!(received(request_of(1, 7, 7.)).await, None);
         // one that is not remembered any more is not applied again either
         for count in 8..=30 {
-            assert!(received(request_of(1, count, 1.)).await.is_some());
+            assert!(received(request_of(2, count, 1.)).await.is_some());
         }
         for count in [2, 7, 13, 14] {
-            assert_eq!(received(request_of(1, count, 9.)).await, None);
+            assert_eq!(received(request_of(2, count, 9.)).await, None);
         }
-        assert_eq!(received(request_of(1, 31, 9.)).await, Some(9.));
+        assert_eq!(received(request_of(2, 31, 9.)).await, Some(9.));
         // nor after the sender has started again
         assert_eq!(received(request_of(3, 1, 2.)).await, Some(2.));
-        assert_eq!(received(request_of(1, 14, 9.)).await, None);
+        assert_eq!(received(request_of(2, 14, 9.)).await, None);
+        assert_eq!(received(request_of(2, 32, 9.)).await, None);
     })
     .await
 }
