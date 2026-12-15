@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16">
+  <title>Perry Windows tray icon: Span</title>
+  <mask id="gap"><rect width="16" height="16" fill="#fff"/>
+    <path d="M4.9 5.2L12.04 7.8L8.02 8.32L7.5 12.34Z" stroke="#000" stroke-width="2.4" stroke-linejoin="round"/></mask>
+  <g mask="url(#gap)" fill="none" stroke="#3B82F6" stroke-width="1.5">
+    <rect x="1.25" y="5.75" width="5.5" height="6.5" rx="1.75"/>
+    <rect x="9.25" y="3.25" width="5.5" height="9" rx="1.75"/>
+  </g>
+  <path d="M4.9 5.2L12.04 7.8L8.02 8.32L7.5 12.34Z" fill="#F59E0B" stroke="#F59E0B" stroke-width=".5" stroke-linejoin="round"/>
+</svg>

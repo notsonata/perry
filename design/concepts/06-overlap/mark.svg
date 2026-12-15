@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96">
+  <title>Perry mark: Overlap</title>
+  <defs>
+    <clipPath id="first"><rect x="6" y="6" width="58" height="58" rx="14"/></clipPath>
+  </defs>
+  <rect x="6" y="6" width="58" height="58" rx="14" fill="#6366F1"/>
+  <rect x="32" y="32" width="58" height="58" rx="14" fill="#FB7185"/>
+  <rect x="32" y="32" width="58" height="58" rx="14" fill="#2E1F6B" clip-path="url(#first)"/>
+  <path d="M38 38L60.6 46.2L47.8 47.8L46.2 60.6Z" fill="#fff" stroke="#fff" stroke-width="2" stroke-linejoin="round"/>
+</svg>

@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <title>Perry app icon: Flat foot</title>
+  <defs>
+    <linearGradient id="body" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2A6156"/>
+      <stop offset="1" stop-color="#1C4A42"/>
+    </linearGradient>
+    <filter id="shadow" x="-10%" y="-10%" width="120%" height="125%">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="14"/>
+      <feOffset dy="12"/>
+      <feComponentTransfer><feFuncA type="linear" slope=".3"/></feComponentTransfer>
+      <feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <clipPath id="sq"><rect x="100" y="100" width="824" height="824" rx="185"/></clipPath>
+    <linearGradient id="far" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#17403A"/>
+      <stop offset="1" stop-color="#0E2925"/>
+    </linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#body)" filter="url(#shadow)"/>
+  <rect x="512" y="100" width="412" height="824" fill="url(#far)" clip-path="url(#sq)"/>
+  <rect x="506" y="100" width="12" height="824" fill="#071613" fill-opacity=".7" clip-path="url(#sq)"/>
+  <clipPath id="al"><rect x="-999" y="-999" width="1505" height="2999"/></clipPath>
+  <clipPath id="ar"><rect x="518" y="-999" width="2999" height="2999"/></clipPath>
+  <g clip-path="url(#al)" fill="#F1F2E7" stroke="#F1F2E7"><path d="M460.37 741.91L264.87 403.3Q401.8 537.65 446.72 351.15Q504.55 534.06 631.77 390.49Q596.96 579.13 776.7 512.09Z" stroke-width="52.7" stroke-linejoin="round"/></g>
+  <g clip-path="url(#ar)" fill="#86C3AE" stroke="#86C3AE"><path d="M460.37 741.91L264.87 403.3Q401.8 537.65 446.72 351.15Q504.55 534.06 631.77 390.49Q596.96 579.13 776.7 512.09Z" stroke-width="52.7" stroke-linejoin="round"/></g>
+  <rect x="102" y="102" width="820" height="820" rx="183" fill="none" stroke="#fff" stroke-opacity=".14" stroke-width="4"/>
+</svg>

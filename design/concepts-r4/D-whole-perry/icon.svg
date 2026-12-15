@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <rect width="512" height="512" rx="116" fill="#78B4A0"/>
+  <clipPath id="b"><rect x="84" y="112" width="300" height="290" rx="116"/></clipPath>
+  <rect x="8" y="258" width="184" height="92" rx="46" fill="#54392D" transform="rotate(-26 100 304)"/>
+  <path d="M300 246 C366 240 424 242 458 254 C494 266 504 296 500 318 C496 348 462 362 424 364 C376 366 340 364 300 362Z" fill="#2F3640"/>
+  <path d="M352 322 C398 334 448 330 482 310" fill="none" stroke="#151A20" stroke-width="8" stroke-linecap="round"/>
+  <ellipse cx="464" cy="280" rx="8" ry="6" fill="#5B6676"/>
+  <rect x="84" y="112" width="300" height="290" rx="116" fill="#7A5544"/>
+  <ellipse cx="240" cy="410" rx="94" ry="58" fill="#F1E6D6" clip-path="url(#b)"/>
+  <rect x="140" y="382" width="82" height="40" rx="20" fill="#2F3640"/>
+  <rect x="258" y="382" width="82" height="40" rx="20" fill="#2F3640"/>
+  <ellipse cx="300" cy="324" rx="25" ry="19" fill="#E8937C" opacity=".65"/>
+  <circle cx="306" cy="224" r="38" fill="#1F2329"/>
+  <circle cx="293" cy="210" r="14" fill="#fff"/>
+  <circle cx="321" cy="240" r="6.5" fill="#fff" opacity=".8"/>
+</svg>

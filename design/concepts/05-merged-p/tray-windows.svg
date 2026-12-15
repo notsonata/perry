@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16">
+  <title>Perry Windows tray icon: Interlock</title>
+  <g fill="none" stroke-width="2.5">
+    <path d="M4.25 15V5.5a2.25 2.25 0 0 1 2.25-2.25H9.25" stroke="#14B8A6"/>
+    <path d="M12.25 4.75V7.5a2.25 2.25 0 0 1-2.25 2.25H7" stroke="#F59E0B"/>
+  </g>
+</svg>

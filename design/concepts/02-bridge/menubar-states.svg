@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 66 18" width="66" height="18">
+  <title>Perry menu bar states (idle, active, attention): Span</title>
+  <g id="idle">
+    <mask id="a"><rect width="18" height="18" fill="#fff"/><path d="M5.6 6L13.49 8.87L9.05 9.45L8.47 13.89Z" stroke="#000" stroke-width="2.4" stroke-linejoin="round"/></mask>
+    <g mask="url(#a)" fill="none" stroke="#000" stroke-width="1.5"><rect x="1.25" y="6.75" width="6.5" height="7.5" rx="2"/><rect x="10.25" y="3.75" width="6.5" height="10.5" rx="2"/></g>
+    <path d="M5.6 6L13.49 8.87L9.05 9.45L8.47 13.89Z" stroke="#000" stroke-width=".6" stroke-linejoin="round"/>
+  </g>
+  <g id="active" transform="translate(24 0)">
+    <mask id="b"><rect width="18" height="18" fill="#fff"/><path d="M5.6 6L13.49 8.87L9.05 9.45L8.47 13.89Z" stroke="#000" stroke-width="2.4" stroke-linejoin="round"/></mask>
+    <g mask="url(#b)" fill="none" stroke="#000" stroke-width="1.5"><rect x="1.25" y="6.75" width="6.5" height="7.5" rx="2"/><rect x="10.25" y="3.75" width="6.5" height="10.5" rx="2" fill="#000"/></g>
+    <path d="M5.6 6L13.49 8.87L9.05 9.45L8.47 13.89Z" stroke="#000" stroke-width=".6" stroke-linejoin="round"/>
+  </g>
+  <g id="attention" transform="translate(48 0)">
+    <mask id="badge"><rect width="18" height="18" fill="#fff"/><circle cx="14.25" cy="14.25" r="4.5" fill="#000"/></mask>
+    <g mask="url(#badge)"><mask id="c"><rect width="18" height="18" fill="#fff"/><path d="M5.6 6L13.49 8.87L9.05 9.45L8.47 13.89Z" stroke="#000" stroke-width="2.4" stroke-linejoin="round"/></mask>
+    <g mask="url(#c)" fill="none" stroke="#000" stroke-width="1.5"><rect x="1.25" y="6.75" width="6.5" height="7.5" rx="2"/><rect x="10.25" y="3.75" width="6.5" height="10.5" rx="2"/></g>
+    <path d="M5.6 6L13.49 8.87L9.05 9.45L8.47 13.89Z" stroke="#000" stroke-width=".6" stroke-linejoin="round"/></g>
+    <circle cx="14.25" cy="14.25" r="2.75"/>
+  </g>
+</svg>

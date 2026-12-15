@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <clipPath id="t"><rect width="512" height="512" rx="116"/></clipPath>
+  <rect width="512" height="512" rx="116" fill="#78B4A0"/>
+  <!-- Perry leans in over the screen edge, head tipped up a little -->
+  <g clip-path="url(#t)"><g transform="rotate(-5 120 300)">
+    <path d="M196 236 C290 230 372 232 424 246 C476 260 492 298 488 324 C484 360 444 378 392 380 C320 382 260 380 196 376Z" fill="#2F3640"/>
+    <path d="M272 326 C330 350 424 348 470 314" fill="none" stroke="#151A20" stroke-width="9" stroke-linecap="round"/>
+    <ellipse cx="444" cy="280" rx="9" ry="6.5" fill="#5B6676"/>
+    <rect x="-240" y="100" width="516" height="328" rx="126" fill="#7A5544"/>
+    <ellipse cx="180" cy="342" rx="30" ry="22" fill="#E8937C" opacity=".65"/>
+    <circle cx="188" cy="222" r="45" fill="#1F2329"/>
+    <circle cx="173" cy="206" r="16" fill="#fff"/>
+    <circle cx="206" cy="240" r="7.5" fill="#fff" opacity=".8"/>
+  </g></g>
+</svg>

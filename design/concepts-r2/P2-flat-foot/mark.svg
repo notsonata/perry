@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" width="96" height="96">
+  <title>Perry mark: Flat foot</title>
+  <path d="M27 8H46V88H27A19 19 0 0 1 8 69V27A19 19 0 0 1 27 8Z" fill="#1F4B44"/>
+  <path d="M50 8H69A19 19 0 0 1 88 27V69A19 19 0 0 1 69 88H50Z" fill="#12302B"/>
+  <clipPath id="ml"><rect x="-999" y="-999" width="1045" height="2999"/></clipPath>
+  <clipPath id="mr"><rect x="50" y="-999" width="2999" height="2999"/></clipPath>
+  <g clip-path="url(#ml)" fill="#EAEBDE" stroke="#EAEBDE"><path d="M41.93 75.52L18.93 35.68Q35.04 51.49 40.32 29.55Q47.12 51.07 62.09 34.17Q58 56.37 79.14 48.48Z" stroke-width="6.2" stroke-linejoin="round"/></g>
+  <g clip-path="url(#mr)" fill="#78B4A0" stroke="#78B4A0"><path d="M41.93 75.52L18.93 35.68Q35.04 51.49 40.32 29.55Q47.12 51.07 62.09 34.17Q58 56.37 79.14 48.48Z" stroke-width="6.2" stroke-linejoin="round"/></g>
+</svg>

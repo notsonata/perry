@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <title>Perry app icon: Platypus P</title>
+  <defs>
+    <linearGradient id="body" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#22524A"/>
+      <stop offset="1" stop-color="#163A34"/>
+    </linearGradient>
+    <filter id="shadow" x="-10%" y="-10%" width="120%" height="125%">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="14"/>
+      <feOffset dy="12"/>
+      <feComponentTransfer><feFuncA type="linear" slope=".3"/></feComponentTransfer>
+      <feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <clipPath id="sq"><rect x="100" y="100" width="824" height="824" rx="185"/></clipPath>
+
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#body)" filter="url(#shadow)"/>
+  <g transform="translate(208 181) scale(6.9)">
+  <path fill-rule="evenodd" d="M16 11H40A21 21 0 0 1 40 53H29V79A6 6 0 0 1 23 85H8A6 6 0 0 1 8 73H16ZM42 24.5A5.5 5.5 0 0 0 42 35.5A5.5 5.5 0 0 0 42 24.5Z" fill="#F1F2E7"/>
+  <path d="M65.17 38.5L80 44.5V50.5H58.27A26 26 0 0 0 65.17 38.5Z" fill="#86C3AE" stroke="#86C3AE" stroke-width="5" stroke-linejoin="round"/>
+  </g>
+  <rect x="102" y="102" width="820" height="820" rx="183" fill="none" stroke="#fff" stroke-opacity=".14" stroke-width="4"/>
+</svg>

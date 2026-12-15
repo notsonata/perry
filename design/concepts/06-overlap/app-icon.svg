@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <title>Perry app icon: Overlap</title>
+  <defs>
+    <linearGradient id="body" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1C2136"/>
+      <stop offset="1" stop-color="#0D101B"/>
+    </linearGradient>
+    <filter id="shadow" x="-10%" y="-10%" width="120%" height="125%">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="14"/>
+      <feOffset dy="12"/>
+      <feComponentTransfer><feFuncA type="linear" slope=".3"/></feComponentTransfer>
+      <feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <clipPath id="first"><rect x="6" y="6" width="58" height="58" rx="14"/></clipPath>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#body)" filter="url(#shadow)"/>
+  <g transform="translate(224 224) scale(6)">
+    <rect x="6" y="6" width="58" height="58" rx="14" fill="#6366F1"/>
+    <rect x="32" y="32" width="58" height="58" rx="14" fill="#FB7185"/>
+    <rect x="32" y="32" width="58" height="58" rx="14" fill="#241A5E" clip-path="url(#first)"/>
+    <path d="M38 38L60.6 46.2L47.8 47.8L46.2 60.6Z" fill="#fff" stroke="#fff" stroke-width="2" stroke-linejoin="round"/>
+  </g>
+  <rect x="102" y="102" width="820" height="820" rx="183" fill="none" stroke="#fff" stroke-opacity=".14" stroke-width="4"/>
+</svg>

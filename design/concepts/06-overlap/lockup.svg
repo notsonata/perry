@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 290 96" width="290" height="96">
+  <title>Perry lockup: Overlap</title>
+  <defs>
+    <clipPath id="first"><rect x="6" y="6" width="58" height="58" rx="14"/></clipPath>
+  </defs>
+  <rect x="6" y="6" width="58" height="58" rx="14" fill="#6366F1"/>
+  <rect x="32" y="32" width="58" height="58" rx="14" fill="#FB7185"/>
+  <rect x="32" y="32" width="58" height="58" rx="14" fill="#2E1F6B" clip-path="url(#first)"/>
+  <path d="M38 38L60.6 46.2L47.8 47.8L46.2 60.6Z" fill="#fff" stroke="#fff" stroke-width="2" stroke-linejoin="round"/>
+  <text x="114" y="68" font-family="SF Pro Display, Inter, Helvetica Neue, Arial, sans-serif" font-size="60" font-weight="600" letter-spacing="-1.5" fill="#1B1F27">Perry</text>
+</svg>

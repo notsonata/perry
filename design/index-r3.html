@@ -1,0 +1,142 @@
+<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Perry iconography, round 3</title>
+<style>
+.legend{font-size:13px;color:var(--muted-foreground,#666);margin:0 0 12px}
+.dir,.box{background:var(--card,#fff);border:1px solid var(--border,#ddd);border-radius:var(--radius,10px);padding:16px;margin:0 0 12px}
+.head{display:flex;align-items:baseline;gap:8px} .head b{font-size:16px}
+.num{font-family:var(--font-mono,monospace);color:var(--muted-foreground,#888)} .alias{font-size:12px;color:var(--muted-foreground,#888)}
+.tag{margin-left:auto;font-size:12px;padding:2px 8px;border-radius:999px;background:var(--secondary,#eee);color:var(--secondary-foreground,#333)}
+.pitch{margin:4px 0 12px;font-size:13px;color:var(--muted-foreground,#666)}
+.icons{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:8px;align-items:end}
+figure{margin:0;text-align:center;min-width:0} figure.wide{grid-column:span 2}
+figcaption{font-size:11px;color:var(--muted-foreground,#777);margin-top:4px}
+img.app{width:88px;height:88px;display:block;margin:0 auto} img.app.big{width:120px;height:120px}
+.tile{display:flex;align-items:center;justify-content:center;height:88px;background:#fff;border:1px solid #e5e5e5;border-radius:10px}
+img.mark{width:64px;height:64px;object-fit:contain} img.lockup{width:92%;height:56px;object-fit:contain}
+.bars{display:grid;grid-template-columns:minmax(0,1.4fr) auto minmax(0,1fr);gap:12px;margin-top:14px;align-items:start}
+.mbar,.tbar{display:flex;align-items:center;justify-content:flex-end;gap:10px;padding:0 10px;border-radius:6px;font:12px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;margin-bottom:4px}
+.mbar{height:24px} .tbar{height:32px;font-size:11px}
+.mbar.light{background:#ececec;color:#111} .mbar.dark{background:#1f1f1f;color:#eee}
+.tbar.light{background:#f3f3f3;color:#111} .tbar.dark{background:#202020;color:#eee}
+.mbar i,.tbar i{width:12px;height:12px;border-radius:3px;background:currentColor;opacity:.55;display:inline-block}
+img.inv{filter:invert(1)} .chev{opacity:.7}
+.zoomcol{text-align:center} .zoom{display:inline-block;background:#ececec;border-radius:6px;padding:6px 8px}
+.cap{font-size:11px;color:var(--muted-foreground,#777)}
+.swatches{display:flex;align-items:center;gap:4px;margin-top:10px} .sw{width:18px;height:18px;border-radius:4px;border:1px solid var(--border,#ddd)} .swatches .cap{margin-left:6px}
+.row3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+.mood{display:grid;grid-template-columns:200px minmax(0,1fr);gap:16px;align-items:center} .mood img{width:200px;height:200px;border-radius:10px}
+.box h3{margin:0 0 8px;font-size:15px} .box p{margin:0 0 6px;font-size:13px}
+.icons4{display:grid;grid-template-columns:1.25fr 1fr 1fr 1.6fr;gap:8px;align-items:end}
+.tile.big{height:140px} img.mascot{width:128px;height:128px;object-fit:contain}
+.icons4 img.app{width:104px;height:104px} .icons4 .tile{height:104px} .icons4 .tile.big{height:140px;overflow:hidden} .icons4 img.mark{width:80px;height:80px}
+.icons4 img.lockup{width:92%;height:60px;object-fit:contain}</style></head><body>
+<p class="legend">Round 3: an original, chunky geometric platypus. Ordered by how strong each is as a character. Vector drafts by two Fable designers (team A, team B); no renders this round.</p>
+<section class="dir">
+ <div class="head"><b>Puggle</b><span class="alias">Cocoa palette</span><span class="tag">Team B #2 · cutest</span></div>
+ <p class="pitch">A baby platypus (a “puggle”) peeking out of its egg. Menu bar: egg → hatched → cracked egg.</p>
+ <div class="icons4">
+  <figure><span class="tile big"><img class="mascot" src="concepts-r3/R3-E-puggle/mascot.svg"></span><figcaption>Mascot</figcaption></figure>
+  <figure><img class="app" src="concepts-r3/R3-E-puggle/app-icon.svg"><figcaption>App icon</figcaption></figure>
+  <figure><span class="tile"><img class="mark" src="concepts-r3/R3-E-puggle/mark.svg"></span><figcaption>Mark</figcaption></figure>
+  <figure><span class="tile"><img class="lockup" src="concepts-r3/R3-E-puggle/lockup.svg"></span><figcaption>Lockup</figcaption></figure>
+ </div>
+ <div class="bars">
+  <div><div class="mbar light"><img src="concepts-r3/R3-E-puggle/menubar-states.svg" width="66" height="18"><i></i><i></i><span>Wed 10 Dec 09:41</span></div>
+       <div class="mbar dark"><img class="inv" src="concepts-r3/R3-E-puggle/menubar-states.svg" width="66" height="18"><i></i><i></i><span>Wed 10 Dec 09:41</span></div>
+       <div class="cap">Menu bar at actual size · idle · active · attention</div></div>
+  <div class="zoomcol"><span class="zoom"><img src="concepts-r3/R3-E-puggle/menubar-states.svg" width="132" height="36"></span><div class="cap">2×</div></div>
+  <div><div class="tbar light"><span class="chev">⌃</span><img src="concepts-r3/R3-E-puggle/tray-windows.svg" width="16" height="16"><i></i><span>09:41</span></div>
+       <div class="tbar dark"><span class="chev">⌃</span><img src="concepts-r3/R3-E-puggle/tray-windows.svg" width="16" height="16"><i></i><span>09:41</span></div>
+       <div class="cap">Windows tray · 16 px</div></div>
+ </div>
+</section><section class="dir">
+ <div class="head"><b>Peekaboo</b><span class="alias">Cocoa palette</span><span class="tag">Team A #1</span></div>
+ <p class="pitch">Lives under the menu bar waterline: peeks when idle, dives while your input is on the other machine, pops up when it needs you.</p>
+ <div class="icons4">
+  <figure><span class="tile big"><img class="mascot" src="concepts-r3/R3-C-peekaboo/mascot.svg"></span><figcaption>Mascot</figcaption></figure>
+  <figure><img class="app" src="concepts-r3/R3-C-peekaboo/app-icon.svg"><figcaption>App icon</figcaption></figure>
+  <figure><span class="tile"><img class="mark" src="concepts-r3/R3-C-peekaboo/mark.svg"></span><figcaption>Mark</figcaption></figure>
+  <figure><span class="tile"><img class="lockup" src="concepts-r3/R3-C-peekaboo/lockup.svg"></span><figcaption>Lockup</figcaption></figure>
+ </div>
+ <div class="bars">
+  <div><div class="mbar light"><img src="concepts-r3/R3-C-peekaboo/menubar-states.svg" width="66" height="18"><i></i><i></i><span>Wed 10 Dec 09:41</span></div>
+       <div class="mbar dark"><img class="inv" src="concepts-r3/R3-C-peekaboo/menubar-states.svg" width="66" height="18"><i></i><i></i><span>Wed 10 Dec 09:41</span></div>
+       <div class="cap">Menu bar at actual size · idle · active · attention</div></div>
+  <div class="zoomcol"><span class="zoom"><img src="concepts-r3/R3-C-peekaboo/menubar-states.svg" width="132" height="36"></span><div class="cap">2×</div></div>
+  <div><div class="tbar light"><span class="chev">⌃</span><img src="concepts-r3/R3-C-peekaboo/tray-windows.svg" width="16" height="16"><i></i><span>09:41</span></div>
+       <div class="tbar dark"><span class="chev">⌃</span><img src="concepts-r3/R3-C-peekaboo/tray-windows.svg" width="16" height="16"><i></i><span>09:41</span></div>
+       <div class="cap">Windows tray · 16 px</div></div>
+ </div>
+</section><section class="dir">
+ <div class="head"><b>Artisan</b><span class="alias">Cocoa palette</span><span class="tag">Team B #1 · clearest at 18 px</span></div>
+ <p class="pitch">A chunky platypus on a glossy resin keycap. Menu bar: key outline idle, solid when pressed.</p>
+ <div class="icons4">
+  <figure><span class="tile big"><img class="mascot" src="concepts-r3/R3-D-artisan/mascot.svg"></span><figcaption>Mascot</figcaption></figure>
+  <figure><img class="app" src="concepts-r3/R3-D-artisan/app-icon.svg"><figcaption>App icon</figcaption></figure>
+  <figure><span class="tile"><img class="mark" src="concepts-r3/R3-D-artisan/mark.svg"></span><figcaption>Mark</figcaption></figure>
+  <figure><span class="tile"><img class="lockup" src="concepts-r3/R3-D-artisan/lockup.svg"></span><figcaption>Lockup</figcaption></figure>
+ </div>
+ <div class="bars">
+  <div><div class="mbar light"><img src="concepts-r3/R3-D-artisan/menubar-states.svg" width="66" height="18"><i></i><i></i><span>Wed 10 Dec 09:41</span></div>
+       <div class="mbar dark"><img class="inv" src="concepts-r3/R3-D-artisan/menubar-states.svg" width="66" height="18"><i></i><i></i><span>Wed 10 Dec 09:41</span></div>
+       <div class="cap">Menu bar at actual size · idle · active · attention</div></div>
+  <div class="zoomcol"><span class="zoom"><img src="concepts-r3/R3-D-artisan/menubar-states.svg" width="132" height="36"></span><div class="cap">2×</div></div>
+  <div><div class="tbar light"><span class="chev">⌃</span><img src="concepts-r3/R3-D-artisan/tray-windows.svg" width="16" height="16"><i></i><span>09:41</span></div>
+       <div class="tbar dark"><span class="chev">⌃</span><img src="concepts-r3/R3-D-artisan/tray-windows.svg" width="16" height="16"><i></i><span>09:41</span></div>
+       <div class="cap">Windows tray · 16 px</div></div>
+ </div>
+</section><section class="dir">
+ <div class="head"><b>Sixth sense</b><span class="alias">Pine palette</span><span class="tag">Team A #2</span></div>
+ <p class="pitch">Bill raised, sensing the other computer: platypuses really hunt by electroreception. Menu bar: 1 arc idle, 3 sending.</p>
+ <div class="icons4">
+  <figure><span class="tile big"><img class="mascot" src="concepts-r3/R3-B-sixth-sense/mascot.svg"></span><figcaption>Mascot</figcaption></figure>
+  <figure><img class="app" src="concepts-r3/R3-B-sixth-sense/app-icon.svg"><figcaption>App icon</figcaption></figure>
+  <figure><span class="tile"><img class="mark" src="concepts-r3/R3-B-sixth-sense/mark.svg"></span><figcaption>Mark</figcaption></figure>
+  <figure><span class="tile"><img class="lockup" src="concepts-r3/R3-B-sixth-sense/lockup.svg"></span><figcaption>Lockup</figcaption></figure>
+ </div>
+ <div class="bars">
+  <div><div class="mbar light"><img src="concepts-r3/R3-B-sixth-sense/menubar-states.svg" width="66" height="18"><i></i><i></i><span>Wed 10 Dec 09:41</span></div>
+       <div class="mbar dark"><img class="inv" src="concepts-r3/R3-B-sixth-sense/menubar-states.svg" width="66" height="18"><i></i><i></i><span>Wed 10 Dec 09:41</span></div>
+       <div class="cap">Menu bar at actual size · idle · active · attention</div></div>
+  <div class="zoomcol"><span class="zoom"><img src="concepts-r3/R3-B-sixth-sense/menubar-states.svg" width="132" height="36"></span><div class="cap">2×</div></div>
+  <div><div class="tbar light"><span class="chev">⌃</span><img src="concepts-r3/R3-B-sixth-sense/tray-windows.svg" width="16" height="16"><i></i><span>09:41</span></div>
+       <div class="tbar dark"><span class="chev">⌃</span><img src="concepts-r3/R3-B-sixth-sense/tray-windows.svg" width="16" height="16"><i></i><span>09:41</span></div>
+       <div class="cap">Windows tray · 16 px</div></div>
+ </div>
+</section><section class="dir">
+ <div class="head"><b>Assembly</b><span class="alias">Pine palette</span><span class="tag">Team B #3 · reads robot/turtle</span></div>
+ <p class="pitch">Built from peripherals: trackpad body, mouse bill, keycap feet. Pieces snap together when active.</p>
+ <div class="icons4">
+  <figure><span class="tile big"><img class="mascot" src="concepts-r3/R3-F-assembly/mascot.svg"></span><figcaption>Mascot</figcaption></figure>
+  <figure><img class="app" src="concepts-r3/R3-F-assembly/app-icon.svg"><figcaption>App icon</figcaption></figure>
+  <figure><span class="tile"><img class="mark" src="concepts-r3/R3-F-assembly/mark.svg"></span><figcaption>Mark</figcaption></figure>
+  <figure><span class="tile"><img class="lockup" src="concepts-r3/R3-F-assembly/lockup.svg"></span><figcaption>Lockup</figcaption></figure>
+ </div>
+ <div class="bars">
+  <div><div class="mbar light"><img src="concepts-r3/R3-F-assembly/menubar-states.svg" width="66" height="18"><i></i><i></i><span>Wed 10 Dec 09:41</span></div>
+       <div class="mbar dark"><img class="inv" src="concepts-r3/R3-F-assembly/menubar-states.svg" width="66" height="18"><i></i><i></i><span>Wed 10 Dec 09:41</span></div>
+       <div class="cap">Menu bar at actual size · idle · active · attention</div></div>
+  <div class="zoomcol"><span class="zoom"><img src="concepts-r3/R3-F-assembly/menubar-states.svg" width="132" height="36"></span><div class="cap">2×</div></div>
+  <div><div class="tbar light"><span class="chev">⌃</span><img src="concepts-r3/R3-F-assembly/tray-windows.svg" width="16" height="16"><i></i><span>09:41</span></div>
+       <div class="tbar dark"><span class="chev">⌃</span><img src="concepts-r3/R3-F-assembly/tray-windows.svg" width="16" height="16"><i></i><span>09:41</span></div>
+       <div class="cap">Windows tray · 16 px</div></div>
+ </div>
+</section><section class="dir">
+ <div class="head"><b>Topside</b><span class="alias">Cocoa palette</span><span class="tag">Team A #3 · weakest glyph</span></div>
+ <p class="pitch">From above, the platypus is the mouse: bill = buttons, tail = cable.</p>
+ <div class="icons4">
+  <figure><span class="tile big"><img class="mascot" src="concepts-r3/R3-A-topside/mascot.svg"></span><figcaption>Mascot</figcaption></figure>
+  <figure><img class="app" src="concepts-r3/R3-A-topside/app-icon.svg"><figcaption>App icon</figcaption></figure>
+  <figure><span class="tile"><img class="mark" src="concepts-r3/R3-A-topside/mark.svg"></span><figcaption>Mark</figcaption></figure>
+  <figure><span class="tile"><img class="lockup" src="concepts-r3/R3-A-topside/lockup.svg"></span><figcaption>Lockup</figcaption></figure>
+ </div>
+ <div class="bars">
+  <div><div class="mbar light"><img src="concepts-r3/R3-A-topside/menubar-states.svg" width="66" height="18"><i></i><i></i><span>Wed 10 Dec 09:41</span></div>
+       <div class="mbar dark"><img class="inv" src="concepts-r3/R3-A-topside/menubar-states.svg" width="66" height="18"><i></i><i></i><span>Wed 10 Dec 09:41</span></div>
+       <div class="cap">Menu bar at actual size · idle · active · attention</div></div>
+  <div class="zoomcol"><span class="zoom"><img src="concepts-r3/R3-A-topside/menubar-states.svg" width="132" height="36"></span><div class="cap">2×</div></div>
+  <div><div class="tbar light"><span class="chev">⌃</span><img src="concepts-r3/R3-A-topside/tray-windows.svg" width="16" height="16"><i></i><span>09:41</span></div>
+       <div class="tbar dark"><span class="chev">⌃</span><img src="concepts-r3/R3-A-topside/tray-windows.svg" width="16" height="16"><i></i><span>09:41</span></div>
+       <div class="cap">Windows tray · 16 px</div></div>
+ </div>
+</section>
+</body></html>

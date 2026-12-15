@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <title>Perry app icon: Bill pointer</title>
+  <defs>
+    <linearGradient id="body" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2A6156"/>
+      <stop offset="1" stop-color="#1C4A42"/>
+    </linearGradient>
+    <filter id="shadow" x="-10%" y="-10%" width="120%" height="125%">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="14"/>
+      <feOffset dy="12"/>
+      <feComponentTransfer><feFuncA type="linear" slope=".3"/></feComponentTransfer>
+      <feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <clipPath id="sq"><rect x="100" y="100" width="824" height="824" rx="185"/></clipPath>
+    <linearGradient id="far" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#17403A"/>
+      <stop offset="1" stop-color="#0E2925"/>
+    </linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#body)" filter="url(#shadow)"/>
+  <rect x="512" y="100" width="412" height="824" fill="url(#far)" clip-path="url(#sq)"/>
+  <rect x="506" y="100" width="12" height="824" fill="#071613" fill-opacity=".7" clip-path="url(#sq)"/>
+  <path d="M543.09 358.14A125.12 125.12 0 0 0 658.82 486.66L496.4 748.04L491.7 520.77L266.17 492.34Z" fill="#F1F2E7"/>
+  <path d="M559.21 350.33A125.12 125.12 0 0 0 668.27 471.45L723.15 383.13A54.74 54.74 0 0 0 652.78 304.98Z" fill="#86C3AE"/>
+  <rect x="102" y="102" width="820" height="820" rx="183" fill="none" stroke="#fff" stroke-opacity=".14" stroke-width="4"/>
+</svg>
