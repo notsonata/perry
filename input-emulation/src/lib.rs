@@ -10,6 +10,7 @@ pub use self::error::{EmulationCreationError, EmulationError, InputEmulationErro
 use self::transform::PeerTransform;
 pub use self::transform::{Modifier, PeerSettings};
 
+mod scroll;
 mod transform;
 
 #[cfg(any(windows, test))]
@@ -153,7 +154,7 @@ impl InputEmulation {
         let Some(peer) = self.peers.get_mut(&handle) else {
             return Ok(());
         };
-        // remap / invert, and drop repeated presses and unseen key releases
+        // remap, scale and invert, and drop repeated presses and unseen key releases
         if let Some(event) = peer.transform(event) {
             self.emulation.consume(event, handle).await?;
         }

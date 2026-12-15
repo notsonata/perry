@@ -80,13 +80,14 @@ Facts from the code that the phases build on. Re-check after each rebase.
 
 ## Config (TOML, receiver side)
 
-Extends the existing `config.toml`. Settled in Phase 1: receiver settings live in their own `[incoming]` table, not under `[[clients]]`. A sender is identified by its certificate fingerprint, while `[[clients]]` entries describe machines we connect *to* and are matched by address. `default` covers every sender without its own entry, so a two-machine setup never needs a fingerprint. Scroll speed was dropped from Phase 1.
+Extends the existing `config.toml`. Settled in Phase 1: receiver settings live in their own `[incoming]` table, not under `[[clients]]`. A sender is identified by its certificate fingerprint, while `[[clients]]` entries describe machines we connect *to* and are matched by address. `default` covers every sender without its own entry, so a two-machine setup never needs a fingerprint.
 
 ```toml
 [incoming.default]
 remap = { meta = "ctrl", ctrl = "meta" }   # sender's key = key produced here
 invert_scroll_vertical = false
 invert_scroll_horizontal = false
+scroll_speed = 1.0                         # factor, 0.1 to 10
 
 [incoming."<sender fingerprint>"]          # optional; replaces default for that sender
 remap = { meta = "ctrl" }

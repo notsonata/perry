@@ -10,6 +10,7 @@ use std::fmt::Display;
 use std::fs::{self, File};
 use std::io::Write;
 use std::net::IpAddr;
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use std::{collections::HashSet, io};
@@ -83,13 +84,34 @@ struct ConfigToml {
 const INCOMING_DEFAULT: &str = "default";
 
 /// `[incoming.default]` or `[incoming."<fingerprint>"]`
-#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 struct TomlIncomingPeer {
     /// modifier remap, e.g. `{ meta = "ctrl", ctrl = "meta" }`
     remap: Option<BTreeMap<ModifierName, ModifierName>>,
     invert_scroll_vertical: Option<bool>,
     invert_scroll_horizontal: Option<bool>,
+    /// factor for scroll distances
+    #[serde(default, deserialize_with = "deserialize_scroll_speed")]
+    scroll_speed: Option<f64>,
+}
+
+/// Limits for `scroll_speed`; a typo should not make scrolling unusable.
+const SCROLL_SPEED: RangeInclusive<f64> = 0.1..=10.0;
+
+fn deserialize_scroll_speed<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let speed = Option::<f64>::deserialize(deserializer)?;
+    match speed {
+        Some(speed) if !SCROLL_SPEED.contains(&speed) => Err(serde::de::Error::custom(format!(
+            "scroll_speed must be between {} and {}",
+            SCROLL_SPEED.start(),
+            SCROLL_SPEED.end()
+        ))),
+        speed => Ok(speed),
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -122,6 +144,7 @@ impl From<&TomlIncomingPeer> for PeerSettings {
             peer.invert_scroll_vertical.unwrap_or(false),
             peer.invert_scroll_horizontal.unwrap_or(false),
         )
+        .with_scroll_speed(peer.scroll_speed.unwrap_or(1.))
     }
 }
 
@@ -171,7 +194,7 @@ where
 }
 
 /// How input from each sending peer is transformed on this machine.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct IncomingConfig {
     /// for peers without an entry of their own
     default: PeerSettings,
@@ -711,7 +734,7 @@ impl Config {
             .unwrap_or(Vec::from_iter(DEFAULT_RELEASE_KEYS.iter().cloned()))
     }
 
-    /// per sending peer input transformation (remap, scroll inversion)
+    /// per sending peer input transformation (remap, scroll direction and speed)
     pub fn incoming(&self) -> IncomingConfig {
         self.config_toml
             .as_ref()
@@ -1032,6 +1055,26 @@ invert_scroll_horizontal = true
     }
 
     #[test]
+    fn scroll_speed_is_a_number_within_limits() {
+        for (text, speed) in [("1.5", 1.5), ("2", 2.), ("0.1", 0.1), ("10", 10.)] {
+            let text = format!("[incoming.default]\nscroll_speed = {text}\n");
+            // at startup and on reload
+            let reloaded =
+                toml_edit::de::from_document(text.parse::<DocumentMut>().unwrap()).unwrap();
+            for config in [parse(&text).unwrap(), reloaded] {
+                assert_eq!(
+                    incoming(&config).settings_for(FP_A),
+                    PeerSettings::default().with_scroll_speed(speed)
+                );
+            }
+        }
+        for bad in ["0", "-1", "0.05", "11", "nan", "inf", "\"fast\""] {
+            let err = parse(&format!("[incoming.default]\nscroll_speed = {bad}\n"));
+            assert!(err.is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn rejects_unknown_modifier_names() {
         for bad in [
             r#"remap = { hyper = "ctrl" }"#,
@@ -1097,6 +1140,7 @@ invert_scroll_horizontal = false
 
 [incoming."{FP_A}"]
 remap = {{ meta = "ctrl" }}
+scroll_speed = 1.5
 "#
         ))
         .unwrap();

@@ -1,7 +1,7 @@
 //! Receiver-side input transformation (Perry).
 //!
 //! Every connected peer gets a [`PeerTransform`]. It applies the peer's
-//! [`PeerSettings`] (modifier remap, scroll inversion) to incoming events
+//! [`PeerSettings`] (modifier remap, scroll direction and speed) to incoming events
 //! before they reach the emulation backend, and it records what was *actually
 //! emulated* (keys and mouse buttons) so everything can be released again when
 //! control leaves, the peer disconnects, or the settings change.
@@ -17,6 +17,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::{self, Display};
 
 use input_event::{Event, KeyboardEvent, PointerEvent, scancode::Linux};
+
+use crate::scroll::Carry;
 
 /// axis ids carried by [`PointerEvent::Axis`] / [`PointerEvent::AxisDiscrete120`]
 const AXIS_VERTICAL: u8 = 0;
@@ -99,13 +101,21 @@ enum Side {
 /// How events from one peer are transformed before they are emulated.
 ///
 /// The default changes nothing.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct PeerSettings {
     /// source modifier => emitted modifier; identity entries are dropped so
     /// that equal behavior compares equal
     remap: BTreeMap<Modifier, Modifier>,
     invert_scroll_vertical: bool,
     invert_scroll_horizontal: bool,
+    /// factor for scroll distances
+    scroll_speed: f64,
+}
+
+impl Default for PeerSettings {
+    fn default() -> Self {
+        Self::new([], false, false)
+    }
 }
 
 impl PeerSettings {
@@ -118,6 +128,14 @@ impl PeerSettings {
             remap: remap.into_iter().filter(|(from, to)| from != to).collect(),
             invert_scroll_vertical,
             invert_scroll_horizontal,
+            scroll_speed: 1.,
+        }
+    }
+
+    pub fn with_scroll_speed(self, scroll_speed: f64) -> Self {
+        Self {
+            scroll_speed,
+            ..self
         }
     }
 
@@ -157,11 +175,17 @@ impl PeerSettings {
         out
     }
 
-    fn invert_axis(&self, axis: u8) -> bool {
-        match axis {
+    /// what scroll distances on `axis` are multiplied with
+    fn scroll_factor(&self, axis: u8) -> f64 {
+        let invert = match axis {
             AXIS_VERTICAL => self.invert_scroll_vertical,
             AXIS_HORIZONTAL => self.invert_scroll_horizontal,
-            _ => false,
+            _ => return 1.,
+        };
+        if invert {
+            -self.scroll_speed
+        } else {
+            self.scroll_speed
         }
     }
 }
@@ -185,6 +209,8 @@ pub(crate) struct PeerTransform {
     flushed_keys: HashSet<u32>,
     /// same for mouse buttons
     flushed_buttons: BTreeSet<u32>,
+    /// fractions of wheel units
+    wheel_carry: Carry,
 }
 
 impl PeerTransform {
@@ -262,20 +288,13 @@ impl PeerTransform {
                 }
             }
             Event::Pointer(PointerEvent::Axis { time, axis, value }) => {
-                let value = if self.settings.invert_axis(axis) {
-                    -value
-                } else {
-                    value
-                };
+                let value = value * self.settings.scroll_factor(axis);
                 Some(Event::Pointer(PointerEvent::Axis { time, axis, value }))
             }
             Event::Pointer(PointerEvent::AxisDiscrete120 { axis, value }) => {
-                let value = if self.settings.invert_axis(axis) {
-                    value.saturating_neg()
-                } else {
-                    value
-                };
-                Some(Event::Pointer(PointerEvent::AxisDiscrete120 {
+                let value = f64::from(value) * self.settings.scroll_factor(axis);
+                let value = self.wheel_carry.whole(axis, value);
+                (value != 0).then_some(Event::Pointer(PointerEvent::AxisDiscrete120 {
                     axis,
                     value,
                 }))
@@ -662,8 +681,22 @@ mod tests {
     }
 
     #[test]
-    fn scroll_inversion_does_not_touch_other_pointer_events() {
-        let mut t = transform(PeerSettings::new([], true, true));
+    fn scroll_speed_scales_both_kinds_and_keeps_fractions() {
+        let mut t = transform(PeerSettings::new([], true, false).with_scroll_speed(1.5));
+        assert_eq!(t.transform(axis(0, 3.0)), Some(axis(0, -4.5)));
+        assert_eq!(t.transform(axis(1, 3.0)), Some(axis(1, 4.5)));
+        assert_eq!(t.transform(axis120(1, 120)), Some(axis120(1, 180)));
+
+        let mut slow = transform(PeerSettings::default().with_scroll_speed(0.5));
+        assert_eq!(slow.transform(axis120(0, 1)), None);
+        assert_eq!(slow.transform(axis120(0, 1)), Some(axis120(0, 1)));
+        assert!(!PeerSettings::default().with_scroll_speed(0.5).is_identity());
+        assert!(PeerSettings::default().with_scroll_speed(1.).is_identity());
+    }
+
+    #[test]
+    fn scroll_settings_do_not_touch_other_pointer_events() {
+        let mut t = transform(PeerSettings::new([], true, true).with_scroll_speed(2.));
         let motion = Event::Pointer(PointerEvent::Motion {
             time: 1,
             dx: 3.0,

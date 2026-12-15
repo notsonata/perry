@@ -24,6 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::{XBUTTON1, XBUTTON2};
 
 use super::{Emulation, EmulationHandle};
 use crate::held_input::{Action, Injector, Outcome, RETRY_INTERVAL, retry_pending_releases};
+use crate::scroll::{Carry, WHEEL_UNITS_PER_POINT};
 
 const DEFAULT_REPEAT_DELAY: Duration = Duration::from_millis(500);
 const DEFAULT_REPEAT_INTERVAL: Duration = Duration::from_millis(32);
@@ -42,6 +43,8 @@ pub(crate) struct WindowsEmulation {
     retry_task: Option<AbortHandle>,
     /// shared with the tasks; see `held_input` for the refusal handling
     injector: Shared,
+    /// fractions of wheel units
+    wheel_carry: Carry,
 }
 
 impl WindowsEmulation {
@@ -50,6 +53,7 @@ impl WindowsEmulation {
             repeat_task: None,
             retry_task: None,
             injector: Arc::new(Mutex::new(Injector::new(send_action))),
+            wheel_carry: Carry::default(),
         })
     }
 
@@ -104,13 +108,10 @@ impl Emulation for WindowsEmulation {
                     axis,
                     value,
                 } => {
-                    self.submit(
-                        handle,
-                        Action::Scroll {
-                            axis,
-                            value: value as i32,
-                        },
-                    );
+                    let value = self.wheel_carry.whole(axis, value * WHEEL_UNITS_PER_POINT);
+                    if value != 0 {
+                        self.submit(handle, Action::Scroll { axis, value });
+                    }
                 }
                 PointerEvent::AxisDiscrete120 { axis, value } => {
                     self.submit(handle, Action::Scroll { axis, value });

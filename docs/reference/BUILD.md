@@ -237,7 +237,7 @@ On each machine, use Perry's menu:
    **Copy this device's fingerprint** on the first machine, then allow it.
 3. Both machines must approve each other, so the first one asks as well. Perry sends nothing to a machine you have not approved.
 
-## Modifier remap and scroll direction
+## Modifier remap and scrolling
 
 Set these on the machine that **receives** the input. For Mac Cmd to act as Ctrl on the PC, edit the PC's `config.toml`:
 
@@ -246,6 +246,7 @@ Set these on the machine that **receives** the input. For Mac Cmd to act as Ctrl
 remap = { meta = "ctrl", ctrl = "meta" }    # sender's key = key pressed here
 invert_scroll_vertical = false
 invert_scroll_horizontal = false
+scroll_speed = 1.0                          # 0.1 to 10; 2.0 scrolls twice as far
 
 [incoming."aa:bb:...:99"]                   # optional: one sender, by certificate fingerprint
 remap = { meta = "ctrl" }                   # replaces default for that sender
@@ -254,9 +255,11 @@ remap = { meta = "ctrl" }                   # replaces default for that sender
 Names are `ctrl`, `shift`, `alt` and `meta` (Cmd or the Windows key); each covers the left and right key. Without
 `[incoming]`, nothing changes. Saving the file applies it at once and releases any keys being held.
 
+**Tuning trackpad scrolling on Windows:** at `scroll_speed = 1.0` a Mac trackpad scrolls a Chromium browser on the PC as far as on the Mac. Other apps turn the same wheel amount into different distances, so pick the value that suits the apps you use most: change it, save, scroll, repeat. If a browser also feels slow to react, its own smooth scrolling is animating every small step; in Chromium browsers it can be turned off under `chrome://flags/#smooth-scrolling`.
+
 ## Input helper for UAC prompts (Windows)
 
-**Not yet run on Windows.** Windows refuses input from normal apps on UAC prompts and in administrator windows. `perry-input-helper` is a small service that injects the mouse and key events Windows refused from Perry, and nothing else. It is optional; without it Perry works as before. Design and limits: [ADR 0002](../decisions/0002-windows-input-helper.md).
+Windows refuses input from normal apps on UAC prompts and in administrator windows. `perry-input-helper` is a small service that injects the mouse and key events Windows refused from Perry, and nothing else. It is optional; without it Perry works as before. Design and limits: [ADR 0002](../decisions/0002-windows-input-helper.md).
 
 **Security:** with the helper installed, the paired Mac and any program that can control Perry or runs under your Windows account can answer UAC prompts, and so get administrator rights. They cannot type a password they do not know. Don't install it on a PC you share with people you don't trust; the ADR has the details.
 
