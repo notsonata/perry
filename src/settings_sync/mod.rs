@@ -62,8 +62,8 @@ const REACH: Duration = Duration::from_secs(5);
 /// pings, twice a second. Once there is one, an answer may take this long in any case.
 const ANNOUNCE: Duration = Duration::from_millis(2500);
 const REPEAT: Duration = Duration::from_millis(200);
-/// How recently something must have come in on a connection that the peer opened for it to
-/// be known to be alive. The peer pings twice a second.
+/// How recently something must have come in on a connection for it to be known to be alive.
+/// Pings and their answers come twice a second.
 const ALIVE: Duration = Duration::from_secs(2);
 /// between attempts to connect
 const CONNECT: Duration = Duration::from_secs(1);
@@ -135,9 +135,9 @@ impl Connection {
         opened.is_some_and(|o| o.client == client && is_same_device(&o.device, device))
     }
 
-    /// An incoming connection of a peer that does not answer is not worth waiting for.
+    /// What a peer that has gone quiet did not say means nothing.
     fn is_alive(&self) -> bool {
-        self.is_outgoing() || self.heard.get().elapsed() < ALIVE
+        self.heard.get().elapsed() < ALIVE
     }
 }
 
@@ -171,9 +171,9 @@ struct Inner {
 struct Requests {
     /// the last ones, to answer repetitions
     recent: VecDeque<(Id, Progress)>,
-    /// The newest that was accepted. Within its run, nothing that is not above it is
-    /// accepted any more, also if it is no longer in `recent`.
-    newest: Option<Id>,
+    /// The newest that was accepted of each of the last runs. Within a run, nothing that is
+    /// not above it is accepted any more, also if it is no longer in `recent`.
+    newest: VecDeque<Id>,
 }
 
 impl SettingsSync {
@@ -462,17 +462,20 @@ impl SettingsConnection {
         }
         // overtaken on another connection, or applied before; only the order within a run is
         // known
-        if requests
-            .newest
-            .is_some_and(|n| n.run == id.run && n.count >= id.count)
-        {
+        let newest = requests.newest.iter().position(|n| n.run == id.run);
+        if newest.is_some_and(|i| requests.newest[i].count >= id.count) {
             log::debug!(
                 "refusing settings from {}: an older request",
                 short(fingerprint)
             );
             return reply(conn.clone(), id, false);
         }
-        requests.newest = Some(id);
+        if let Some(i) = newest {
+            requests.newest.remove(i);
+        } else if requests.newest.len() == REMEMBERED {
+            requests.newest.pop_front();
+        }
+        requests.newest.push_back(id);
         if requests.recent.len() == REMEMBERED {
             requests.recent.pop_front();
         }

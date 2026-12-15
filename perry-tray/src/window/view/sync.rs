@@ -83,6 +83,12 @@ impl SyncDialog {
             self.devices
                 .push(known.unwrap_or_else(|| Choice::new(handle, device)));
         }
+        // nobody will ask for these any more
+        for gone in old {
+            if let Some((request, _)) = gone.request {
+                model.forget_sync(request, gone.target.handle);
+            }
+        }
         let active: BTreeMap<_, _> = devices(model).map(|(h, d)| (h, d.state.active)).collect();
         for choice in &mut self.devices {
             let Some(&active) = active.get(&choice.target.handle) else {

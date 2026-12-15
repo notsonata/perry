@@ -250,7 +250,8 @@ impl WindowsEmulation {
             1 => [value, 0.],
             _ => return false,
         };
-        if lock(&self.injector).any_key_held(&Modifier::all_keys()) || modifier_down_on_this_pc() {
+        // the PC's own keyboard is asked by `touchpad`
+        if lock(&self.injector).any_key_held(&Modifier::all_keys()) {
             return false;
         }
         self.touchpad
@@ -310,7 +311,7 @@ impl Drop for WindowsEmulation {
 
 /// Is Ctrl, Shift, Alt or Windows down on this PC, whoever pressed it? Perry's own presses are
 /// in the injector, but the PC's keyboard is not.
-fn modifier_down_on_this_pc() -> bool {
+pub(crate) fn modifier_down_on_this_pc() -> bool {
     [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN]
         .into_iter()
         // SAFETY: reads the state of a key, no pointers.

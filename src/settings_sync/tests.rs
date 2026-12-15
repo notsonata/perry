@@ -607,6 +607,9 @@ async fn an_older_request_is_refused_within_a_run_and_a_new_run_is_not() {
             assert_eq!(received(request_of(1, count, 9.)).await, None);
         }
         assert_eq!(received(request_of(1, 31, 9.)).await, Some(9.));
+        // nor after the sender has started again
+        assert_eq!(received(request_of(3, 1, 2.)).await, Some(2.));
+        assert_eq!(received(request_of(1, 14, 9.)).await, None);
     })
     .await
 }

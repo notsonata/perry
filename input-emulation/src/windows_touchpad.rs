@@ -24,7 +24,7 @@ use crate::touch_scroll::{
     InjectError, InjectFailure, Looked, Surface, TouchScroll, Unavailable, Wake, inject_in_order,
 };
 use crate::touchpad::{Frame, Settings, SettingsWatcher};
-use crate::windows::Wheel;
+use crate::windows::{Wheel, modifier_down_on_this_pc};
 
 /// After a device could not be created, it is not tried again for this long.
 const CREATE_RETRY: Duration = Duration::from_secs(60);
@@ -300,9 +300,10 @@ fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
 
 impl Surface for Native {
     fn ready(&mut self, now: Instant, touching: bool) -> Option<bool> {
-        // Off if the user turned scrolling with the touchpad off, or if a window that takes no
-        // direct input is in front. It would ignore the touch without an error.
-        if !self.is_usable(now) || self.diverted(now, touching) {
+        // Off if the user turned scrolling with the touchpad off, while a modifier is held
+        // (also for what is still to be played out), or if a window that takes no direct
+        // input is in front. It would ignore the touch without an error.
+        if !self.is_usable(now) || modifier_down_on_this_pc() || self.diverted(now, touching) {
             return None;
         }
         self.ensure_device(now)
