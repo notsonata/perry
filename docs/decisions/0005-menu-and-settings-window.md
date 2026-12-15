@@ -1,0 +1,27 @@
+# ADR 0005: Menu and settings window
+
+- **Status:** Accepted (2026-12-15).
+- **Context:** The user asked for a menu bar / taskbar UI that is the same on macOS and Windows, with start, stop, restart, settings and logs. [ADR 0001](0001-app-shell.md) planned "a simple dropdown, and a bigger UI if needed" and reserved a separate `eframe` process for the latter.
+
+## Decision
+
+1. **The dropdown is for daily use** and is built from the same model on both systems:
+   - one status line ("Perry is running", "… is stopped", what is wrong) and one for the connection;
+   - only when needed: the last problem, missing permissions, new devices waiting for approval;
+   - one on/off item per device, and "Share clipboard text";
+   - Start or Stop, Restart;
+   - "Settings…", "Logs…", "Quit Perry".
+
+   Everything set once (positions, fingerprint, launch at login, UAC prompts, the config file) moves to the window.
+2. **The window is the same binary in its own process** (`perry --window`), started by the app and built with `eframe`. A crash or a driver problem there cannot take down the menu or the input, its memory is only used while it is open, and the two event loops stay apart.
+3. **Pages:** Devices, Mouse & keyboard, General, Logs. The service's status with Start, Stop and Restart is visible on all of them.
+4. **Two connections.** Devices and input settings go over `lan-mouse-ipc` directly to the service, like the app's own requests. What only the app knows or may do (the service process, permissions, launch at login, the UAC helper, log files) goes over the window's stdin and stdout, one JSON value per line (`perry-tray/src/control.rs`). No new port or socket.
+5. **The service owns the input settings.** `SetIncoming` changes `[incoming.default]`, applies it at once and saves it. A device with a section of its own in the config file keeps it; the window only edits the default.
+6. **Stopped means stopped.** If the user stops the service, it stays stopped, also after Perry is started again. A service that Perry did not start can be used but not stopped or restarted.
+7. **Logs:** the service and the app write to one file each, which are rotated. "Detailed logs" raises the service's level to `debug`. Keys and clipboard content are not logged at any level Perry sets.
+
+## Consequences
+
+- `perry` grows by the GUI toolkit, also for those who never open the window. The menu's process does not initialise it.
+- Changing settings in the window rewrites `config.toml` without its comments, as approving a device always did.
+- The window needs the same build as the app that starts it, which being the same file ensures.

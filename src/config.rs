@@ -20,7 +20,7 @@ use toml_edit::{self, DocumentMut};
 
 use input_emulation::{Modifier, PeerSettings};
 use lan_mouse_cli::CliArgs;
-use lan_mouse_ipc::{DEFAULT_PORT, Position};
+use lan_mouse_ipc::{DEFAULT_PORT, IncomingSettings, ModifierKey, Position};
 
 use input_event::scancode::{
     self,
@@ -153,6 +153,85 @@ impl From<ModifierName> for Modifier {
             ModifierName::Alt => Modifier::Alt,
             ModifierName::Meta => Modifier::Meta,
         }
+    }
+}
+
+impl From<ModifierName> for ModifierKey {
+    fn from(name: ModifierName) -> Self {
+        match name {
+            ModifierName::Ctrl => ModifierKey::Ctrl,
+            ModifierName::Shift => ModifierKey::Shift,
+            ModifierName::Alt => ModifierKey::Alt,
+            ModifierName::Meta => ModifierKey::Meta,
+        }
+    }
+}
+
+impl From<ModifierKey> for ModifierName {
+    fn from(key: ModifierKey) -> Self {
+        match key {
+            ModifierKey::Ctrl => ModifierName::Ctrl,
+            ModifierKey::Shift => ModifierName::Shift,
+            ModifierKey::Alt => ModifierName::Alt,
+            ModifierKey::Meta => ModifierName::Meta,
+        }
+    }
+}
+
+impl From<&TomlIncomingPeer> for IncomingSettings {
+    fn from(peer: &TomlIncomingPeer) -> Self {
+        let default = Self::default();
+        Self {
+            remap: peer
+                .remap
+                .iter()
+                .flatten()
+                .map(|(from, to)| ((*from).into(), (*to).into()))
+                .collect(),
+            invert_scroll_vertical: peer.invert_scroll_vertical.unwrap_or(false),
+            invert_scroll_horizontal: peer.invert_scroll_horizontal.unwrap_or(false),
+            scroll_speed: peer.scroll_speed.unwrap_or(default.scroll_speed),
+            pointer_speed: peer.pointer_speed.unwrap_or(default.pointer_speed),
+            touchpad_scroll: peer.touchpad_scroll.unwrap_or(default.touchpad_scroll),
+        }
+    }
+}
+
+impl TryFrom<IncomingSettings> for TomlIncomingPeer {
+    type Error = String;
+
+    /// Settings at their default are left out.
+    fn try_from(settings: IncomingSettings) -> Result<Self, String> {
+        for (name, speed) in [
+            ("scroll_speed", settings.scroll_speed),
+            ("pointer_speed", settings.pointer_speed),
+        ] {
+            if !SPEED_FACTOR.contains(&speed) {
+                return Err(format!(
+                    "{name} must be between {} and {}",
+                    SPEED_FACTOR.start(),
+                    SPEED_FACTOR.end()
+                ));
+            }
+        }
+        let default = IncomingSettings::default();
+        let remap = settings
+            .remap
+            .into_iter()
+            .filter(|(from, to)| from != to)
+            .map(|(from, to)| (from.into(), to.into()))
+            .collect::<BTreeMap<_, _>>();
+        Ok(Self {
+            remap: (!remap.is_empty()).then_some(remap),
+            invert_scroll_vertical: settings.invert_scroll_vertical.then_some(true),
+            invert_scroll_horizontal: settings.invert_scroll_horizontal.then_some(true),
+            scroll_speed: (settings.scroll_speed != default.scroll_speed)
+                .then_some(settings.scroll_speed),
+            pointer_speed: (settings.pointer_speed != default.pointer_speed)
+                .then_some(settings.pointer_speed),
+            touchpad_scroll: (settings.touchpad_scroll != default.touchpad_scroll)
+                .then_some(settings.touchpad_scroll),
+        })
     }
 }
 
@@ -767,6 +846,25 @@ impl Config {
             .unwrap_or_default()
     }
 
+    /// `[incoming.default]`, for devices without an entry of their own
+    pub fn incoming_default(&self) -> IncomingSettings {
+        self.config_toml
+            .as_ref()
+            .and_then(|c| c.incoming.as_ref()?.get(INCOMING_DEFAULT))
+            .map(IncomingSettings::from)
+            .unwrap_or_default()
+    }
+
+    pub fn set_incoming_default(&mut self, settings: IncomingSettings) -> Result<(), String> {
+        let peer = TomlIncomingPeer::try_from(settings)?;
+        self.config_toml
+            .get_or_insert_with(Default::default)
+            .incoming
+            .get_or_insert_with(Default::default)
+            .insert(INCOMING_DEFAULT.to_owned(), peer);
+        Ok(())
+    }
+
     /// whether clipboard text is shared with authorized peers
     pub fn clipboard(&self) -> bool {
         self.config_toml
@@ -783,10 +881,10 @@ impl Config {
 
     /// set configured clients
     pub fn set_clients(&mut self, clients: Vec<ConfigClient>) {
-        if clients.is_empty() {
-            return;
-        }
         if self.config_toml.is_none() {
+            if clients.is_empty() {
+                return;
+            }
             self.config_toml = Some(Default::default());
         }
         self.config_toml.as_mut().expect("config").clients =
@@ -901,7 +999,14 @@ mod tests {
 
     /// a config watching `<dir>/config.toml`, which starts out as `port = 1000`
     fn watched_config(dir: &TempDir) -> Config {
-        fs::write(dir.path("config.toml"), "port = 1000\n").unwrap();
+        let config = config_with(dir, "port = 1000\n");
+        assert_eq!(config.port(), 1000);
+        config
+    }
+
+    /// a config read from `<dir>/config.toml`, which starts out as `text`
+    fn config_with(dir: &TempDir, text: &str) -> Config {
+        fs::write(dir.path("config.toml"), text).unwrap();
         let args = Args::parse_from([
             "perry-test",
             "--config",
@@ -909,9 +1014,7 @@ mod tests {
             "--cert-path",
             dir.path("cert.pem").to_str().unwrap(),
         ]);
-        let config = Config::from_args(args).unwrap();
-        assert_eq!(config.port(), 1000);
-        config
+        Config::from_args(args).unwrap()
     }
 
     const SEEN: Duration = Duration::from_secs(10);
@@ -1285,6 +1388,65 @@ pointer_speed = 0.8
             let reloaded = toml_edit::de::from_document::<ConfigToml>(doc).unwrap();
             assert_eq!(reloaded, original, "{text}");
         }
+    }
+
+    #[test]
+    fn incoming_settings_make_the_round_trip() {
+        let dir = TempDir::new("incoming");
+        let text = format!(
+            "[incoming.default]\nremap = {{ meta = \"ctrl\" }}\n[incoming.\"{FP_A}\"]\nscroll_speed = 2.0\n"
+        );
+        let mut config = config_with(&dir, &text);
+        let mut settings = config.incoming_default();
+        assert_eq!(
+            settings.remap,
+            [(ModifierKey::Meta, ModifierKey::Ctrl)].into()
+        );
+        assert!(settings.touchpad_scroll && settings.pointer_speed == 1.);
+
+        settings.remap = [
+            (ModifierKey::Meta, ModifierKey::Ctrl),
+            (ModifierKey::Ctrl, ModifierKey::Meta),
+            (ModifierKey::Alt, ModifierKey::Alt),
+        ]
+        .into();
+        settings.pointer_speed = 1.5;
+        settings.touchpad_scroll = false;
+        config.set_incoming_default(settings.clone()).unwrap();
+        settings.remap.remove(&ModifierKey::Alt);
+        assert_eq!(config.incoming_default(), settings);
+        let expected = PeerSettings::new(
+            [
+                (Modifier::Meta, Modifier::Ctrl),
+                (Modifier::Ctrl, Modifier::Meta),
+            ],
+            false,
+            false,
+        )
+        .with_pointer_speed(1.5)
+        .with_touchpad_scroll(false);
+        assert_eq!(config.incoming().settings_for(FP_B), expected);
+        // a device with settings of its own keeps them
+        let own = PeerSettings::default().with_scroll_speed(2.);
+        assert_eq!(config.incoming().settings_for(FP_A), own);
+
+        for bad in [0., 11., f64::NAN] {
+            let settings = IncomingSettings {
+                scroll_speed: bad,
+                ..Default::default()
+            };
+            assert!(config.set_incoming_default(settings).is_err());
+        }
+        assert_eq!(config.incoming_default(), settings);
+    }
+
+    #[test]
+    fn removing_the_last_device_is_kept() {
+        let dir = TempDir::new("last-device");
+        let mut config = config_with(&dir, "[[clients]]\nposition = \"top\"\n");
+        assert_eq!(config.clients().len(), 1);
+        config.set_clients(vec![]);
+        assert!(config.clients().is_empty());
     }
 
     #[test]

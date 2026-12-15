@@ -2,6 +2,7 @@
 //! data and can be tested without a UI.
 
 pub mod backoff;
+pub mod control;
 pub mod icon;
 pub mod menu;
 pub mod orphan;

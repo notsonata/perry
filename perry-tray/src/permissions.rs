@@ -4,7 +4,7 @@
 /// What Perry.app is allowed to do. The daemon it spawns is covered by the same
 /// grants. Without them it cannot work, but it may still report "Enabled"
 /// (it falls back to a dummy emulation backend).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Permissions {
     /// needed for both capture and emulation
     pub accessibility: bool,

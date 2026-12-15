@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     env::VarError,
     fmt::Display,
     io,
@@ -230,9 +230,48 @@ pub enum FrontendEvent {
     ConnectionAttempt { fingerprint: String },
     /// whether clipboard text is shared with the peers
     ClipboardStatus(ClipboardStatus),
+    /// how input from devices without settings of their own is treated here
+    Incoming(IncomingSettings),
 }
 
-#[derive(Debug, Eq, PartialEq, Clone, Serialize, Deserialize)]
+/// How input from other devices is treated on this computer: `[incoming.default]`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct IncomingSettings {
+    /// the sender's modifier => the one pressed here; those not listed stay as they are
+    pub remap: BTreeMap<ModifierKey, ModifierKey>,
+    pub invert_scroll_vertical: bool,
+    pub invert_scroll_horizontal: bool,
+    /// 0.1 to 10
+    pub scroll_speed: f64,
+    /// 0.1 to 10
+    pub pointer_speed: f64,
+    /// scroll like a touchpad where the system supports it (Windows 11)
+    pub touchpad_scroll: bool,
+}
+
+impl Default for IncomingSettings {
+    fn default() -> Self {
+        Self {
+            remap: BTreeMap::new(),
+            invert_scroll_vertical: false,
+            invert_scroll_horizontal: false,
+            scroll_speed: 1.,
+            pointer_speed: 1.,
+            touchpad_scroll: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+pub enum ModifierKey {
+    Ctrl,
+    Shift,
+    Alt,
+    /// Command or the Windows key
+    Meta,
+}
+
+#[derive(Debug, PartialEq, Clone, Serialize, Deserialize)]
 pub enum FrontendRequest {
     /// activate/deactivate client
     Activate(ClientHandle, bool),
@@ -272,6 +311,8 @@ pub enum FrontendRequest {
     SaveConfiguration,
     /// share clipboard text with the peers, or stop doing so
     ShareClipboard(bool),
+    /// change `[incoming.default]`; values out of range are refused with an `Error`
+    SetIncoming(IncomingSettings),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]

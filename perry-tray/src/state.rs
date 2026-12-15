@@ -194,6 +194,8 @@ impl State {
             FrontendEvent::EmulationStatus(status) => self.emulation = Some(status),
             FrontendEvent::Controlling(controlling) => self.controlling = controlling,
             FrontendEvent::ClipboardStatus(status) => self.clipboard = Some(status),
+            // for the settings window
+            FrontendEvent::Incoming(_) => {}
             FrontendEvent::PublicKeyFingerprint(fp) => self.fingerprint = Some(fp),
             // the peer keeps retrying, so the same fingerprint arrives repeatedly
             FrontendEvent::ConnectionAttempt { fingerprint } => {

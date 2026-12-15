@@ -259,6 +259,16 @@ impl Service {
                 self.clipboard.set_enabled(enabled);
                 self.save_config();
             }
+            FrontendRequest::SetIncoming(settings) => {
+                match self.config.set_incoming_default(settings) {
+                    Ok(()) => {
+                        self.emulation.set_incoming(self.config.incoming());
+                        self.save_config();
+                    }
+                    Err(e) => self.notify_frontend(FrontendEvent::Error(e)),
+                }
+                self.notify_incoming();
+            }
         }
     }
 
@@ -446,6 +456,7 @@ impl Service {
         self.notify_frontend(FrontendEvent::CaptureStatus(self.capture_status));
         self.notify_controlling();
         self.notify_clipboard();
+        self.notify_incoming();
         self.notify_frontend(FrontendEvent::PortChanged(self.port, None));
         self.notify_frontend(FrontendEvent::PublicKeyFingerprint(
             self.public_key_fingerprint.clone(),
@@ -514,6 +525,10 @@ impl Service {
 
     fn notify_controlling(&mut self) {
         self.notify_frontend(FrontendEvent::Controlling(self.controlling.is_some()));
+    }
+
+    fn notify_incoming(&mut self) {
+        self.notify_frontend(FrontendEvent::Incoming(self.config.incoming_default()));
     }
 
     fn notify_clipboard(&mut self) {

@@ -3048,6 +3048,8 @@ dependencies = [
  "objc2-service-management",
  "pollster",
  "rfd",
+ "serde",
+ "serde_json",
  "signal-hook",
  "tao",
  "tray-icon",
