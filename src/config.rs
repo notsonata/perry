@@ -1074,27 +1074,34 @@ fn write_file(path: &Path, text: &str) -> io::Result<()> {
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
         _ => {}
     }
-    let name = target.file_name().unwrap_or_default().to_string_lossy();
-    let temp = target.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
-    let write = || {
+    let temp = temp_path(&target);
+    let prepare = || {
         let mut f = File::create(&temp)?;
         f.write_all(text.as_bytes())?;
         if let Ok(old) = fs::metadata(&target) {
             f.set_permissions(old.permissions())?;
         }
-        f.sync_all()?;
-        drop(f);
-        fs::rename(&temp, &target)
+        f.sync_all()
     };
-    write().or_else(|e| {
+    if let Err(e) = prepare() {
+        // say the disk is full: the old file stays as it is
+        let _ = fs::remove_file(&temp);
+        return Err(e);
+    }
+    fs::rename(&temp, &target).or_else(|e| {
         let _ = fs::remove_file(&temp);
         // Windows does not replace a file that another program has open, but often lets
-        // others write to it
+        // others write to it. Not in one step, but there was just room for the text.
         log::info!("cannot replace the config file, writing to it: {e}");
         let mut f = File::create(&target)?;
         f.write_all(text.as_bytes())?;
         f.sync_all()
     })
+}
+
+fn temp_path(target: &Path) -> PathBuf {
+    let name = target.file_name().unwrap_or_default().to_string_lossy();
+    target.with_file_name(format!(".{name}.{}.tmp", std::process::id()))
 }
 
 #[cfg(test)]
@@ -1327,6 +1334,17 @@ mod tests {
             assert_eq!(config.write_back().unwrap(), None);
             assert_eq!(config.problem(), None);
         }
+    }
+
+    #[tokio::test]
+    async fn a_save_that_fails_leaves_the_old_file() {
+        let dir = TempDir::new("failing");
+        let mut config = watched_config(&dir);
+        // in place of a full disk
+        fs::create_dir(temp_path(&dir.path("config.toml"))).unwrap();
+        config.set_clipboard(false);
+        assert!(config.write_back().is_err());
+        assert_eq!(fs::read(dir.path("config.toml")).unwrap(), b"port = 1000\n");
     }
 
     #[tokio::test]
