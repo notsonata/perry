@@ -1,9 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16">
-  <title>Perry Windows tray icon: Flat foot</title>
-  <path d="M4.5 1H7.5V15H4.5A3.5 3.5 0 0 1 1 11.5V4.5A3.5 3.5 0 0 1 4.5 1Z" fill="#2B6B5E"/>
-  <path d="M8.5 1H11.5A3.5 3.5 0 0 1 15 4.5V11.5A3.5 3.5 0 0 1 11.5 15H8.5Z" fill="#1D4F45"/>
-  <clipPath id="tl"><rect width="7.5" height="16"/></clipPath>
-  <clipPath id="tr"><rect x="8.5" width="7.5" height="16"/></clipPath>
-  <g clip-path="url(#tl)" fill="#F4F5EC" stroke="#F4F5EC"><path d="M6.52 13.23L1.87 4.49Q6.16 10.67 8.57 3.55Q7.88 11.04 14.31 7.14Z" stroke-width="1.2" stroke-linejoin="round"/></g>
-  <g clip-path="url(#tr)" fill="#9AD8C2" stroke="#9AD8C2"><path d="M6.52 13.23L1.87 4.49Q6.16 10.67 8.57 3.55Q7.88 11.04 14.31 7.14Z" stroke-width="1.2" stroke-linejoin="round"/></g>
-</svg>

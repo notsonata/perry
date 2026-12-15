@@ -1,8 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 290 96" width="290" height="96">
-  <title>Perry lockup: Interlock</title>
-  <g fill="none" stroke-width="15">
-    <path d="M27 86V30a12 12 0 0 1 12-12H58" stroke="#0FA596"/>
-    <path d="M73 26V45a13 13 0 0 1-13 13H40" stroke="#F59E0B"/>
-  </g>
-  <text x="114" y="68" font-family="SF Pro Display, Inter, Helvetica Neue, Arial, sans-serif" font-size="60" font-weight="600" letter-spacing="-1.5" fill="#1B1F27">Perry</text>
-</svg>

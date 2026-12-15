@@ -1,6 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16">
-  <title>Perry Windows tray icon: Seam</title>
-  <path d="M4.5 1H7.4V15H4.5A3.5 3.5 0 0 1 1 11.5V4.5A3.5 3.5 0 0 1 4.5 1Z" fill="#6366F1"/>
-  <path d="M8.6 1H11.5A3.5 3.5 0 0 1 15 4.5V11.5A3.5 3.5 0 0 1 11.5 15H8.6Z" fill="#3F3BB8"/>
-  <path d="M3.7 3.7L12.53 6.91L7.56 7.56L6.91 12.53Z" fill="#fff"/>
-</svg>

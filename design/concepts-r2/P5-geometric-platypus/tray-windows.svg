@@ -1,6 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16">
-  <title>Perry Windows tray icon: Geometric platypus</title>
-  <path d="M4.5 1H7.5V15H4.5A3.5 3.5 0 0 1 1 11.5V4.5A3.5 3.5 0 0 1 4.5 1Z" fill="#2B6B5E"/>
-  <path d="M8.5 1H11.5A3.5 3.5 0 0 1 15 4.5V11.5A3.5 3.5 0 0 1 11.5 15H8.5Z" fill="#1D4F45"/>
-  <g transform="translate(.2 -.6) scale(.86)"><path d="M4.4 9A4.6 3.1 0 0 1 13.6 9A4.6 3.1 0 0 1 4.4 9ZM2.6 7.3H6V10.7H2.6A1.7 1.7 0 0 1 2.6 7.3ZM12 8.8H15.7A1.3 1.3 0 0 1 15.7 11.4H12ZM5.8 10.5H8.2V12.4A.8 .8 0 0 1 7.4 13.2H6.6A.8 .8 0 0 1 5.8 12.4ZM10 10.5H12.4V12.4A.8 .8 0 0 1 11.6 13.2H10.8A.8 .8 0 0 1 10 12.4Z" fill="#F4F5EC"/></g>
-</svg>

@@ -1,8 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 290 96" width="290" height="96">
-  <title>Perry lockup: Seam</title>
-  <path d="M27 8H46V88H27A19 19 0 0 1 8 69V27A19 19 0 0 1 27 8Z" fill="#5B5BF0"/>
-  <path d="M50 8H69A19 19 0 0 1 88 27V69A19 19 0 0 1 69 88H50Z" fill="#3D39B5"/>
-  <path d="M22.5 25L46 33.6L46 45.1L43 45.5L39.6 72Z" fill="#fff"/>
-  <path d="M50 33.6L73.5 42.1L50 45.1Z" fill="#7FF0D2"/>
-  <text x="114" y="68" font-family="SF Pro Display, Inter, Helvetica Neue, Arial, sans-serif" font-size="60" font-weight="600" letter-spacing="-1.5" fill="#1B1F27">Perry</text>
-</svg>
