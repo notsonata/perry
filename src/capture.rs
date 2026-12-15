@@ -286,6 +286,10 @@ impl CaptureTask {
                     }
 
                     match event {
+                        // for another visit, e.g. a single event `Enter` before this stream
+                        ProtoEvent::Ack(serial) if !self.conn.is_current(handle, serial) => {
+                            log::debug!("ignoring late acknowledgement from {handle}");
+                        }
                         // connection acknowlegded => set state to Sending
                         ProtoEvent::Ack(_) => {
                             if self.session.ack(handle) {
@@ -295,9 +299,13 @@ impl CaptureTask {
                                 log::debug!("ignoring acknowledgement from {handle}: no capture session");
                             }
                         }
-                        // client disconnected
+                        // repeated by the client, but this visit is over already
+                        ProtoEvent::Leave(serial) if !self.conn.is_current(handle, serial) => {
+                            log::debug!("ignoring late Leave from {handle}");
+                        }
+                        // client disconnected, or its connection was lost
                         ProtoEvent::Leave(_) => {
-                            log::info!("releasing capture: left remote client device region");
+                            log::info!("releasing capture: left remote client device region or lost the connection");
                             self.release_capture(capture).await?;
                         },
                         _ => {}
@@ -375,7 +383,8 @@ impl CaptureTask {
         }
 
         // activated a new client
-        if event == CaptureEvent::Begin && self.session.begin(handle) {
+        let activated = event == CaptureEvent::Begin && self.session.begin(handle);
+        if activated {
             self.event_tx
                 .send(ICaptureEvent::ClientEntered(handle))
                 .expect("channel closed");
@@ -385,8 +394,9 @@ impl CaptureTask {
 
         // Events still queued from a capture that has ended (released locally, left
         // by the peer, ...) must not reach the peer after its Leave.
-        let Some(event) = self.session.outgoing(event, opposite_pos) else {
-            log::trace!("({handle}): discarding event of an ended capture session");
+        let streaming = !activated && self.conn.is_streaming(handle);
+        let Some(event) = self.session.outgoing(event, opposite_pos, streaming) else {
+            log::trace!("({handle}): nothing to send, e.g. the capture session has ended");
             return Ok(());
         };
 
@@ -464,6 +474,11 @@ impl CaptureTask {
             if let Err(e) = self.conn.send(ProtoEvent::Leave(0), handle).await {
                 log::warn!("failed to send Leave to client {handle}: {e}");
             }
+            // Clients sharing the screen edge got the same input. Their visits have to be
+            // ended too; the Leave releases whatever is held there.
+            for other in self.conn.also_visited(handle) {
+                let _ = self.conn.send(ProtoEvent::Leave(0), other).await;
+            }
         }
         capture.release().await
     }
@@ -510,14 +525,19 @@ impl Session {
     /// What to send to the client for an event of the capture stream, if anything.
     /// Input is only forwarded during a session; what is still queued from an ended
     /// one is dropped. The first events of the next session start with its `Begin`.
+    /// If the client has been entered over an input stream (`streaming`), neither has to
+    /// be repeated or waited for.
     fn outgoing(
         &self,
         event: CaptureEvent,
         opposite_pos: lan_mouse_proto::Position,
+        streaming: bool,
     ) -> Option<ProtoEvent> {
         match event {
+            CaptureEvent::Begin if streaming => None,
             CaptureEvent::Begin => Some(ProtoEvent::Enter(opposite_pos)),
             CaptureEvent::Input(_) if self.active.is_none() => None,
+            CaptureEvent::Input(e) if streaming => Some(ProtoEvent::Input(e)),
             CaptureEvent::Input(e) => Some(match self.state {
                 // connection not acknowledged, repeat `Enter` event
                 State::WaitingForAck => ProtoEvent::Enter(opposite_pos),
@@ -576,6 +596,10 @@ impl<T> Drop for DropGuard<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        connect::tests::{Local, Lose, is_input},
+        emulation::tests::{connected, connected_via, key_event},
+    };
     use input_event::{BTN_LEFT, PointerEvent};
     use lan_mouse_proto::Position as ProtoPosition;
 
@@ -625,17 +649,17 @@ mod tests {
         let mut s = Session::default();
         assert!(s.begin(1));
         assert!(matches!(
-            s.outgoing(CaptureEvent::Begin, POS),
+            s.outgoing(CaptureEvent::Begin, POS, false),
             Some(ProtoEvent::Enter(_))
         ));
         // not yet acknowledged: the Enter is repeated
         assert!(matches!(
-            s.outgoing(motion(), POS),
+            s.outgoing(motion(), POS, false),
             Some(ProtoEvent::Enter(_))
         ));
         assert!(s.ack(1));
         assert_eq!(
-            forwarded(s.outgoing(motion(), POS)),
+            forwarded(s.outgoing(motion(), POS, false)),
             Some(event_of(motion()))
         );
     }
@@ -646,12 +670,12 @@ mod tests {
         // were already queued
         let mut s = sending(1);
         assert_eq!(
-            forwarded(s.outgoing(click(1), POS)),
+            forwarded(s.outgoing(click(1), POS, false)),
             Some(event_of(click(1)))
         );
         assert_eq!(s.end(), Some(1));
-        assert!(s.outgoing(click(0), POS).is_none());
-        assert!(s.outgoing(motion(), POS).is_none());
+        assert!(s.outgoing(click(0), POS, false).is_none());
+        assert!(s.outgoing(motion(), POS, false).is_none());
     }
 
     #[test]
@@ -659,20 +683,20 @@ mod tests {
         let mut s = sending(1);
         s.end();
         // stale events, then the next session starts
-        assert!(s.outgoing(motion(), POS).is_none());
+        assert!(s.outgoing(motion(), POS, false).is_none());
         assert!(s.begin(1));
         assert!(matches!(
-            s.outgoing(CaptureEvent::Begin, POS),
+            s.outgoing(CaptureEvent::Begin, POS, false),
             Some(ProtoEvent::Enter(_))
         ));
         // input right behind Begin, before the Ack: Enter is repeated, not lost
         assert!(matches!(
-            s.outgoing(motion(), POS),
+            s.outgoing(motion(), POS, false),
             Some(ProtoEvent::Enter(_))
         ));
         assert!(s.ack(1));
         assert_eq!(
-            forwarded(s.outgoing(click(1), POS)),
+            forwarded(s.outgoing(click(1), POS, false)),
             Some(event_of(click(1)))
         );
     }
@@ -686,7 +710,7 @@ mod tests {
         assert!(s.begin(1));
         // the new session still waits for its own Ack
         assert!(matches!(
-            s.outgoing(motion(), POS),
+            s.outgoing(motion(), POS, false),
             Some(ProtoEvent::Enter(_))
         ));
         // an Ack from another client is not ours either
@@ -694,11 +718,248 @@ mod tests {
     }
 
     #[test]
+    fn a_streaming_client_gets_input_before_its_ack() {
+        let mut s = Session::default();
+        assert!(s.begin(1));
+        assert_eq!(
+            forwarded(s.outgoing(click(1), POS, true)),
+            Some(event_of(click(1)))
+        );
+        // already entered
+        assert!(s.outgoing(CaptureEvent::Begin, POS, true).is_none());
+        s.end();
+        assert!(s.outgoing(click(0), POS, true).is_none());
+    }
+
+    /// The capture side with `local` as its only client, and a capture without any input but
+    /// what the test passes to [`CaptureTask::handle_capture_event`].
+    async fn capturing(local: Local) -> (CaptureTask, InputCapture, Receiver<ICaptureEvent>) {
+        let (request_tx, request_rx) = channel();
+        // the session ends with an error if this is closed
+        std::mem::forget(request_tx);
+        let (event_tx, event_rx) = channel();
+        let task = CaptureTask {
+            session: Session::default(),
+            backend: None,
+            cancellation_token: CancellationToken::new(),
+            captures: vec![(local.handle, Position::Left, CaptureType::Default)],
+            conn: local.connection,
+            event_tx,
+            release_bind: Rc::new(RefCell::new(vec![scancode::Linux::KeyEsc])),
+            request_rx,
+        };
+        let capture = InputCapture::new(Some(input_capture::Backend::Dummy))
+            .await
+            .expect("dummy backend");
+        (task, capture, event_rx)
+    }
+
+    impl CaptureTask {
+        async fn captured(&mut self, capture: &mut InputCapture, event: CaptureEvent) {
+            let handle = self.captures[0].0;
+            self.handle_capture_event(capture, (handle, event))
+                .await
+                .unwrap();
+        }
+
+        /// without any input for this long
+        async fn idle(&mut self, capture: &mut InputCapture, duration: Duration) {
+            let session = self.do_capture_session(capture);
+            let ended = tokio::time::timeout(duration, session).await;
+            assert!(ended.is_err(), "capture ended");
+        }
+
+        /// Wait for the capture to be released without any input. Returns how long it took.
+        async fn released(&mut self, capture: &mut InputCapture) -> Duration {
+            let start = Instant::now();
+            while self.session.active.is_some() {
+                assert!(start.elapsed() < Duration::from_secs(10), "not released");
+                self.idle(capture, Duration::from_millis(10)).await;
+            }
+            start.elapsed()
+        }
+    }
+
+    /// loses the packets `which` applies to while the flag is set
+    fn switch(which: fn(&[u8]) -> bool) -> (Rc<Cell<bool>>, Lose) {
+        let lost = Rc::new(Cell::new(false));
+        let flag = lost.clone();
+        (lost, Rc::new(move |datagram| flag.get() && which(datagram)))
+    }
+
+    fn press(key: u32) -> CaptureEvent {
+        CaptureEvent::Input(key_event(key, 1))
+    }
+
+    #[tokio::test]
+    async fn losing_the_connection_releases_the_capture() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                for streams in [true, false] {
+                    let (cut, lose) = switch(|_| true);
+                    let (local, mut remote) = connected_via(lose).await;
+                    let (mut task, mut capture, mut events) = capturing(local).await;
+                    task.conn.set_supports_streams(streams).await;
+                    task.captured(&mut capture, CaptureEvent::Begin).await;
+                    assert_eq!(task.conn.is_streaming(task.captures[0].0), streams);
+                    task.idle(&mut capture, Duration::from_millis(100)).await;
+                    task.captured(&mut capture, press(1)).await;
+                    assert_eq!(remote.inputs(1).await, [key_event(1, 1)]);
+
+                    cut.set(true);
+                    task.released(&mut capture).await;
+                    let mut left = 0;
+                    while let Ok(Some(event)) =
+                        tokio::time::timeout(Duration::from_millis(50), events.recv()).await
+                    {
+                        left += usize::from(matches!(event, ICaptureEvent::ClientLeft(_)));
+                    }
+                    assert_eq!(left, 1);
+                }
+            })
+            .await
+    }
+
+    /// pings still get through
+    #[tokio::test]
+    async fn a_peer_that_does_not_confirm_input_is_disconnected() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (lost, lose) = switch(is_input);
+                let (local, mut remote) = connected_via(lose).await;
+                let (mut task, mut capture, _events) = capturing(local).await;
+                task.captured(&mut capture, CaptureEvent::Begin).await;
+                task.captured(&mut capture, press(1)).await;
+                assert_eq!(remote.inputs(1).await, [key_event(1, 1)]);
+                task.idle(&mut capture, Duration::from_millis(200)).await;
+
+                lost.set(true);
+                let release = CaptureEvent::Input(key_event(1, 0));
+                task.captured(&mut capture, release).await;
+                let after = task.released(&mut capture).await;
+                assert!(after >= Duration::from_millis(4500), "{after:?}");
+                // the key is not held forever
+                let start = Instant::now();
+                remote.removed().await;
+                assert!(start.elapsed() < Duration::from_secs(1));
+            })
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_late_leave_does_not_end_the_next_visit() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (local, mut remote, _) = connected(0).await;
+                let handle = local.handle;
+                let (mut task, mut capture, _events) = capturing(local).await;
+                task.captured(&mut capture, CaptureEvent::Begin).await;
+                remote.take_back().await;
+                // released for another reason before the Leave is handled, and entered again
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                task.release_capture(&mut capture).await.unwrap();
+                task.captured(&mut capture, CaptureEvent::Begin).await;
+                task.idle(&mut capture, Duration::from_millis(100)).await;
+                assert_eq!(task.session.active, Some(handle));
+            })
+            .await
+    }
+
+    #[tokio::test]
+    async fn an_idle_capture_is_released_although_the_first_leave_was_lost() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (lost, lose) = switch(|_| true);
+                let (local, mut remote) = connected_via(lose).await;
+                let (mut task, mut capture, _events) = capturing(local).await;
+                task.captured(&mut capture, CaptureEvent::Begin).await;
+                task.captured(&mut capture, press(1)).await;
+                assert_eq!(remote.inputs(1).await, [key_event(1, 1)]);
+                task.idle(&mut capture, Duration::from_millis(200)).await;
+                assert!(task.session.active.is_some());
+
+                lost.set(true);
+                remote.take_back().await;
+                task.idle(&mut capture, Duration::from_millis(30)).await;
+                assert!(task.session.active.is_some(), "the first one was not lost");
+                lost.set(false);
+                let after = task.released(&mut capture).await;
+                assert!(after < Duration::from_secs(1), "{after:?}");
+            })
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_visit_keeps_the_mode_it_began_with() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (local, mut remote, _) = connected(0).await;
+                let handle = local.handle;
+                let (mut task, mut capture, _events) = capturing(local).await;
+                task.conn.set_supports_streams(false).await;
+                task.captured(&mut capture, CaptureEvent::Begin).await;
+                // the announcement arrives before the Ack
+                task.conn.set_supports_streams(true).await;
+                task.captured(&mut capture, motion()).await;
+                assert!(!task.conn.is_streaming(handle));
+                assert_eq!(task.session.state, State::WaitingForAck);
+                task.idle(&mut capture, Duration::from_millis(100)).await;
+                assert_eq!(task.session.state, State::Sending);
+                task.captured(&mut capture, click(1)).await;
+                assert!(!task.conn.is_streaming(handle));
+                assert_eq!(remote.inputs(1).await, [event_of(click(1))]);
+                task.release_capture(&mut capture).await.unwrap();
+                remote.inputs(1).await;
+                remote.removed().await;
+
+                // The next visit uses a stream. The Ack of the Leave above is still to be
+                // read and does not count for it.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                task.captured(&mut capture, CaptureEvent::Begin).await;
+                assert!(task.conn.is_streaming(handle));
+                assert!(!task.conn.is_current(handle, 0));
+                let (from, event) = task.conn.recv().await;
+                assert!(matches!(event, ProtoEvent::Ack(0)) && from == handle);
+                task.captured(&mut capture, click(1)).await;
+                assert_eq!(remote.inputs(1).await, [event_of(click(1))]);
+            })
+            .await
+    }
+
+    /// the capture side against a real receiving side, over a link that loses packets
+    #[tokio::test]
+    async fn input_right_behind_begin_and_the_leave_arrive() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (local, mut remote, _) = connected(30).await;
+                let handle = local.handle;
+                let (mut task, mut capture, _events) = capturing(local).await;
+                for _ in 0..5 {
+                    for event in [CaptureEvent::Begin, motion(), click(1), click(0)] {
+                        task.handle_capture_event(&mut capture, (handle, event))
+                            .await
+                            .unwrap();
+                    }
+                    assert_eq!(task.session.active, Some(handle));
+                    let input = remote.inputs(3).await;
+                    let sent = [motion(), click(1), click(0)].map(event_of);
+                    assert_eq!(input, sent);
+                    task.release_capture(&mut capture).await.unwrap();
+                    assert_eq!(task.session.active, None);
+                    // the modifier reset, then the Leave
+                    remote.inputs(1).await;
+                    remote.removed().await;
+                }
+            })
+            .await
+    }
+
+    #[test]
     fn switching_clients_waits_for_the_new_ack() {
         let mut s = sending(1);
         assert!(s.begin(2));
         assert!(matches!(
-            s.outgoing(motion(), POS),
+            s.outgoing(motion(), POS, false),
             Some(ProtoEvent::Enter(_))
         ));
         assert!(!s.begin(2), "same client again is not a new activation");

@@ -1,5 +1,6 @@
 use futures::{Stream, StreamExt};
-use lan_mouse_proto::{MAX_EVENT_SIZE, ProtoEvent};
+use input_stream::{Message, RECEIVE_BUFFER_SIZE};
+use lan_mouse_proto::{MAX_EVENT_SIZE, ProtoEvent, ProtocolError};
 use local_channel::mpsc::{Receiver, Sender, channel};
 use std::{
     collections::VecDeque,
@@ -38,12 +39,21 @@ pub(crate) enum ListenEvent {
         event: ProtoEvent,
         addr: SocketAddr,
     },
+    /// frame of an input stream
+    Frame {
+        frame: Vec<u8>,
+        addr: SocketAddr,
+    },
     Accept {
         addr: SocketAddr,
         fingerprint: String,
     },
     Rejected {
         fingerprint: String,
+    },
+    /// the connection is gone
+    Closed {
+        addr: SocketAddr,
     },
 }
 
@@ -54,6 +64,7 @@ pub(crate) struct LanMouseListener {
     conns: Rc<AsyncMutex<Vec<(SocketAddr, ArcConn)>>>,
     request_port_change: Sender<u16>,
     port_changed: Receiver<Result<u16, ListenerCreationError>>,
+    authorized_keys: AuthorizedKeys,
 }
 
 /// DTLS configuration for incoming connections: clients must present an authorized certificate
@@ -84,7 +95,7 @@ impl LanMouseListener {
 
         let cfg = {
             let connection_attempts = connection_attempts.clone();
-            server_config(cert, authorized_keys, move |fingerprint| {
+            server_config(cert, authorized_keys.clone(), move |fingerprint| {
                 connection_attempts
                     .lock()
                     .expect("lock")
@@ -166,7 +177,26 @@ impl LanMouseListener {
             listen_task,
             port_changed,
             request_port_change,
+            authorized_keys,
         })
+    }
+
+    /// whether the approval a connection was accepted with still stands
+    pub(crate) fn is_authorized(&self, fingerprint: &str) -> bool {
+        crypto::is_authorized(&self.authorized_keys, fingerprint)
+    }
+
+    pub(crate) async fn close(&self, addr: SocketAddr) {
+        let closed = {
+            let mut conns = self.conns.lock().await;
+            let (closed, open) = conns.drain(..).partition(|(a, _)| *a == addr);
+            *conns = open;
+            closed
+        };
+        let closed: Vec<(SocketAddr, ArcConn)> = closed;
+        for (_, conn) in closed {
+            let _ = conn.close().await;
+        }
     }
 
     pub(crate) fn request_port_change(&mut self, port: u16) {
@@ -189,10 +219,15 @@ impl LanMouseListener {
     pub(crate) async fn reply(&self, addr: SocketAddr, event: ProtoEvent) {
         log::trace!("reply {event} >=>=>=>=>=> {addr}");
         let (buf, len): ([u8; MAX_EVENT_SIZE], usize) = event.into();
+        self.reply_raw(addr, &buf[..len]).await
+    }
+
+    /// send a datagram that is not a [`ProtoEvent`]
+    pub(crate) async fn reply_raw(&self, addr: SocketAddr, datagram: &[u8]) {
         let conns = self.conns.lock().await;
         for (a, conn) in conns.iter() {
             if *a == addr {
-                let _ = conn.send(&buf[..len]).await;
+                let _ = conn.send(datagram).await;
             }
         }
     }
@@ -228,16 +263,36 @@ impl Stream for LanMouseListener {
     }
 }
 
+/// decode a datagram that is not part of an input stream
+pub(crate) fn decode_event(datagram: &[u8]) -> Result<ProtoEvent, ProtocolError> {
+    let mut buf = [0u8; MAX_EVENT_SIZE];
+    let len = datagram.len().min(MAX_EVENT_SIZE);
+    buf[..len].copy_from_slice(&datagram[..len]);
+    buf.try_into()
+}
+
 async fn read_loop(
     conns: Rc<AsyncMutex<Vec<(SocketAddr, ArcConn)>>>,
     addr: SocketAddr,
     conn: ArcConn,
     dtls_tx: Sender<ListenEvent>,
 ) -> Result<(), Error> {
-    let mut b = [0u8; MAX_EVENT_SIZE];
+    let mut b = [0u8; RECEIVE_BUFFER_SIZE];
 
-    while conn.recv(&mut b).await.is_ok() {
-        match b.try_into() {
+    while let Ok(len) = conn.recv(&mut b).await {
+        match Message::decode(&b[..len]) {
+            Some(Message::Frame(frame)) => {
+                let frame = frame.to_vec();
+                dtls_tx
+                    .send(ListenEvent::Frame { frame, addr })
+                    .expect("channel closed");
+                continue;
+            }
+            // only of interest to the side that sends input
+            Some(_) => continue,
+            None => {}
+        }
+        match decode_event(&b[..len]) {
             Ok(event) => dtls_tx
                 .send(ListenEvent::Msg { event, addr })
                 .expect("channel closed"),
@@ -256,11 +311,8 @@ async fn read_loop(
         }
     }
     log::info!("dtls client disconnected {addr:?}");
-    let mut conns = conns.lock().await;
-    let index = conns
-        .iter()
-        .position(|(a, _)| *a == addr)
-        .expect("connection not found");
-    conns.remove(index);
+    conns.lock().await.retain(|(_, c)| !Arc::ptr_eq(c, &conn));
+    // the receiver is only gone during shutdown
+    let _ = dtls_tx.send(ListenEvent::Closed { addr });
     Ok(())
 }

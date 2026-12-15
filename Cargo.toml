@@ -3,6 +3,7 @@ members = [
     "input-capture",
     "input-emulation",
     "input-event",
+    "input-stream",
     "lan-mouse-ipc",
     "lan-mouse-cli",
     "lan-mouse-gtk",
@@ -30,6 +31,7 @@ shadow-rs = "1.2.0"
 
 [dependencies]
 input-event = { path = "input-event", version = "0.4.0" }
+input-stream = { path = "input-stream", version = "0.1.0" }
 input-emulation = { path = "input-emulation", version = "0.4.0", default-features = false }
 input-capture = { path = "input-capture", version = "0.4.0", default-features = false }
 lan-mouse-cli = { path = "lan-mouse-cli", version = "0.3.0" }

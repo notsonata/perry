@@ -1,11 +1,14 @@
 use crate::client::ClientManager;
 use crate::config::local_commit;
 use crate::crypto::{self, AuthorizedKeys};
+use crate::listen::decode_event;
+use input_event::Event;
+use input_stream::{Acknowledgement, CAPABILITY, Message, RECEIVE_BUFFER_SIZE};
 use lan_mouse_ipc::{ClientHandle, DEFAULT_PORT};
-use lan_mouse_proto::{MAX_EVENT_SIZE, ProtoEvent};
+use lan_mouse_proto::{MAX_EVENT_SIZE, Position, ProtoEvent};
 use local_channel::mpsc::{Receiver, Sender, channel};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     io,
     net::SocketAddr,
@@ -16,9 +19,10 @@ use std::{
 use thiserror::Error;
 use tokio::{
     net::UdpSocket,
-    sync::Mutex,
+    sync::{Mutex, Notify},
     task::{JoinSet, spawn_local},
 };
+use tokio_util::sync::CancellationToken;
 use webrtc_dtls::{
     config::{Config, ExtendedMasterSecretType},
     conn::DTLSConn,
@@ -42,6 +46,8 @@ pub(crate) enum LanMouseConnectionError {
     Timeout,
     #[error("peer certificate `{0}` is not authorized")]
     Unauthorized(String),
+    #[error("the target device does not confirm input")]
+    Unconfirmed,
 }
 
 const DEFAULT_CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
@@ -58,9 +64,250 @@ type ArcConn = Arc<dyn Conn + Send + Sync>;
 struct PeerConn {
     conn: ArcConn,
     fingerprint: String,
+    /// whether the peer announced on this connection that it understands input streams
+    streams: Rc<Cell<bool>>,
+    /// ends [`receive_loop`]
+    closed: CancellationToken,
+}
+
+impl PeerConn {
+    /// Tells the peer, which releases what it holds for us, and ends [`receive_loop`], which
+    /// cleans up and ends the visit. The latter also works if the former does not: without a
+    /// network, [`Conn::close`] fails and leaves `recv` waiting.
+    async fn close(&self) {
+        self.closed.cancel();
+        let _ = self.conn.close().await;
+    }
 }
 
 type Conns = Rc<Mutex<HashMap<SocketAddr, PeerConn>>>;
+
+/// The visits of the pointer to peers. Those that support it get an input stream, see
+/// [`input_stream`]. It is written to by the capture and sent by [`send_streams`], which also
+/// takes care of repetitions.
+#[derive(Clone)]
+struct Streams {
+    streams: Rc<RefCell<HashMap<ClientHandle, Visit>>>,
+    /// number of the last epoch. Shared by all peers, so it rises on each connection.
+    epoch: Rc<Cell<u32>>,
+    /// there may be something to send
+    changed: Rc<Notify>,
+    /// takes a `Leave` with the number of each visit whose connection is lost
+    lost_tx: Sender<(ClientHandle, ProtoEvent)>,
+}
+
+struct Visit {
+    /// epoch of the stream; single events do not carry it
+    number: u32,
+    mode: Mode,
+    addr: SocketAddr,
+    peer: PeerConn,
+}
+
+/// Decided once per visit: if single events overtook frames or the other way round, input
+/// could get lost or be applied twice.
+enum Mode {
+    /// the peer had not announced support for streams when it was entered
+    Single,
+    Stream(input_stream::Sender),
+    /// the connection is gone, the capture has been told to end the visit
+    Lost,
+}
+
+impl Visit {
+    /// whether the capture ended the visit, and only the rest of the stream is being sent
+    fn has_left(&self) -> bool {
+        matches!(&self.mode, Mode::Stream(sender) if sender.has_left())
+    }
+}
+
+impl Streams {
+    fn new(lost_tx: Sender<(ClientHandle, ProtoEvent)>) -> Self {
+        Self {
+            streams: Default::default(),
+            epoch: Default::default(),
+            changed: Default::default(),
+            lost_tx,
+        }
+    }
+
+    /// Control enters the peer, or with single events the `Enter` is repeated. Whatever an
+    /// earlier epoch still had to send is obsolete. Returns whether the visit uses a stream.
+    fn begin(&self, handle: ClientHandle, pos: Position, addr: SocketAddr, peer: PeerConn) -> bool {
+        let mut streams = self.streams.borrow_mut();
+        if matches!(streams.get(&handle), Some(v) if matches!(v.mode, Mode::Single)) {
+            return false;
+        }
+        // 0 stands for "no epoch" in `Leave`
+        let number = self.epoch.get().checked_add(1).unwrap_or(1);
+        self.epoch.set(number);
+        let streaming = peer.streams.get();
+        let mode = match streaming {
+            true => Mode::Stream(input_stream::Sender::begin(number, pos)),
+            false => Mode::Single,
+        };
+        let visit = Visit {
+            number,
+            mode,
+            addr,
+            peer,
+        };
+        streams.insert(handle, visit);
+        self.changed.notify_one();
+        streaming
+    }
+
+    /// Add input to the stream that is open over `conn`.
+    fn push(
+        &self,
+        handle: ClientHandle,
+        event: Event,
+        conn: &ArcConn,
+    ) -> Result<(), LanMouseConnectionError> {
+        let mut streams = self.streams.borrow_mut();
+        let sender = match streams.get_mut(&handle) {
+            // after a reconnect, the peer has to be entered again
+            Some(Visit {
+                mode: Mode::Stream(sender),
+                peer,
+                ..
+            }) if Arc::ptr_eq(&peer.conn, conn) => sender,
+            _ => return Err(LanMouseConnectionError::NotConnected),
+        };
+        sender.push(event);
+        self.changed.notify_one();
+        match sender.has_failed() {
+            true => Err(LanMouseConnectionError::Unconfirmed),
+            false => Ok(()),
+        }
+    }
+
+    /// Control leaves the peer. With a stream, this is repeated in the background until
+    /// confirmed. Returns whether that is the case.
+    fn leave(&self, handle: ClientHandle) -> bool {
+        let mut streams = self.streams.borrow_mut();
+        match streams.get_mut(&handle).map(|visit| &mut visit.mode) {
+            Some(Mode::Stream(sender)) => {
+                sender.leave();
+                self.changed.notify_one();
+                true
+            }
+            Some(Mode::Single | Mode::Lost) => {
+                streams.remove(&handle);
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn remove(&self, handle: ClientHandle) {
+        self.streams.borrow_mut().remove(&handle);
+    }
+
+    /// Ends the visits that use `conn`, and tells the capture about those still open.
+    fn connection_lost(&self, conn: &ArcConn) {
+        self.streams.borrow_mut().retain(|&handle, visit| {
+            if !Arc::ptr_eq(&visit.peer.conn, conn) || matches!(visit.mode, Mode::Lost) {
+                return true;
+            }
+            if visit.has_left() {
+                return false;
+            }
+            log::warn!("lost client {handle} @ {} while controlling it", visit.addr);
+            visit.mode = Mode::Lost;
+            // the receiver is only gone during shutdown
+            let _ = (self.lost_tx).send((handle, ProtoEvent::Leave(visit.number)));
+            true
+        });
+    }
+
+    /// Whether `handle` is being visited, but not over `conn`: that one has to be entered first.
+    fn is_lost(&self, handle: ClientHandle, conn: &ArcConn) -> bool {
+        self.streams.borrow().get(&handle).is_some_and(|visit| {
+            matches!(visit.mode, Mode::Lost)
+                || !visit.has_left() && !Arc::ptr_eq(&visit.peer.conn, conn)
+        })
+    }
+
+    /// Returns whether the peer thereby accepted the current epoch.
+    fn acknowledged(&self, handle: ClientHandle, conn: &ArcConn, ack: Acknowledgement) -> bool {
+        let mut streams = self.streams.borrow_mut();
+        match streams.get_mut(&handle) {
+            Some(Visit {
+                mode: Mode::Stream(sender),
+                peer,
+                ..
+            }) if Arc::ptr_eq(&peer.conn, conn) => {
+                self.changed.notify_one();
+                sender.acknowledged(ack)
+            }
+            _ => false,
+        }
+    }
+
+    /// The frames to send now, or `None` if the peer stopped confirming them. Forgets streams
+    /// that have ended.
+    fn due(&self, now: Instant) -> Vec<(ClientHandle, SocketAddr, PeerConn, Option<Vec<u8>>)> {
+        let mut due = vec![];
+        self.streams.borrow_mut().retain(|&handle, visit| {
+            let Mode::Stream(sender) = &mut visit.mode else {
+                return true;
+            };
+            let frame = sender.frame(now);
+            if frame.is_some() || sender.has_failed() {
+                due.push((handle, visit.addr, visit.peer.clone(), frame));
+            }
+            !sender.is_finished()
+        });
+        due
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        let streams = self.streams.borrow();
+        streams
+            .values()
+            .filter_map(|visit| match &visit.mode {
+                Mode::Stream(sender) => sender.next_deadline(),
+                Mode::Single | Mode::Lost => None,
+            })
+            .min()
+    }
+}
+
+/// Sends the frames of all input streams. Input captured together was added before this
+/// task runs and goes out in one frame.
+async fn send_streams(streams: Streams, auth: PeerAuth) {
+    loop {
+        for (handle, addr, peer, frame) in streams.due(Instant::now()) {
+            if !auth.is_authorized(&peer.fingerprint) {
+                log::warn!("{addr}: certificate no longer authorized, closing connection");
+                peer.close().await;
+                continue;
+            }
+            let Some(frame) = frame else {
+                // It may hold keys nobody can release any more, except by closing.
+                log::warn!("{addr}: client {handle} does not confirm input, closing connection");
+                peer.close().await;
+                continue;
+            };
+            if let Err(e) = peer.conn.send(&frame).await {
+                log::warn!("client {handle} failed to send: {e}, closing connection");
+                peer.close().await;
+            }
+        }
+        let deadline = streams.next_deadline();
+        let repetition = async {
+            match deadline {
+                Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            _ = streams.changed.notified() => {}
+            _ = repetition => {}
+        }
+    }
+}
 
 struct Refusal {
     at: Instant,
@@ -159,7 +406,14 @@ async fn connect(
                 };
                 let fingerprint = crypto::generate_fingerprint(cert);
                 let conn = Arc::new(dtls_conn);
-                Ok((PeerConn { conn, fingerprint }, addr))
+                let streams = Default::default();
+                let peer = PeerConn {
+                    conn,
+                    fingerprint,
+                    streams,
+                    closed: CancellationToken::new(),
+                };
+                Ok((peer, addr))
             }
             Err(e) => Err((addr, match refused.get() {
                 Some(fingerprint) => LanMouseConnectionError::Unauthorized(fingerprint.clone()),
@@ -212,6 +466,9 @@ pub(crate) struct LanMouseConnection {
     recv_rx: Receiver<(ClientHandle, ProtoEvent)>,
     recv_tx: Sender<(ClientHandle, ProtoEvent)>,
     ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
+    streams: Streams,
+    /// runs [`send_streams`] as long as this exists
+    _stream_task: JoinSet<()>,
 }
 
 impl LanMouseConnection {
@@ -223,20 +480,94 @@ impl LanMouseConnection {
         refused_tx: Sender<String>,
     ) -> Self {
         let (recv_tx, recv_rx) = channel();
+        let auth = PeerAuth {
+            authorized_keys,
+            refused_tx,
+            refusals: Default::default(),
+            reported: Default::default(),
+        };
+        let conns = Conns::default();
+        let streams = Streams::new(recv_tx.clone());
+        let mut stream_task = JoinSet::new();
+        stream_task.spawn_local(send_streams(streams.clone(), auth.clone()));
         Self {
             cert,
             client_manager,
-            auth: PeerAuth {
-                authorized_keys,
-                refused_tx,
-                refusals: Default::default(),
-                reported: Default::default(),
-            },
-            conns: Default::default(),
+            auth,
+            conns,
             connecting: Default::default(),
             recv_rx,
             recv_tx,
             ping_response: Default::default(),
+            streams,
+            _stream_task: stream_task,
+        }
+    }
+
+    /// Whether `handle` is being controlled over an input stream, so that input may be
+    /// sent without waiting for the acknowledgement of `Enter`.
+    pub(crate) fn is_streaming(&self, handle: ClientHandle) -> bool {
+        let streams = self.streams.streams.borrow();
+        streams
+            .get(&handle)
+            .is_some_and(|visit| matches!(visit.mode, Mode::Stream(_)) && !visit.has_left())
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn supports_streams(&self, handle: ClientHandle) -> bool {
+        let Some(addr) = self.client_manager.active_addr(handle) else {
+            return false;
+        };
+        let conns = self.conns.lock().await;
+        conns.get(&addr).is_some_and(|peer| peer.streams.get()) && self.client_manager.alive(handle)
+    }
+
+    /// as if the announcement had (not) arrived yet
+    #[cfg(test)]
+    pub(crate) async fn set_supports_streams(&self, supported: bool) {
+        for peer in self.conns.lock().await.values() {
+            peer.streams.set(supported);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn close_connections(&self) {
+        let peers: Vec<PeerConn> = self.conns.lock().await.values().cloned().collect();
+        for peer in peers {
+            peer.close().await;
+        }
+    }
+
+    /// send a single event, whatever the peer supports
+    #[cfg(test)]
+    pub(crate) async fn send_single(&self, event: ProtoEvent) {
+        let (buf, len): ([u8; MAX_EVENT_SIZE], usize) = event.into();
+        for peer in self.conns.lock().await.values() {
+            peer.conn.send(&buf[..len]).await.expect("send");
+        }
+    }
+
+    /// the other clients that are being controlled
+    pub(crate) fn also_visited(&self, handle: ClientHandle) -> Vec<ClientHandle> {
+        let streams = self.streams.streams.borrow();
+        streams
+            .iter()
+            .filter(|&(&h, visit)| h != handle && !visit.has_left())
+            .map(|(&h, _)| h)
+            .collect()
+    }
+
+    /// Whether an `Ack` or `Leave` is about the current visit. With an input stream it
+    /// carries the number of the epoch, and late repetitions must not affect the next one.
+    /// Peers that get single events answer with 0, but a `Leave` because of a lost connection
+    /// carries the number in any case.
+    pub(crate) fn is_current(&self, handle: ClientHandle, serial: u32) -> bool {
+        let streams = self.streams.streams.borrow();
+        match streams.get(&handle).filter(|visit| !visit.has_left()) {
+            Some(visit) => {
+                serial == visit.number || serial == 0 && matches!(visit.mode, Mode::Single)
+            }
+            None => serial == 0,
         }
     }
 
@@ -256,27 +587,46 @@ impl LanMouseConnection {
                 let conns = self.conns.lock().await;
                 conns.get(&addr).cloned()
             };
-            if let Some(PeerConn { conn, fingerprint }) = conn {
-                if !self.auth.is_authorized(&fingerprint) {
+            if let Some(peer) = conn {
+                if !self.auth.is_authorized(&peer.fingerprint) {
                     log::warn!("{addr}: certificate no longer authorized, closing connection");
-                    // `receive_loop` ends and cleans up
-                    let _ = conn.close().await;
-                    return Err(LanMouseConnectionError::Unauthorized(fingerprint));
+                    self.streams.remove(handle);
+                    peer.close().await;
+                    return Err(LanMouseConnectionError::Unauthorized(peer.fingerprint));
+                }
+                let lost = self.streams.is_lost(handle, &peer.conn);
+                if let ProtoEvent::Leave(_) = event {
+                    if self.streams.leave(handle) || lost {
+                        return Ok(());
+                    }
+                } else if lost {
+                    return Err(LanMouseConnectionError::NotConnected);
                 }
                 if !self.client_manager.alive(handle) {
                     return Err(LanMouseConnectionError::TargetEmulationDisabled);
                 }
-                match conn.send(buf).await {
-                    Ok(_) => {}
-                    Err(e) => {
-                        log::warn!("client {handle} failed to send: {e}");
-                        disconnect(&self.client_manager, handle, addr, &self.conns).await;
+                match event {
+                    ProtoEvent::Enter(pos)
+                        if self.streams.begin(handle, pos, addr, peer.clone()) =>
+                    {
+                        return Ok(());
                     }
+                    ProtoEvent::Input(event) if self.is_streaming(handle) => {
+                        return self.streams.push(handle, event, &peer.conn);
+                    }
+                    _ => {}
+                }
+                if let Err(e) = peer.conn.send(buf).await {
+                    log::warn!("client {handle} failed to send: {e}, closing connection");
+                    peer.close().await;
                 }
                 log::trace!("{event} >->->->->- {addr}");
                 return Ok(());
             }
         }
+
+        // a stream does not survive its connection
+        self.streams.remove(handle);
 
         // check if we are already trying to connect
         let mut connecting = self.connecting.lock().await;
@@ -292,6 +642,7 @@ impl LanMouseConnection {
                 self.connecting.clone(),
                 self.recv_tx.clone(),
                 self.ping_response.clone(),
+                self.streams.clone(),
             ));
         }
         Err(LanMouseConnectionError::NotConnected)
@@ -308,6 +659,7 @@ async fn connect_to_handle(
     connecting: Rc<Mutex<HashSet<ClientHandle>>>,
     tx: Sender<(ClientHandle, ProtoEvent)>,
     ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
+    streams: Streams,
 ) -> Result<(), LanMouseConnectionError> {
     log::info!("client {handle} connecting ...");
     // sending did not work, figure out active conn.
@@ -352,10 +704,11 @@ async fn connect_to_handle(
             client_manager,
             handle,
             addr,
-            peer.conn,
+            peer,
             conns,
             tx,
             ping_response.clone(),
+            streams,
         ));
         return Ok(());
     }
@@ -365,7 +718,7 @@ async fn connect_to_handle(
 
 async fn ping_pong(
     addr: SocketAddr,
-    PeerConn { conn, fingerprint }: PeerConn,
+    peer: PeerConn,
     auth: PeerAuth,
     ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
 ) {
@@ -375,14 +728,16 @@ async fn ping_pong(
         // send 4 pings, at least one must be answered
         for _ in 0..4 {
             // the key may have been removed since the handshake
-            if !auth.is_authorized(&fingerprint) {
+            if !auth.is_authorized(&peer.fingerprint) {
                 log::warn!("{addr}: certificate no longer authorized, closing connection");
-                let _ = conn.close().await;
+                peer.close().await;
                 return;
             }
-            if let Err(e) = conn.send(&buf[..len]).await {
+            // peers that don't know this message ignore it
+            let _ = peer.conn.send(&CAPABILITY).await;
+            if let Err(e) = peer.conn.send(&buf[..len]).await {
                 log::warn!("{addr}: send error `{e}`, closing connection");
-                let _ = conn.close().await;
+                peer.close().await;
                 break;
             }
             log::trace!("PING >->->->->- {addr}");
@@ -392,24 +747,54 @@ async fn ping_pong(
 
         if !ping_response.borrow_mut().remove(&addr) {
             log::warn!("{addr} did not respond, closing connection");
-            let _ = conn.close().await;
+            peer.close().await;
             return;
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn receive_loop(
     client_manager: ClientManager,
     handle: ClientHandle,
     addr: SocketAddr,
-    conn: ArcConn,
+    peer: PeerConn,
     conns: Conns,
     tx: Sender<(ClientHandle, ProtoEvent)>,
     ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
+    streams: Streams,
 ) {
-    let mut buf = [0u8; MAX_EVENT_SIZE];
-    while conn.recv(&mut buf).await.is_ok() {
-        match buf.try_into() {
+    let conn = &peer.conn;
+    let mut buf = [0u8; RECEIVE_BUFFER_SIZE];
+    loop {
+        let received = tokio::select! {
+            received = conn.recv(&mut buf) => received,
+            _ = peer.closed.cancelled() => break,
+        };
+        let Ok(len) = received else {
+            log::warn!("recv error");
+            break;
+        };
+        match Message::decode(&buf[..len]) {
+            Some(Message::Capability) => {
+                if !peer.streams.replace(true) {
+                    log::info!("{addr} supports input streams");
+                }
+                continue;
+            }
+            Some(Message::Acknowledgement(ack)) => {
+                if streams.acknowledged(handle, conn, ack) {
+                    // what older peers answer to `Enter`
+                    tx.send((handle, ProtoEvent::Ack(ack.epoch)))
+                        .expect("channel closed");
+                }
+                continue;
+            }
+            // input is only sent to the listening side
+            Some(Message::Frame(_)) => continue,
+            None => {}
+        }
+        match decode_event(&buf[..len]) {
             Ok(event) => {
                 log::trace!("{addr} <==<==<== {event}");
                 match event {
@@ -431,18 +816,27 @@ async fn receive_loop(
             Err(e) => log::debug!("ignoring undecodable event from {addr}: {e}"),
         }
     }
-    log::warn!("recv error");
-    disconnect(&client_manager, handle, addr, &conns).await;
+    disconnect(&client_manager, handle, addr, conn, &conns).await;
+    // after the connection was forgotten, so that no visit can begin on it any more
+    streams.connection_lost(conn);
+    peer.close().await;
 }
 
 async fn disconnect(
     client_manager: &ClientManager,
     handle: ClientHandle,
     addr: SocketAddr,
+    conn: &ArcConn,
     conns: &Mutex<HashMap<SocketAddr, PeerConn>>,
 ) {
     log::warn!("client ({handle}) @ {addr} connection closed");
-    conns.lock().await.remove(&addr);
+    {
+        let mut conns = conns.lock().await;
+        // not a newer connection to the same address
+        if matches!(conns.get(&addr), Some(peer) if Arc::ptr_eq(&peer.conn, conn)) {
+            conns.remove(&addr);
+        }
+    }
     client_manager.set_active_addr(handle, None);
     client_manager.set_peer_commit(handle, None);
     let active: Vec<SocketAddr> = conns.lock().await.keys().copied().collect();
@@ -450,11 +844,10 @@ async fn disconnect(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::listen::server_config;
-    use input_event::{Event, KeyboardEvent};
-    use lan_mouse_proto::Position;
+    use input_event::KeyboardEvent;
     use std::future::Future;
     use tokio::{task::LocalSet, time::timeout};
     use webrtc_dtls::config::ClientAuthType::RequireAnyClientCert;
@@ -464,11 +857,11 @@ mod tests {
     /// DTLS record content type
     const APPLICATION_DATA: u8 = 23;
 
-    fn certificate() -> Certificate {
+    pub(crate) fn certificate() -> Certificate {
         Certificate::generate_self_signed(["ignored".to_owned()]).expect("certificate")
     }
 
-    fn keys<'a>(certs: impl IntoIterator<Item = &'a Certificate>) -> AuthorizedKeys {
+    pub(crate) fn keys<'a>(certs: impl IntoIterator<Item = &'a Certificate>) -> AuthorizedKeys {
         let keys = AuthorizedKeys::default();
         for cert in certs {
             authorize(&keys, cert);
@@ -520,6 +913,7 @@ mod tests {
                 server,
                 peer.records.clone(),
                 peer.attempts.clone(),
+                Rc::new(|_| false),
             ));
             let events = peer.events.clone();
             spawn_local(async move {
@@ -544,11 +938,62 @@ mod tests {
         }
     }
 
+    /// whether a datagram gets lost
+    pub(crate) type Lose = Rc<dyn Fn(&[u8]) -> bool>;
+
+    /// whether a datagram is larger than a ping: not part of what keeps the connection
+    pub(crate) fn is_input(datagram: &[u8]) -> bool {
+        // record header, nonce and tag
+        datagram[0] == APPLICATION_DATA && datagram.len() >= 13 + 24 + 5
+    }
+
+    /// relay to `server` that loses what it is told to, in both directions
+    pub(crate) async fn relay_to(server: SocketAddr, lose: Lose) -> SocketAddr {
+        let front = Rc::new(UdpSocket::bind("127.0.0.1:0").await.expect("bind"));
+        let addr = front.local_addr().expect("addr");
+        spawn_local(relay(
+            front,
+            server,
+            Default::default(),
+            Default::default(),
+            lose,
+        ));
+        addr
+    }
+
+    /// Relay to `server` that loses `percent` of the datagrams in both directions.
+    /// Handshakes and pings are spared: the connection itself is not what is tested.
+    /// Also returns the number of frames sent to the server.
+    pub(crate) async fn lossy_relay(
+        server: SocketAddr,
+        percent: u32,
+    ) -> (SocketAddr, Rc<Cell<u32>>) {
+        let random = Rc::new(Cell::new(1u32));
+        let lose = move |datagram: &[u8]| {
+            // linear congruential generator
+            random.set(
+                random
+                    .get()
+                    .wrapping_mul(1_664_525)
+                    .wrapping_add(1_013_904_223),
+            );
+            is_input(datagram) && (random.get() >> 16) % 100 < percent
+        };
+        let frames = Rc::new(Cell::new(0));
+        let count = frames.clone();
+        let forward = move |datagram: &[u8]| {
+            count.set(count.get() + u32::from(is_input(datagram)));
+            lose(datagram)
+        };
+        (relay_to(server, Rc::new(forward)).await, frames)
+    }
+
     async fn relay(
         front: Rc<UdpSocket>,
         server: SocketAddr,
         records: Rc<RefCell<Vec<u8>>>,
         attempts: Rc<RefCell<HashSet<SocketAddr>>>,
+        lose: Lose,
     ) {
         let mut upstreams: HashMap<SocketAddr, Rc<UdpSocket>> = HashMap::new();
         let mut buf = [0u8; 8192];
@@ -569,18 +1014,32 @@ mod tests {
                     let upstream = Rc::new(UdpSocket::bind("127.0.0.1:0").await.expect("bind"));
                     upstream.connect(server).await.expect("connect");
                     upstreams.insert(client, upstream.clone());
-                    spawn_local(relay_back(upstream.clone(), front.clone(), client));
+                    spawn_local(relay_back(
+                        upstream.clone(),
+                        front.clone(),
+                        client,
+                        lose.clone(),
+                    ));
                     upstream
                 }
             };
-            let _ = upstream.send(&buf[..len]).await;
+            if !lose(&buf[..len]) {
+                let _ = upstream.send(&buf[..len]).await;
+            }
         }
     }
 
-    async fn relay_back(upstream: Rc<UdpSocket>, front: Rc<UdpSocket>, client: SocketAddr) {
+    async fn relay_back(
+        upstream: Rc<UdpSocket>,
+        front: Rc<UdpSocket>,
+        client: SocketAddr,
+        lose: Lose,
+    ) {
         let mut buf = [0u8; 8192];
         while let Ok(len) = upstream.recv(&mut buf).await {
-            let _ = front.send_to(&buf[..len], client).await;
+            if !lose(&buf[..len]) {
+                let _ = front.send_to(&buf[..len], client).await;
+            }
         }
     }
 
@@ -588,7 +1047,10 @@ mod tests {
     async fn serve(conn: ArcConn, events: Rc<RefCell<Vec<ProtoEvent>>>) {
         let mut buf = [0u8; MAX_EVENT_SIZE];
         while conn.recv(&mut buf).await.is_ok() {
-            let event: ProtoEvent = buf.try_into().expect("event");
+            // an old peer skips what it doesn't know
+            let Ok(event) = ProtoEvent::try_from(buf) else {
+                continue;
+            };
             events.borrow_mut().push(event);
             if matches!(event, ProtoEvent::Ping) {
                 let (buf, len) = ProtoEvent::Pong(true).into();
@@ -598,23 +1060,37 @@ mod tests {
     }
 
     /// the local machine with `peer` as its only client
-    struct Local {
-        connection: LanMouseConnection,
+    pub(crate) struct Local {
+        pub(crate) connection: LanMouseConnection,
         client_manager: ClientManager,
-        handle: ClientHandle,
+        pub(crate) handle: ClientHandle,
         refused: Receiver<String>,
+        pub(crate) authorized_keys: AuthorizedKeys,
     }
 
     impl Local {
         fn new(cert: Certificate, authorized_keys: AuthorizedKeys, peer: &Peer) -> Self {
+            Self::to(cert, authorized_keys, peer.addr)
+        }
+
+        pub(crate) fn to(
+            cert: Certificate,
+            authorized_keys: AuthorizedKeys,
+            peer: SocketAddr,
+        ) -> Self {
             let client_manager = ClientManager::default();
             let handle = client_manager.add_client();
-            client_manager.set_fix_ips(handle, vec![peer.addr.ip()]);
-            client_manager.set_port(handle, peer.addr.port());
+            client_manager.set_fix_ips(handle, vec![peer.ip()]);
+            client_manager.set_port(handle, peer.port());
             let (refused_tx, refused) = channel();
-            let connection =
-                LanMouseConnection::new(cert, client_manager.clone(), authorized_keys, refused_tx);
+            let connection = LanMouseConnection::new(
+                cert,
+                client_manager.clone(),
+                authorized_keys.clone(),
+                refused_tx,
+            );
             Self {
+                authorized_keys,
                 connection,
                 client_manager,
                 handle,
@@ -622,7 +1098,7 @@ mod tests {
             }
         }
 
-        async fn send(&self, event: ProtoEvent) -> Result<(), LanMouseConnectionError> {
+        pub(crate) async fn send(&self, event: ProtoEvent) -> Result<(), LanMouseConnectionError> {
             self.connection.send(event, self.handle).await
         }
 
@@ -660,7 +1136,7 @@ mod tests {
         }
     }
 
-    async fn until(mut condition: impl AsyncFnMut() -> bool) {
+    pub(crate) async fn until(mut condition: impl AsyncFnMut() -> bool) {
         timeout(TIMEOUT, async {
             while !condition().await {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -670,11 +1146,11 @@ mod tests {
         .expect("condition not met in time");
     }
 
-    fn enter() -> ProtoEvent {
+    pub(crate) fn enter() -> ProtoEvent {
         ProtoEvent::Enter(Position::Left)
     }
 
-    fn key(key: u32) -> ProtoEvent {
+    pub(crate) fn key(key: u32) -> ProtoEvent {
         ProtoEvent::Input(Event::Keyboard(KeyboardEvent::Key {
             time: 0,
             key,
@@ -682,7 +1158,7 @@ mod tests {
         }))
     }
 
-    async fn local(test: impl Future<Output = ()>) {
+    pub(crate) async fn local(test: impl Future<Output = ()>) {
         LocalSet::new().run_until(test).await
     }
 
@@ -702,6 +1178,43 @@ mod tests {
             assert!(peer.records.borrow().contains(&APPLICATION_DATA));
             assert_eq!(peer.attempts.borrow().len(), 1);
             local.assert_nothing_reported().await;
+        })
+        .await
+    }
+
+    /// `serve` is such a peer: it announces nothing, and a frame would end its connection
+    #[tokio::test]
+    async fn a_peer_without_support_for_streams_gets_single_events() {
+        local(async {
+            let (here, there) = (certificate(), certificate());
+            let peer = Peer::start(accept_all(there.clone())).await;
+            let local = Local::new(here, keys([&there]), &peer);
+            local.send_until_received(enter(), &peer).await;
+            assert!(!local.connection.is_streaming(local.handle));
+            peer.events.borrow_mut().clear();
+
+            let sent = (0..50).map(key).chain([ProtoEvent::Leave(0)]);
+            for event in sent.clone() {
+                local.send(event).await.unwrap();
+            }
+            until(async || peer.received(ProtoEvent::Leave(0))).await;
+            let events = peer.events.take();
+            let received = events.iter().filter(|e| {
+                // more than one Enter may have been on its way
+                !matches!(e, ProtoEvent::Ping | ProtoEvent::Enter(_))
+            });
+            assert!(
+                received
+                    .map(|e| e.to_string())
+                    .eq(sent.map(|e| e.to_string()))
+            );
+
+            // the announcements along with the pings did no harm
+            tokio::time::sleep(Duration::from_millis(2500)).await;
+            local.send_until_received(key(99), &peer).await;
+            assert_eq!(peer.attempts.borrow().len(), 1);
+            // its `Leave` has no epoch
+            assert!(local.connection.is_current(local.handle, 0));
         })
         .await
     }

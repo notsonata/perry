@@ -1,0 +1,13 @@
+[package]
+name = "input-stream"
+description = "loss tolerant stream of input events over datagrams"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/notsonata/perry"
+publish = false
+
+[dependencies]
+input-event = { path = "../input-event", version = "0.4.0", default-features = false }
+lan-mouse-proto = { path = "../lan-mouse-proto", version = "0.3.0" }
+thiserror = "2.0.0"

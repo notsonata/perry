@@ -2035,6 +2035,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "input-stream"
+version = "0.1.0"
+dependencies = [
+ "input-event",
+ "lan-mouse-proto",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "ipnet"
 version = "2.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2212,6 +2221,7 @@ dependencies = [
  "input-capture",
  "input-emulation",
  "input-event",
+ "input-stream",
  "lan-mouse-cli",
  "lan-mouse-gtk",
  "lan-mouse-ipc",
