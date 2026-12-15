@@ -8,3 +8,4 @@ pub mod orphan;
 pub mod paths;
 pub mod permissions;
 pub mod state;
+pub mod uac_helper;

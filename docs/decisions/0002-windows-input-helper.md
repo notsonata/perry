@@ -13,7 +13,7 @@
 5. **Not on the lock or login screen.** The agent refuses while the session is locked, not the active one, or while it cannot tell.
 6. **Bounded.** One overlapped round trip with a 50 ms limit; after a failure the helper is left alone for 1 s.
 7. **The daemon alone tracks held keys.** It already sends a refused release again, through either path. A second list in the agent could disagree with it.
-8. **Installed once, from an elevated terminal:** `perry-input-helper install` copies it to `%ProgramFiles%\Perry` and registers the service, then waits until the agent answers; if it does not, the previous state is restored. `uninstall` removes all of it.
+8. **Installed once,** from Perry's menu ("Allow input on UAC prompts", after a confirmation that names the risk) or an elevated terminal: `perry-input-helper install` copies it to `%ProgramFiles%\Perry` and registers the service, then waits until the agent answers; if it does not, the previous state is restored. `uninstall` removes all of it.
 
 ## Rejected
 

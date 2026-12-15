@@ -4,7 +4,7 @@ use lan_mouse_ipc::{ClientHandle, Position, Status};
 
 use crate::{
     permissions::Permissions,
-    state::{Process, State, short_fingerprint},
+    state::{Process, State, UacHelper, short_fingerprint},
 };
 
 const MAX_ERROR_CHARS: usize = 90;
@@ -28,6 +28,9 @@ pub enum Action {
     Relaunch,
     SetLaunchAtLogin(bool),
     OpenLoginItems,
+    /// install the Windows input helper, or repair it
+    InstallUacHelper,
+    RemoveUacHelper,
     Quit,
 }
 
@@ -43,6 +46,7 @@ pub enum Entry {
     Check {
         label: String,
         checked: bool,
+        enabled: bool,
         action: Action,
     },
     Submenu {
@@ -91,6 +95,11 @@ fn same_target(a: &Action, b: &Action) -> bool {
         // the flag follows the check mark; the item stays the peer's
         (Action::SetActive(a, _), Action::SetActive(b, _)) => a == b,
         (Action::SetLaunchAtLogin(_), Action::SetLaunchAtLogin(_)) => true,
+        // the same item, whichever way a click would go
+        (
+            Action::InstallUacHelper | Action::RemoveUacHelper,
+            Action::InstallUacHelper | Action::RemoveUacHelper,
+        ) => true,
         _ => a == b,
     }
 }
@@ -144,6 +153,26 @@ fn emulation_unverified(state: &State) -> bool {
     state.permissions().is_some()
         && *state.process() == Process::Adopted
         && state.emulation() == Some(Status::Enabled)
+}
+
+/// A running service is removed by a click; one that is installed but not
+/// running is installed again, which repairs it.
+fn uac_helper_entry(helper: UacHelper, busy: bool) -> Entry {
+    let (label, action) = match (helper.installed, helper.running) {
+        (true, true) => ("Allow input on UAC prompts", Action::RemoveUacHelper),
+        (true, false) => (
+            "Allow input on UAC prompts (not running)",
+            Action::InstallUacHelper,
+        ),
+        (false, _) => ("Allow input on UAC prompts", Action::InstallUacHelper),
+    };
+    Entry::Check {
+        label: label.to_owned(),
+        checked: helper.installed,
+        // a second install or removal cannot start meanwhile
+        enabled: !busy,
+        action,
+    }
 }
 
 pub fn menu_model(state: &State) -> Vec<Entry> {
@@ -206,6 +235,7 @@ pub fn menu_model(state: &State) -> Vec<Entry> {
         menu.push(Entry::Check {
             label: format!("{name} ({})", peer.config.pos),
             checked: peer.state.active,
+            enabled: true,
             action: Action::SetActive(handle, !peer.state.active),
         });
         let positions = [
@@ -221,6 +251,7 @@ pub fn menu_model(state: &State) -> Vec<Entry> {
                 .map(|pos| Entry::Check {
                     label: pos.to_string(),
                     checked: peer.config.pos == pos,
+                    enabled: true,
                     action: Action::SetPosition(handle, pos),
                 })
                 .collect(),
@@ -260,11 +291,15 @@ pub fn menu_model(state: &State) -> Vec<Entry> {
         menu.push(Entry::Check {
             label: label.to_owned(),
             checked: registered,
+            enabled: true,
             action: Action::SetLaunchAtLogin(!registered),
         });
         if login_item.needs_approval {
             menu.push(item("Open Login Items settings…", Action::OpenLoginItems));
         }
+    }
+    if let Some(helper) = state.uac_helper() {
+        menu.push(uac_helper_entry(helper, state.uac_helper_busy()));
     }
     menu.push(Entry::Separator);
 
@@ -589,6 +624,7 @@ mod tests {
         assert!(menu.contains(&Entry::Check {
             label: "Launch at login (needs approval)".to_owned(),
             checked: true,
+            enabled: true,
             // a click unregisters, rather than registering again
             action: Action::SetLaunchAtLogin(false),
         }));
@@ -598,8 +634,100 @@ mod tests {
         assert!(menu_model(&state).contains(&Entry::Check {
             label: "Launch at login".to_owned(),
             checked: false,
+            enabled: true,
             action: Action::SetLaunchAtLogin(true),
         }));
+    }
+
+    fn uac_entry(menu: &[Entry]) -> Option<&Entry> {
+        menu.iter().find(|entry| {
+            matches!(entry, Entry::Check { label, .. } if label.starts_with("Allow input on UAC"))
+        })
+    }
+
+    fn uac_state(installed: bool, running: bool, busy: bool) -> State {
+        let mut state = State::default();
+        state.set_uac_helper(Some(UacHelper { installed, running }));
+        state.set_uac_helper_busy(busy);
+        state
+    }
+
+    #[test]
+    fn the_uac_item_is_hidden_where_unsupported() {
+        let menu = menu_model(&State::default());
+        assert!(uac_entry(&menu).is_none());
+        // the helper may be hidden again after it was shown
+        let mut state = uac_state(false, false, false);
+        state.set_uac_helper(None);
+        assert!(uac_entry(&menu_model(&state)).is_none());
+    }
+
+    #[test]
+    fn the_uac_item_offers_the_install_while_off() {
+        let menu = menu_model(&uac_state(false, false, false));
+        assert_eq!(
+            uac_entry(&menu),
+            Some(&Entry::Check {
+                label: "Allow input on UAC prompts".to_owned(),
+                checked: false,
+                enabled: true,
+                action: Action::InstallUacHelper,
+            })
+        );
+    }
+
+    #[test]
+    fn the_uac_item_offers_the_removal_while_running() {
+        let menu = menu_model(&uac_state(true, true, false));
+        assert_eq!(
+            uac_entry(&menu),
+            Some(&Entry::Check {
+                label: "Allow input on UAC prompts".to_owned(),
+                checked: true,
+                enabled: true,
+                action: Action::RemoveUacHelper,
+            })
+        );
+    }
+
+    #[test]
+    fn an_installed_but_stopped_service_is_repaired_by_a_click() {
+        let menu = menu_model(&uac_state(true, false, false));
+        assert_eq!(
+            uac_entry(&menu),
+            Some(&Entry::Check {
+                label: "Allow input on UAC prompts (not running)".to_owned(),
+                checked: true,
+                enabled: true,
+                action: Action::InstallUacHelper,
+            })
+        );
+    }
+
+    #[test]
+    fn the_uac_item_is_disabled_while_a_change_is_under_way() {
+        for (installed, running) in [(false, false), (true, true), (true, false)] {
+            let menu = menu_model(&uac_state(installed, running, true));
+            assert!(
+                matches!(uac_entry(&menu), Some(Entry::Check { enabled: false, .. })),
+                "{installed} {running}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_uac_item_changes_in_place() {
+        let off = menu_model(&uac_state(false, false, false));
+        let busy = menu_model(&uac_state(false, false, true));
+        let on = menu_model(&uac_state(true, true, false));
+        let stopped = menu_model(&uac_state(true, false, false));
+        for next in [&busy, &on, &stopped] {
+            assert_eq!(menu_update(Some(&off), next), Update::InPlace);
+        }
+        assert_eq!(menu_update(Some(&on), &stopped), Update::InPlace);
+        // appearing or disappearing needs a new menu
+        let hidden = menu_model(&State::default());
+        assert_eq!(menu_update(Some(&hidden), &off), Update::Replace);
     }
 
     #[test]

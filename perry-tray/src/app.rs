@@ -9,12 +9,15 @@ use std::{
 };
 
 use lan_mouse_ipc::{FrontendEvent, FrontendRequest};
+#[cfg(windows)]
+use perry_tray::uac_helper;
 use perry_tray::{
     icon::{IconState, Settle, icon_state},
     menu::{Action, menu_model},
     paths,
     permissions::{Permissions, Reaction, reactions},
-    state::{LoginItem, Process, State, approval_description, short_fingerprint},
+    state::{LoginItem, Process, State, UacHelper, approval_description, short_fingerprint},
+    uac_helper::{Command, Outcome},
 };
 use tao::{
     event::{Event, StartCause},
@@ -28,7 +31,7 @@ use tray_icon::{
 #[cfg(target_os = "macos")]
 use crate::macos::{privacy, process};
 #[cfg(windows)]
-use crate::windows::process;
+use crate::windows::{process, uac};
 use crate::{
     autostart, instance, ipc, logging,
     platform::{self, Decision},
@@ -45,6 +48,12 @@ enum UserEvent {
     /// "Launch at login" may have been changed in System Settings
     #[cfg_attr(windows, allow(dead_code))]
     LoginItem(Option<LoginItem>),
+    /// the helper service for UAC prompts was found changed
+    #[cfg_attr(not(windows), allow(dead_code))]
+    UacHelper(Option<UacHelper>),
+    /// the helper was installed or removed, or not
+    #[cfg_attr(not(windows), allow(dead_code))]
+    UacHelperDone(Outcome),
     Menu(MenuId),
     /// the answer to a dialog opened during `session`
     Approval {
@@ -185,6 +194,8 @@ impl App {
         #[cfg(target_os = "macos")]
         self.check_permissions();
         self.state.set_login_item(autostart::item());
+        #[cfg(windows)]
+        self.start_uac_helper();
         let icon = self.icon_state();
         self.tray = Some(Tray::new(icon)?);
         self.refresh();
@@ -361,6 +372,14 @@ impl App {
             UserEvent::Daemon(process) => self.state.set_process(process),
             UserEvent::Permissions(permissions) => self.permissions_changed(permissions),
             UserEvent::LoginItem(login_item) => self.state.set_login_item(login_item),
+            UserEvent::UacHelper(helper) => self.state.set_uac_helper(helper),
+            UserEvent::UacHelperDone(outcome) => {
+                self.state.set_uac_helper_busy(false);
+                // declining is a decision, not an error
+                if let Outcome::Failed(error) = outcome {
+                    self.report_error(error);
+                }
+            }
             UserEvent::Approval {
                 session,
                 fingerprint,
@@ -506,6 +525,8 @@ impl App {
                 self.state.set_login_item(autostart::item());
             }
             Action::OpenLoginItems => autostart::open_approval_settings(),
+            Action::InstallUacHelper => self.change_uac_helper(Command::Install),
+            Action::RemoveUacHelper => self.change_uac_helper(Command::Uninstall),
             Action::SetActive(handle, active) => {
                 self.request(FrontendRequest::Activate(handle, active));
             }
@@ -554,6 +575,77 @@ impl App {
         let _ = self.proxy.send_event(UserEvent::Refresh);
         false
     }
+
+    /// show the helper's state, and follow it
+    #[cfg(windows)]
+    fn start_uac_helper(&mut self) {
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let beside = uac_helper::beside(&exe);
+        match uac::read(&beside) {
+            Ok(helper) => self.state.set_uac_helper(helper),
+            Err(e) => log::warn!("cannot read the state of the UAC helper: {e}"),
+        }
+        let proxy = self.proxy.clone();
+        let watching = uac::watch(beside, move |helper| {
+            proxy.send_event(UserEvent::UacHelper(helper)).is_ok()
+        });
+        if let Err(e) = watching {
+            log::error!("cannot watch the UAC helper: {e}");
+        }
+    }
+
+    /// Ask, then run the helper elevated. Neither blocks: the answer, the Windows
+    /// prompt and the helper itself are waited for on another thread, and the
+    /// menu item stays disabled until [`UserEvent::UacHelperDone`].
+    #[cfg(windows)]
+    fn change_uac_helper(&mut self, command: Command) {
+        if self.state.uac_helper_busy() {
+            return;
+        }
+        let exe = match std::env::current_exe() {
+            Ok(exe) => exe,
+            Err(e) => return self.report_error(format!("cannot locate the UAC helper: {e}")),
+        };
+        let beside = uac_helper::beside(&exe);
+        let installed = uac::installed_program();
+        let Some(program) =
+            uac_helper::choose_program(&beside, installed.as_deref(), |p| p.is_file())
+        else {
+            return self.report_error(format!(
+                "{} is not next to perry.exe",
+                uac_helper::HELPER_EXE
+            ));
+        };
+        self.state.set_uac_helper_busy(true);
+        let confirmation = uac_helper::confirmation(command);
+        let proxy = self.proxy.clone();
+        platform::ask_confirmation(confirmation.title, &confirmation.text, move |decision| {
+            let outcome = match decision {
+                Decision::Allow => {
+                    log::info!("running {} {}", program.display(), command.arg());
+                    let ran = uac::run(command, &program);
+                    log::info!("{} {}: {ran:?}", program.display(), command.arg());
+                    let outcome = uac_helper::outcome(command, ran);
+                    if let Outcome::Failed(_) = outcome {
+                        log::error!("{}", uac_helper::failure_hint(command, &program));
+                    }
+                    outcome
+                }
+                Decision::Ignore => Outcome::Declined,
+            };
+            // if it cannot be read, the watch catches up
+            uac::publish(&beside, |helper| {
+                proxy.send_event(UserEvent::UacHelper(helper)).is_ok()
+            });
+            let _ = proxy.send_event(UserEvent::UacHelperDone(outcome));
+        });
+    }
+
+    /// only reachable on Windows, where the menu offers it
+    #[cfg(not(windows))]
+    fn change_uac_helper(&mut self, _command: Command) {}
 
     fn error_sender(&self) -> impl FnOnce(String) + Send + 'static {
         let proxy = self.proxy.clone();

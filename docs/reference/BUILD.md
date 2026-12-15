@@ -263,6 +263,8 @@ Windows refuses input from normal apps on UAC prompts and in administrator windo
 
 **Security:** with the helper installed, the paired Mac and any program that can control Perry or runs under your Windows account can answer UAC prompts, and so get administrator rights. They cannot type a password they do not know. Don't install it on a PC you share with people you don't trust; the ADR has the details.
 
+Build it into the same folder as `perry.exe`. Perry's menu then has **Allow input on UAC prompts**, which installs and removes it after a confirmation. The same from a terminal:
+
 ```powershell
 cargo build --release -p perry-input-helper
 .\target\release\perry-input-helper.exe install     # elevated PowerShell; also updates an installed copy

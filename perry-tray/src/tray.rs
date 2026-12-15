@@ -208,16 +208,22 @@ fn apply(items: &[Item], old: &[Entry], new: &[Entry], actions: &mut HashMap<Men
             (
                 Item::Check(item),
                 Entry::Check {
-                    label: old_label, ..
+                    label: old_label,
+                    enabled: was_enabled,
+                    ..
                 },
                 Entry::Check {
                     label,
                     checked,
+                    enabled,
                     action,
                 },
             ) => {
                 if old_label != label {
                     item.set_text(text(label));
+                }
+                if was_enabled != enabled {
+                    item.set_enabled(*enabled);
                 }
                 // always: a click has toggled the native mark
                 item.set_checked(*checked);
@@ -264,10 +270,15 @@ impl Ids {
                 *enabled,
                 None::<Accelerator>,
             )),
-            Entry::Check { label, checked, .. } => Item::Check(CheckMenuItem::with_id(
+            Entry::Check {
+                label,
+                checked,
+                enabled,
+                ..
+            } => Item::Check(CheckMenuItem::with_id(
                 self.id(),
                 text(label),
-                true,
+                *enabled,
                 *checked,
                 None::<Accelerator>,
             )),

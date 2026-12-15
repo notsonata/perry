@@ -113,19 +113,29 @@ fn alert_decision(result: &MessageDialogResult) -> Decision {
 /// "Yes", so the message box is shown directly.
 #[cfg(windows)]
 pub fn ask_approval(fingerprint: &str, done: impl FnOnce(Decision) + Send + 'static) {
+    let text = format!(
+        "{}\n\nYes = allow this device.\nNo or Cancel = ignore it.",
+        approval_text(fingerprint)
+    );
+    ask_confirmation(DIALOG_TITLE, &text, done);
+}
+
+/// Ask whether to go on; only "Yes" does. Returns immediately; `done` is called
+/// from another thread.
+///
+/// "No" is the default button, and Escape and the close box mean "No" as well
+/// (they give `IDCANCEL`, which a plain Yes/No box has none of).
+#[cfg(windows)]
+pub fn ask_confirmation(title: &str, text: &str, done: impl FnOnce(Decision) + Send + 'static) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         IDYES as SYSTEM_IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_SETFOREGROUND, MB_TOPMOST,
         MB_YESNOCANCEL, MessageBoxW,
     };
     const _: () = assert!(IDYES == SYSTEM_IDYES);
 
-    let text = wide(&format!(
-        "{}\n\nYes = allow this device.\nNo or Cancel = ignore it.",
-        approval_text(fingerprint)
-    ));
-    let title = wide(DIALOG_TITLE);
+    let text = wide(text);
+    let title = wide(title);
     thread::spawn(move || {
-        // "No" is the default button; Escape and the close box give IDCANCEL
         let style = MB_YESNOCANCEL | MB_DEFBUTTON2 | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST;
         // SAFETY: both strings are NUL terminated and outlive the call
         let result =

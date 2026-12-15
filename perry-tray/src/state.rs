@@ -20,6 +20,14 @@ pub struct LoginItem {
     pub needs_approval: bool,
 }
 
+/// "Allow input on UAC prompts" (Windows): the helper service of ADR 0002
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UacHelper {
+    /// the service is registered
+    pub installed: bool,
+    pub running: bool,
+}
+
 /// The daemon process, as seen by the supervisor.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Process {
@@ -153,6 +161,10 @@ pub struct State {
     permissions: Option<Permissions>,
     /// `None` hides "Launch at login"
     login_item: Option<LoginItem>,
+    /// `None` hides "Allow input on UAC prompts"
+    uac_helper: Option<UacHelper>,
+    /// installing or removing the helper is asked about or under way
+    uac_helper_busy: bool,
     /// whether Perry runs from an app bundle it can reopen
     relaunchable: bool,
 }
@@ -275,6 +287,22 @@ impl State {
 
     pub fn login_item(&self) -> Option<LoginItem> {
         self.login_item
+    }
+
+    pub fn set_uac_helper(&mut self, uac_helper: Option<UacHelper>) {
+        self.uac_helper = uac_helper;
+    }
+
+    pub fn uac_helper(&self) -> Option<UacHelper> {
+        self.uac_helper
+    }
+
+    pub fn set_uac_helper_busy(&mut self, busy: bool) {
+        self.uac_helper_busy = busy;
+    }
+
+    pub fn uac_helper_busy(&self) -> bool {
+        self.uac_helper_busy
     }
 
     pub fn set_relaunchable(&mut self, relaunchable: bool) {
