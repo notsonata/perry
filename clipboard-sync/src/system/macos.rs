@@ -1,6 +1,6 @@
 use super::{Access, MAX_UNITS, ReadText, SystemClipboard, WriteError};
 use objc2::{msg_send, rc::autoreleasepool, runtime::NSObjectProtocol, sel};
-use objc2_app_kit::{NSPasteboard, NSPasteboardTypeString};
+use objc2_app_kit::{NSPasteboard, NSPasteboardContentsOptions, NSPasteboardTypeString};
 use objc2_foundation::NSString;
 
 /// marks of content that is not for others, see <https://nspasteboard.org>
@@ -82,7 +82,8 @@ fn read_text(pasteboard: &NSPasteboard) -> ReadText {
 }
 
 fn write_text(pasteboard: &NSPasteboard, text: &str) -> Result<(), WriteError> {
-    pasteboard.clearContents();
+    // only for this Mac: Universal Clipboard would pass it on to other devices
+    pasteboard.prepareForNewContentsWithOptions(NSPasteboardContentsOptions::CurrentHostOnly);
     // SAFETY: a constant exported by AppKit
     let string_type = unsafe { NSPasteboardTypeString };
     match pasteboard.setString_forType(&NSString::from_str(text), string_type) {

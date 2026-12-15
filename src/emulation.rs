@@ -242,7 +242,7 @@ impl ListenTask {
 
     fn input(&self, addr: SocketAddr, event: Event) {
         if !is_known(&event) {
-            log::debug!("ignoring {event} from {addr}: unknown key or button");
+            log::debug!("ignoring an unknown key or button from {addr}");
         } else if self.input_gate.is_open(addr) {
             self.emulation_proxy.consume(event, addr);
         }
@@ -316,7 +316,7 @@ impl ListenTask {
                         log::trace!("{event} <-<-<-<-<- {addr}");
                         // a connection that has gone must not act any more
                         if !self.may_act(addr).await {
-                            log::debug!("ignoring {event} from {addr}: no longer connected");
+                            log::debug!("ignoring a message from {addr}: no longer connected");
                             continue;
                         }
                         last_response.insert(addr, Instant::now());
@@ -326,7 +326,7 @@ impl ListenTask {
                             ProtoEvent::Enter(_) | ProtoEvent::Leave(_) | ProtoEvent::Input(_)
                                 if uses_stream =>
                             {
-                                log::debug!("ignoring {event} from {addr}: it uses a stream");
+                                log::debug!("ignoring a single event from {addr}: it uses a stream");
                             }
                             ProtoEvent::Enter(pos) => {
                                 if self.enter(addr, pos).await {

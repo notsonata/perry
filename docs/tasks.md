@@ -148,7 +148,9 @@ Reported 2026-12-15. Recorded on both machines and compared event by event; numb
 
 Asked for 2026-12-15. Design: [ADR 0004](decisions/0004-clipboard-text.md).
 
-To check on the machines: copy and paste in both directions, also several lines (line breaks in Notepad) and a long text while typing; a password from a password manager does not arrive; the question of macOS names Perry, comes at most once per copy, and "Always Allow" stops it; with access denied the menu offers the setting and its link opens the right pane; switching off and on. On Windows check the writing first: `clipboard-win` opens the clipboard without a window, which Microsoft documents as a possible failure.
+To check on the machines: copy and paste in both directions, also several lines (line breaks in Notepad) and a long text while typing; the question of macOS names Perry, comes at most once per copy, and "Always Allow" stops it; with access denied the menu offers the setting and its link opens the right pane; switching off and on. On Windows check the writing first: `clipboard-win` opens the clipboard without a window, which Microsoft documents as a possible failure.
+
+The user confirmed on 2026-12-15 that it works in both directions. Passwords that the password manager does not mark do arrive, which is fine for them as long as nothing leaks. Since then received text is kept out of the Windows clipboard history, the cloud clipboard and Universal Clipboard; to check: text copied on the Mac is not listed under Win+V.
 
 Known and accepted: switching sharing off and on again within a moment can be missed while macOS shows its question; switching the receiving side off and on during a transfer loses that text.
 

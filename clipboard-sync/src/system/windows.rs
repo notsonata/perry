@@ -5,6 +5,12 @@ use clipboard_win::{Clipboard, formats::CF_UNICODETEXT, raw};
 /// attempts to open the clipboard, 5 ms apart; the caller tries again later
 const ATTEMPTS: usize = 5;
 
+/// Windows keeps texts with these set to 0 out of the clipboard history and does not upload
+/// them. A received text may be a password whose mark was lost on the way here.
+const KEEP_OUT: [&str; 2] = ["CanIncludeInClipboardHistory", "CanUploadToCloudClipboard"];
+/// tells our own texts from those that others have marked like this
+const WRITTEN_HERE: &str = "io.github.notsonata.perry.received";
+
 pub(super) struct General;
 
 pub(super) fn system() -> Option<General> {
@@ -49,7 +55,17 @@ impl SystemClipboard for General {
     fn write_text(&mut self, text: &str) -> Result<(), WriteError> {
         let text = with_crlf(text);
         let _open = Clipboard::new_attempts(ATTEMPTS).map_err(|_| WriteError::Busy)?;
-        raw::set_string(&text).map_err(|_| WriteError::Failed)
+        raw::set_string(&text).map_err(|_| WriteError::Failed)?;
+        for name in KEEP_OUT.into_iter().chain([WRITTEN_HERE]) {
+            let marked = raw::register_format(name)
+                .is_some_and(|format| raw::set_without_clear(format.get(), &[0; 4]).is_ok());
+            if !marked {
+                // better no text than one that ends up where it should not
+                let _ = raw::empty();
+                return Err(WriteError::Failed);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -63,6 +79,9 @@ fn is_private() -> bool {
     };
     if format("ExcludeClipboardContentFromMonitorProcessing").is_some() {
         return true;
+    }
+    if format(WRITTEN_HERE).is_some() {
+        return false;
     }
     format("CanIncludeInClipboardHistory").is_some_and(|format| {
         let mut value = vec![];

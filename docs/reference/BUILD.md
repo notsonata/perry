@@ -265,6 +265,7 @@ Names are `ctrl`, `shift`, `alt` and `meta` (Cmd or the Windows key); each cover
 Text copied on one machine can be pasted on the other, in both directions, as long as the machines are connected and have approved each other. Images, files and texts over 1 MB are not shared, nor is what password managers mark as private. Design: [ADR 0004](../decisions/0004-clipboard-text.md).
 
 - **Switch:** "Share clipboard text" in Perry's menu, or `clipboard = false` at the top of `config.toml`. It is on by default, and switching it off on one machine stops both directions there.
+- **Passwords:** if a password manager does not mark a password as private, it is shared like any text. It travels encrypted, only between your approved machines, and is never logged or saved. On the machine it arrives at, it stays out of the Windows clipboard history (Win+V), the cloud clipboard and Universal Clipboard, so text from the Mac never appears under Win+V.
 - **macOS permission:** macOS asks before Perry may read what other apps copied, possibly at every copy. Choose "Always Allow" for Perry under System Settings → Privacy & Security → Paste from Other Apps. If access is denied, text from the other machine still arrives, and the menu offers a way to the setting.
 
 ## Input helper for UAC prompts (Windows)

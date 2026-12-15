@@ -416,9 +416,8 @@ impl PeerTransform {
         let keys = std::mem::take(&mut self.emulated)
             .into_keys()
             .map(|key| {
-                if let Ok(name) = Linux::try_from(key) {
-                    log::warn!("releasing stuck key: {name:?}");
-                }
+                // not which one: it may be part of what the user types
+                log::warn!("releasing a key that was still held");
                 Event::Keyboard(KeyboardEvent::Key {
                     time: 0,
                     key,
