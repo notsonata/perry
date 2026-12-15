@@ -1,0 +1,415 @@
+//! What the window knows and what follows from it, without drawing anything.
+
+use std::{
+    collections::{BTreeMap, BTreeSet, HashSet},
+    time::{Duration, Instant, SystemTime},
+};
+
+use lan_mouse_ipc::{
+    ClientConfig, ClientHandle, ClientState, ClipboardStatus, FrontendEvent, FrontendRequest,
+    IncomingSettings, Position,
+};
+use perry_tray::{
+    control::{Page, Service, Status, ToApp, ToWindow},
+    state::approval_description,
+};
+
+use super::{address::Address, settings::InputSettings};
+
+/// decides the wording and which settings there are
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Os {
+    Mac,
+    Windows,
+}
+
+impl Os {
+    pub const THIS: Self = if cfg!(windows) {
+        Self::Windows
+    } else {
+        Self::Mac
+    };
+}
+
+/// what the window wants to have done
+#[derive(Clone, Debug, PartialEq)]
+pub enum Effect {
+    App(ToApp),
+    Service(FrontendRequest),
+    Copy(String),
+}
+
+/// what the service said since it was connected
+#[derive(Debug, Default)]
+pub struct Remote {
+    /// `None` until it has sent the list
+    pub devices: Option<BTreeMap<ClientHandle, Device>>,
+    /// (name, fingerprint), in the order shown
+    pub allowed: Option<BTreeSet<(String, String)>>,
+    pub fingerprint: Option<String>,
+    pub clipboard: Option<ClipboardStatus>,
+    pub input: InputSettings,
+}
+
+#[derive(Clone, Debug)]
+pub struct Device {
+    pub config: ClientConfig,
+    pub state: ClientState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Connection {
+    Off,
+    LookingUp,
+    AddressNotFound,
+    NotConnected,
+    Connecting,
+    Connected,
+}
+
+impl Device {
+    pub fn address(&self) -> Address {
+        let mut ips = self.config.fix_ips.clone();
+        // the service keeps them in no particular order
+        ips.sort();
+        Address {
+            hostname: self.config.hostname.clone().filter(|h| !h.is_empty()),
+            ips,
+        }
+    }
+
+    pub fn name(&self) -> String {
+        let Address { hostname, ips } = self.address();
+        hostname
+            .or_else(|| ips.first().map(ToString::to_string))
+            .unwrap_or_else(|| "Unnamed device".to_owned())
+    }
+
+    pub fn connection(&self) -> Connection {
+        let state = &self.state;
+        match state.active_addr {
+            _ if !state.active => Connection::Off,
+            Some(_) if state.alive => Connection::Connected,
+            Some(_) => Connection::Connecting,
+            None if !state.ips.is_empty() => Connection::NotConnected,
+            None if state.resolving => Connection::LookingUp,
+            None => Connection::AddressNotFound,
+        }
+    }
+}
+
+/// Whether the pages that need the service can be used.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Availability {
+    Ready,
+    /// on its way
+    Wait(&'static str),
+    Stopped,
+    NeedsPermission,
+    Failed,
+}
+
+/// The one thing that is wrong, the most important first.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Problem {
+    pub text: String,
+    pub fix: Fix,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Fix {
+    App(&'static str, ToApp),
+    ShowLogs,
+    /// nothing to do about it
+    Dismiss,
+}
+
+#[derive(Debug)]
+pub struct Model {
+    pub os: Os,
+    pub page: Page,
+    pub status: Option<Status>,
+    /// `None` while there is no connection
+    remote: Option<Remote>,
+    /// asked the service for a new device, which is to be set up like this
+    adding: Option<(Address, Position)>,
+    /// fingerprints that were answered, until the app has taken them off its list
+    answered: HashSet<String>,
+    /// a problem only the window knows about
+    notice: Option<String>,
+}
+
+impl Model {
+    pub fn new(os: Os) -> Self {
+        Self {
+            os,
+            page: Page::default(),
+            status: None,
+            remote: None,
+            adding: None,
+            answered: HashSet::new(),
+            notice: None,
+        }
+    }
+
+    /// Returns whether the window has to come to the front.
+    pub fn app(&mut self, message: ToWindow) -> bool {
+        match message {
+            ToWindow::Status(status) => {
+                self.answered.retain(|fp| status.pending.contains(fp));
+                self.status = Some(*status);
+                false
+            }
+            ToWindow::Show(page) => {
+                self.page = page.unwrap_or(self.page);
+                true
+            }
+        }
+    }
+
+    pub fn connected(&mut self) {
+        self.disconnected();
+        self.remote = Some(Remote::default());
+    }
+
+    /// Handles mean nothing on the next connection, so nothing is kept.
+    pub fn disconnected(&mut self) {
+        self.remote = None;
+        self.answered.clear();
+        if self.adding.take().is_some() {
+            self.notice = Some("Perry was stopped before the device was added.".to_owned());
+        }
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.remote.is_some()
+    }
+
+    pub fn event(&mut self, event: FrontendEvent, now: Instant, out: &mut Vec<Effect>) {
+        let Some(remote) = &mut self.remote else {
+            return;
+        };
+        match event {
+            FrontendEvent::Enumerate(clients) => {
+                let device = |(handle, config, state)| (handle, Device { config, state });
+                remote.devices = Some(clients.into_iter().map(device).collect());
+            }
+            FrontendEvent::Created(handle, config, state) => {
+                let new = config == ClientConfig::default() && !state.active;
+                let device = Device { config, state };
+                remote
+                    .devices
+                    .get_or_insert_default()
+                    .insert(handle, device);
+                // others may add devices as well, but not empty ones at the same time
+                if let Some((address, position)) = self.adding.take_if(|_| new) {
+                    out.extend(address_requests(handle, &Address::default(), &address));
+                    out.push(Effect::Service(FrontendRequest::UpdatePosition(
+                        handle, position,
+                    )));
+                    out.push(Effect::Service(FrontendRequest::Activate(handle, true)));
+                }
+            }
+            FrontendEvent::State(handle, config, state) => {
+                let device = Device { config, state };
+                remote
+                    .devices
+                    .get_or_insert_default()
+                    .insert(handle, device);
+            }
+            FrontendEvent::Deleted(handle) | FrontendEvent::NoSuchClient(handle) => {
+                remote.devices.get_or_insert_default().remove(&handle);
+            }
+            FrontendEvent::AuthorizedUpdated(keys) => {
+                let allowed = keys.into_iter().map(|(fp, name)| (name, fp));
+                remote.allowed = Some(allowed.collect());
+            }
+            FrontendEvent::PublicKeyFingerprint(fp) => remote.fingerprint = Some(fp),
+            FrontendEvent::ClipboardStatus(status) => remote.clipboard = Some(status),
+            FrontendEvent::Incoming(settings) => remote.input.received(settings, now),
+            FrontendEvent::Error(error) => {
+                remote.input.refused();
+                self.notice = Some(error);
+            }
+            // the app's business; it puts new devices on its list of pending ones
+            FrontendEvent::PortChanged(..)
+            | FrontendEvent::CaptureStatus(_)
+            | FrontendEvent::EmulationStatus(_)
+            | FrontendEvent::Controlling(_)
+            | FrontendEvent::DeviceConnected { .. }
+            | FrontendEvent::DeviceEntered { .. }
+            | FrontendEvent::IncomingDisconnected(_)
+            | FrontendEvent::ConnectionAttempt { .. } => {}
+        }
+    }
+
+    /// Send edited input settings if it is time to. Returns how long it is until then.
+    pub fn send_settings(&mut self, now: Instant, out: &mut Vec<Effect>) -> Option<Duration> {
+        let input = &mut self.remote.as_mut()?.input;
+        if let Some(settings) = input.take_due(now) {
+            out.push(Effect::Service(FrontendRequest::SetIncoming(settings)));
+        }
+        input.due().map(|due| due - now)
+    }
+
+    /// what must not get lost when the window closes
+    pub fn closing(&mut self, now: Instant, out: &mut Vec<Effect>) {
+        let remote = self.remote.as_mut();
+        if let Some(settings) = remote.and_then(|r| r.input.take_unsent(now)) {
+            out.push(Effect::Service(FrontendRequest::SetIncoming(settings)));
+        }
+    }
+
+    pub fn service(&self) -> Option<&Service> {
+        self.status.as_ref().map(|s| &s.service)
+    }
+
+    /// whether it is worth connecting to it
+    pub fn service_may_run(&self) -> bool {
+        // it may also run while a permission is missing
+        let service = self.service();
+        matches!(
+            service,
+            Some(Service::Running | Service::Foreign | Service::NeedsPermission)
+        )
+    }
+
+    pub fn availability(&self) -> Availability {
+        let answered = self.remote.as_ref().is_some_and(|r| r.devices.is_some());
+        match self.service() {
+            None => Availability::Wait("Loading…"),
+            Some(_) if answered && self.service_may_run() => Availability::Ready,
+            Some(Service::Running | Service::Foreign) => Availability::Wait("Connecting…"),
+            Some(Service::Starting) => Availability::Wait("Perry is starting…"),
+            Some(Service::Stopped) => Availability::Stopped,
+            Some(Service::NeedsPermission) => Availability::NeedsPermission,
+            Some(Service::Failed(_)) => Availability::Failed,
+        }
+    }
+
+    /// the service's data, if it is running and can be changed
+    pub fn ready(&self) -> Option<&Remote> {
+        let ready = self.availability() == Availability::Ready;
+        self.remote.as_ref().filter(|_| ready)
+    }
+
+    pub fn edit_input(&mut self, settings: IncomingSettings, now: Instant) {
+        if let Some(remote) = &mut self.remote {
+            remote.input.edit(settings, now);
+        }
+    }
+
+    /// devices waiting for approval that were not answered yet
+    pub fn pending(&self) -> Vec<String> {
+        let pending = self.status.iter().flat_map(|s| &s.pending);
+        let open = pending.filter(|fp| !self.answered.contains(*fp));
+        open.cloned().collect()
+    }
+
+    pub fn allow(&mut self, fingerprint: &str, name: &str, out: &mut Vec<Effect>) {
+        let name = match name.trim() {
+            "" => approval_description(SystemTime::now()),
+            name => name.to_owned(),
+        };
+        self.answered.insert(fingerprint.to_owned());
+        let request = FrontendRequest::AuthorizeKey(name, fingerprint.to_owned());
+        out.push(Effect::Service(request));
+    }
+
+    pub fn ignore(&mut self, fingerprint: &str, out: &mut Vec<Effect>) {
+        self.answered.insert(fingerprint.to_owned());
+        out.push(Effect::App(ToApp::IgnoreDevice(fingerprint.to_owned())));
+    }
+
+    /// The service first creates an empty device, see [`FrontendEvent::Created`] above.
+    pub fn add_device(&mut self, address: Address, position: Position, out: &mut Vec<Effect>) {
+        self.adding = Some((address, position));
+        out.push(Effect::Service(FrontendRequest::Create));
+    }
+
+    pub fn change_address(&self, handle: ClientHandle, new: &Address, out: &mut Vec<Effect>) {
+        let devices = self.ready().and_then(|r| r.devices.as_ref());
+        if let Some(device) = devices.and_then(|d| d.get(&handle)) {
+            out.extend(address_requests(handle, &device.address(), new));
+        }
+    }
+
+    /// the device that is on at this side; the service turns it off for another one
+    pub fn device_at(&self, position: Position, except: Option<ClientHandle>) -> Option<&Device> {
+        let devices = self.ready()?.devices.as_ref()?;
+        let mut at = devices
+            .iter()
+            .filter(|(h, d)| d.state.active && d.config.pos == position && Some(**h) != except);
+        at.next().map(|(_, device)| device)
+    }
+
+    /// where a new device is most likely to be
+    pub fn free_position(&self) -> Position {
+        let order = [
+            Position::Right,
+            Position::Left,
+            Position::Top,
+            Position::Bottom,
+        ];
+        let free = order
+            .into_iter()
+            .find(|p| self.device_at(*p, None).is_none());
+        free.unwrap_or(Position::Right)
+    }
+
+    pub fn problem(&self) -> Option<Problem> {
+        let problem = |text: &str, fix| {
+            let text = text.to_owned();
+            Some(Problem { text, fix })
+        };
+        if let Some(status) = &self.status {
+            if let Some(permissions) = status.permissions {
+                // sending input is granted along with Accessibility
+                if !permissions.accessibility || !permissions.post_event {
+                    let text = "Perry needs the Accessibility permission to share the mouse and \
+                                keyboard.";
+                    return problem(text, Fix::App("Grant…", ToApp::GrantAccessibility));
+                }
+                if !permissions.input_monitoring {
+                    let text = "Perry needs the Input Monitoring permission to read this Mac’s \
+                                keyboard and mouse.";
+                    return problem(text, Fix::App("Grant…", ToApp::GrantInputMonitoring));
+                }
+            }
+            if let Service::Failed(error) = &status.service {
+                let text = format!("Perry stopped unexpectedly and will try again: {error}");
+                return problem(&text, Fix::ShowLogs);
+            }
+            if let Some(error) = &status.error {
+                return problem(error, Fix::ShowLogs);
+            }
+        }
+        let notice = self.notice.as_deref()?;
+        problem(notice, Fix::Dismiss)
+    }
+
+    pub fn dismiss(&mut self) {
+        self.notice = None;
+    }
+}
+
+/// Only what is different: each request is written to the config file.
+fn address_requests(handle: ClientHandle, old: &Address, new: &Address) -> Vec<Effect> {
+    let mut out = Vec::new();
+    if new.hostname != old.hostname {
+        let request = FrontendRequest::UpdateHostname(handle, new.hostname.clone());
+        out.push(Effect::Service(request));
+    }
+    if new.ips != old.ips {
+        let request = FrontendRequest::UpdateFixIps(handle, new.ips.clone());
+        out.push(Effect::Service(request));
+    }
+    out
+}
+
+/// a fingerprint in two lines, which are easier to compare than one
+pub fn two_lines(fingerprint: &str) -> String {
+    let parts: Vec<_> = fingerprint.split(':').collect();
+    let (a, b) = parts.split_at(parts.len().div_ceil(2));
+    [a.join(":"), b.join(":")].join("\n").trim_end().to_owned()
+}

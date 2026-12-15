@@ -81,6 +81,14 @@ impl WindowHost {
         }
         self.set_status(status);
         if let Some(window) = &self.window {
+            // Windows only lets the program the user just clicked hand on the foreground
+            #[cfg(windows)]
+            // SAFETY: plain values; at worst the window only flashes in the taskbar
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
+                    window.child.id(),
+                );
+            }
             window.outbox.put(|pending| pending.show = Some(page));
         }
         Ok(())

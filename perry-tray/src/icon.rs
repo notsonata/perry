@@ -150,6 +150,37 @@ pub fn color_rgba(state: IconState) -> Vec<u8> {
     faded(state, render(COLOR_SIZE, COLOR_SIZE as f32, &layers))
 }
 
+/// width and height of [`app_rgba`] for the window's icon
+pub const APP_SIZE: u32 = 256;
+
+/// `size`² RGBA pixels of the app icon, for where it does not come from the app
+/// bundle: `app-icon.svg` with a plain plate and without its margin.
+pub fn app_rgba(size: u32) -> Vec<u8> {
+    // where the plate and the platypus are in the 1024 units of the SVG
+    const PLATE: (f32, f32) = (100.0, 824.0);
+    let plate = superellipse(PLATE.1).to_vec();
+    let place = |&(x, y): &Point| (172.0 - PLATE.0 + 6.8 * x, 160.0 - PLATE.0 + 6.8 * y);
+    let silhouette = OUTLINE.iter().map(place).collect();
+    let layers = [
+        Layer::new(vec![plate], SLATE),
+        Layer::new(vec![silhouette], BONE),
+    ];
+    render(size, PLATE.1, &layers)
+}
+
+/// the middle of the plate's two colours
+const SLATE: [u8; 3] = [0x1D, 0x21, 0x28];
+
+/// a square of this size with the round corners app icons have
+fn superellipse(size: f32) -> [Point; 128] {
+    let half = size / 2.0;
+    std::array::from_fn(|i| {
+        let (sin, cos) = (i as f32 / 128.0 * std::f32::consts::TAU).sin_cos();
+        let at = |v: f32| half + half * v.signum() * v.abs().powf(2.0 / 5.0);
+        (at(cos), at(sin))
+    })
+}
+
 type Point = (f32, f32);
 
 /// The platypus of `design/icons/platypus/`, 22 vertices on the 100×100 canvas
@@ -571,6 +602,15 @@ mod tests {
             // antialiased edges
             assert!(pixels.chunks(4).any(|p| p[3] > 0 && p[3] < u8::MAX));
         }
+    }
+
+    #[test]
+    fn the_app_icon_is_a_platypus_on_a_plate() {
+        let pixels = app_rgba(64);
+        let pixel = |x: usize, y: usize| &pixels[4 * (64 * y + x)..][..4];
+        assert_eq!(pixel(0, 0)[3], 0);
+        assert_eq!(pixel(32, 4), [SLATE[0], SLATE[1], SLATE[2], u8::MAX]);
+        assert_eq!(pixel(32, 32), [BONE[0], BONE[1], BONE[2], u8::MAX]);
     }
 
     #[test]

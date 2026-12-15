@@ -1,0 +1,729 @@
+//! Clicks through the window without showing one.
+
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Key, Modifiers, Theme, accesskit::Role};
+use egui_kittest::{
+    Harness, Node,
+    kittest::{NodeT, Queryable},
+};
+use lan_mouse_ipc::{
+    ClipboardStatus, FrontendEvent, FrontendRequest, IncomingSettings, ModifierKey, Position,
+};
+use perry_tray::{
+    control::{LaunchAtLogin, Page, Service, ToApp, UacHelper},
+    permissions::Permissions,
+};
+
+use super::{
+    logs::Update,
+    model::{Effect, Model, Os},
+    testing::*,
+    theme,
+    view::View,
+};
+
+struct Shown {
+    view: View,
+    installed: bool,
+}
+
+type Window = Harness<'static, Shown>;
+
+struct Look {
+    theme: Theme,
+    scale: f32,
+    size: [f32; 2],
+}
+
+impl Default for Look {
+    fn default() -> Self {
+        Self {
+            theme: Theme::Light,
+            scale: 1.,
+            size: [760., 540.],
+        }
+    }
+}
+
+fn open_as(model: Model, look: &Look) -> Window {
+    let os = model.os;
+    let draw = move |ui: &mut egui::Ui, shown: &mut Shown| {
+        if std::mem::replace(&mut shown.installed, true) {
+            // the harness has a margin, the window has none
+            let rect = ui.ctx().content_rect();
+            let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+            ui.set_clip_rect(rect);
+            shown.view.show(&mut ui);
+        } else {
+            // the fonts are there from the next frame on
+            theme::install(ui.ctx(), os);
+            ui.ctx().request_repaint();
+        }
+    };
+    let shown = Shown {
+        view: View::new(model, |_| 3600),
+        installed: false,
+    };
+    let mut window = Harness::builder()
+        .with_size(look.size)
+        .with_pixels_per_point(look.scale)
+        .with_theme(look.theme)
+        .with_max_steps(20)
+        .build_ui_state(draw, shown);
+    window.run();
+    window
+}
+
+fn open(model: Model) -> Window {
+    // all of a page is in sight
+    let size = [760., 1200.];
+    open_as(
+        model,
+        &Look {
+            size,
+            ..Default::default()
+        },
+    )
+}
+
+fn on_page(os: Os, page: Page) -> Window {
+    let mut model = ready(os);
+    model.page = page;
+    open(model)
+}
+
+/// the control with this label, not the text next to it
+fn control<'a>(window: &'a Window, label: &'a str) -> Node<'a> {
+    let nodes = window.query_all_by_label(label);
+    let mut controls = nodes.filter(|n| n.accesskit_node().role() != Role::Label);
+    let control = controls.next();
+    assert!(controls.next().is_none(), "more than one {label}");
+    control.unwrap_or_else(|| panic!("no {label}"))
+}
+
+fn click(window: &mut Window, label: &str) {
+    control(window, label).click();
+    window.run();
+}
+
+fn event(window: &mut Window, event: FrontendEvent) {
+    let View { model, out, .. } = &mut window.state_mut().view;
+    model.event(event, Instant::now(), out);
+    window.run();
+}
+
+fn sent(window: &mut Window) -> Vec<Effect> {
+    std::mem::take(&mut window.state_mut().view.out)
+}
+
+fn service(request: FrontendRequest) -> Effect {
+    Effect::Service(request)
+}
+
+fn shows(window: &Window, label: &str) -> bool {
+    window.query_all_by_label(label).next().is_some()
+}
+
+fn wants_to_close(window: &Window) -> bool {
+    let output = window.output();
+    let mut commands = output.viewport_output.values().flat_map(|v| &v.commands);
+    commands.any(|c| *c == egui::ViewportCommand::Close)
+}
+
+#[test]
+fn the_service_is_controlled_from_every_page() {
+    for page in [Page::Devices, Page::Input, Page::General, Page::Logs] {
+        let mut window = on_page(Os::Mac, page);
+        assert!(shows(&window, "Perry is running"));
+        click(&mut window, "Stop");
+        click(&mut window, "Restart");
+        let expected = [ToApp::StopService, ToApp::RestartService].map(Effect::App);
+        assert_eq!(sent(&mut window), expected);
+    }
+}
+
+#[test]
+fn a_service_of_somebody_else_is_left_alone() {
+    let mut model = ready(Os::Mac);
+    model.app(with_status(Os::Mac, |s| s.service = Service::Foreign));
+    let window = open(model);
+    for button in ["Start", "Stop", "Restart"] {
+        assert!(!shows(&window, button), "{button}");
+    }
+    assert!(shows(&window, "Use office-pc"));
+}
+
+#[test]
+fn a_stopped_service_shows_nothing_to_change() {
+    for (page, control) in [
+        (Page::Devices, "Use office-pc"),
+        (Page::Input, "Pointer speed"),
+    ] {
+        let mut window = on_page(Os::Mac, page);
+        assert!(shows(&window, control));
+        let stopped = with_status(Os::Mac, |s| s.service = Service::Stopped);
+        window.state_mut().view.model.app(stopped);
+        window.run();
+        assert!(!shows(&window, control));
+        click(&mut window, "Start Perry");
+        click(&mut window, "Start");
+        let start = || Effect::App(ToApp::StartService);
+        assert_eq!(sent(&mut window), [start(), start()]);
+    }
+}
+
+#[test]
+fn devices_are_switched_and_moved() {
+    let mut window = on_page(Os::Mac, Page::Devices);
+    click(&mut window, "Use office-pc");
+    click(&mut window, "Use 192.0.2.31");
+    assert_eq!(
+        sent(&mut window),
+        [
+            service(FrontendRequest::Activate(1, false)),
+            service(FrontendRequest::Activate(2, true)),
+        ]
+    );
+    // the first device's
+    let above = window.get_all_by_label("Above this Mac").next().unwrap();
+    above.click();
+    window.run();
+    // it is there already
+    let right = window.get_all_by_label("Right of this Mac").next().unwrap();
+    right.click();
+    window.run();
+    let request = FrontendRequest::UpdatePosition(1, Position::Top);
+    assert_eq!(sent(&mut window), [service(request)]);
+}
+
+#[test]
+fn a_device_is_added() {
+    let mut window = on_page(Os::Mac, Page::Devices);
+    click(&mut window, "Add device…");
+    let field = "Name or IP address of the other device";
+    assert!(control(&window, field).is_focused());
+    control(&window, field).type_text("http://pc");
+    window.run();
+    click(&mut window, "Add");
+    assert!(shows(
+        &window,
+        "“http://pc” is not a name or an IP address."
+    ));
+    assert!(sent(&mut window).is_empty());
+
+    // the app makes the service send the list all the time
+    event(&mut window, snapshot(Os::Mac).remove(0));
+    assert!(control(&window, field).is_focused());
+
+    window.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    control(&window, field).type_text("laptop.local");
+    window.run();
+    window.key_press(Key::Enter);
+    window.run();
+    assert_eq!(sent(&mut window), [service(FrontendRequest::Create)]);
+    assert!(!shows(&window, field));
+}
+
+#[test]
+fn an_address_is_changed() {
+    let mut window = on_page(Os::Mac, Page::Devices);
+    click(&mut window, "More for office-pc");
+    click(&mut window, "Change address…");
+    let field = control(&window, "Name or IP address of the other device");
+    assert_eq!(field.value().as_deref(), Some("office-pc"));
+    window.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    let field = control(&window, "Name or IP address of the other device");
+    field.type_text("192.0.2.40");
+    window.run();
+    click(&mut window, "Save");
+    let ip = "192.0.2.40".parse().unwrap();
+    assert_eq!(
+        sent(&mut window),
+        [
+            service(FrontendRequest::UpdateHostname(1, None)),
+            service(FrontendRequest::UpdateFixIps(1, vec![ip])),
+        ]
+    );
+}
+
+#[test]
+fn removing_is_confirmed() {
+    let mut window = on_page(Os::Mac, Page::Devices);
+    for (answer, removed) in [("Cancel", false), ("Remove", true)] {
+        click(&mut window, "More for office-pc");
+        click(&mut window, "Remove…");
+        // a new list does not end the question
+        event(&mut window, snapshot(Os::Mac).remove(0));
+        click(&mut window, answer);
+        let expected = removed.then(|| service(FrontendRequest::Delete(1)));
+        assert_eq!(sent(&mut window), Vec::from_iter(expected));
+
+        click(&mut window, "Remove Office PC…");
+        click(&mut window, answer);
+        let expected =
+            removed.then(|| service(FrontendRequest::RemoveAuthorizedKey(FP_PC.to_owned())));
+        assert_eq!(sent(&mut window), Vec::from_iter(expected));
+    }
+}
+
+#[test]
+fn a_question_ends_with_the_connection_it_is_about() {
+    let mut window = on_page(Os::Mac, Page::Devices);
+    click(&mut window, "More for office-pc");
+    click(&mut window, "Remove…");
+    window.state_mut().view.model.connected();
+    window.run();
+    for answer in snapshot(Os::Mac) {
+        event(&mut window, answer);
+    }
+    // the same number may be another device now
+    assert!(!shows(&window, "Cancel"));
+}
+
+#[test]
+fn a_new_device_is_allowed_with_a_name() {
+    let mut model = ready(Os::Mac);
+    model.app(with_status(Os::Mac, |s| s.pending = vec![FP_NEW.into()]));
+    let mut window = open(model);
+    control(&window, "Name of the new device").focus();
+    window.run();
+    let field = control(&window, "Name of the new device");
+    field.type_text("Laptop");
+    window.run();
+    event(&mut window, snapshot(Os::Mac).remove(0));
+    click(&mut window, "Allow");
+    let request = FrontendRequest::AuthorizeKey("Laptop".into(), FP_NEW.into());
+    assert_eq!(sent(&mut window), [service(request)]);
+    assert!(!shows(&window, "Allow"));
+}
+
+#[test]
+fn a_new_device_is_ignored() {
+    let mut model = ready(Os::Windows);
+    model.app(with_status(Os::Windows, |s| {
+        s.pending = vec![FP_NEW.into()]
+    }));
+    let mut window = open(model);
+    click(&mut window, "Ignore");
+    let message = ToApp::IgnoreDevice(FP_NEW.into());
+    assert_eq!(sent(&mut window), [Effect::App(message)]);
+    assert!(!shows(&window, "Ignore"));
+}
+
+#[test]
+fn the_own_code_is_copied() {
+    let mut window = on_page(Os::Mac, Page::Devices);
+    control(&window, "Copy").click();
+    window.run_steps(3);
+    assert_eq!(sent(&mut window), [Effect::Copy(FP_OWN.to_owned())]);
+    assert!(shows(&window, "Copied"));
+}
+
+fn edited(window: &mut Window) -> Option<IncomingSettings> {
+    let later = Instant::now() + Duration::from_secs(1);
+    let View { model, out, .. } = &mut window.state_mut().view;
+    model.send_settings(later, out);
+    match sent(window).pop()? {
+        Effect::Service(FrontendRequest::SetIncoming(settings)) => Some(settings),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_speed_is_dragged() {
+    let mut window = on_page(Os::Mac, Page::Input);
+    let slider = control(&window, "Pointer speed").rect();
+    assert_eq!(edited(&mut window), None);
+    window.drag_at(slider.center());
+    window.run();
+    window.hover_at(slider.right_center());
+    window.run();
+    // an old answer does not move it back
+    event(&mut window, snapshot(Os::Mac).remove(2));
+    window.drop_at(slider.right_center());
+    window.run();
+    let settings = edited(&mut window).unwrap();
+    assert_eq!(settings.pointer_speed, 4.);
+    // the rest is as it was
+    assert_eq!(settings.scroll_speed, 1.5);
+
+    click(&mut window, "Reset scroll speed");
+    assert_eq!(edited(&mut window).unwrap().scroll_speed, 1.);
+}
+
+#[test]
+fn a_speed_beyond_the_slider_is_shown_and_kept() {
+    let mut window = on_page(Os::Mac, Page::Input);
+    let settings = IncomingSettings {
+        pointer_speed: 7.5,
+        ..Default::default()
+    };
+    event(&mut window, FrontendEvent::Incoming(settings));
+    assert!(shows(&window, "7.5×"));
+    click(&mut window, "Reverse vertical scrolling");
+    let settings = edited(&mut window).unwrap();
+    assert!(settings.invert_scroll_vertical);
+    assert_eq!(settings.pointer_speed, 7.5);
+}
+
+#[test]
+fn modifier_keys() {
+    use ModifierKey::*;
+    let mut window = on_page(Os::Mac, Page::Input);
+    click(&mut window, "Swap Control and Command");
+    let remap = edited(&mut window).unwrap().remap;
+    assert_eq!(remap, [(Ctrl, Meta), (Meta, Ctrl)].into());
+    click(&mut window, "Reset modifier keys");
+    assert!(edited(&mut window).unwrap().remap.is_empty());
+    click(&mut window, "Option acts as");
+    let choice = control(&window, "Command");
+    choice.click();
+    window.run();
+    assert_eq!(edited(&mut window).unwrap().remap, [(Alt, Meta)].into());
+}
+
+#[test]
+fn only_windows_scrolls_like_a_touchpad() {
+    assert!(!shows(
+        &on_page(Os::Mac, Page::Input),
+        "Scroll like a touchpad"
+    ));
+    let mut window = on_page(Os::Windows, Page::Input);
+    click(&mut window, "Scroll like a touchpad");
+    assert!(!edited(&mut window).unwrap().touchpad_scroll);
+}
+
+#[test]
+fn general_settings() {
+    let mut window = on_page(Os::Mac, Page::General);
+    click(&mut window, "Share clipboard text");
+    click(&mut window, "Open Perry at login");
+    click(&mut window, "Open config file");
+    click(&mut window, "Relaunch Perry");
+    assert_eq!(
+        sent(&mut window),
+        [
+            service(FrontendRequest::ShareClipboard(false)),
+            Effect::App(ToApp::SetLaunchAtLogin(false)),
+            Effect::App(ToApp::OpenConfig),
+            Effect::App(ToApp::Relaunch),
+        ]
+    );
+    assert!(!shows(&window, "Allow input on UAC prompts"));
+
+    let denied = ClipboardStatus::AccessDenied;
+    event(&mut window, FrontendEvent::ClipboardStatus(denied));
+    let approval = with_status(Os::Mac, |s| {
+        s.launch_at_login = Some(LaunchAtLogin {
+            enabled: false,
+            needs_approval: true,
+        });
+        s.permissions = Some(Permissions {
+            accessibility: true,
+            input_monitoring: false,
+            post_event: true,
+        });
+    });
+    window.state_mut().view.model.app(approval);
+    window.run();
+    click(&mut window, "Open Settings…");
+    click(&mut window, "Open Login Items…");
+    click(&mut window, "Grant Input Monitoring…");
+    let expected = [
+        ToApp::GrantClipboard,
+        ToApp::OpenLoginItems,
+        ToApp::GrantInputMonitoring,
+    ];
+    assert_eq!(sent(&mut window), expected.map(Effect::App));
+}
+
+#[test]
+fn the_uac_helper() {
+    let mut window = on_page(Os::Windows, Page::General);
+    assert!(!shows(&window, "Accessibility"));
+    let toggle = "Allow input on UAC prompts";
+    click(&mut window, toggle);
+    let mut change = |installed, running, busy| {
+        let helper = UacHelper {
+            installed,
+            running,
+            busy,
+        };
+        let message = with_status(Os::Windows, |s| s.uac_helper = Some(helper));
+        window.state_mut().view.model.app(message);
+        window.run();
+        let repair = shows(&window, "Repair…");
+        click(&mut window, if repair { "Repair…" } else { toggle });
+    };
+    change(false, false, false);
+    change(true, false, false);
+    // nothing to click now
+    change(true, true, true);
+    let expected = [
+        ToApp::RemoveUacHelper,
+        ToApp::InstallUacHelper,
+        ToApp::InstallUacHelper,
+    ];
+    assert_eq!(sent(&mut window), expected.map(Effect::App));
+}
+
+#[test]
+fn a_problem_comes_with_its_solution() {
+    let mut model = ready(Os::Mac);
+    model.app(with_status(Os::Mac, |s| s.error = Some("It broke".into())));
+    let mut window = open(model);
+    assert!(shows(&window, "It broke"));
+    click(&mut window, "Show logs");
+    assert_eq!(window.state().view.model.page, Page::Logs);
+}
+
+const LOG: &str = "\
+[2026-12-15T09:14:02Z INFO  lan_mouse::service] connected to office-pc
+[2026-12-15T09:14:05Z WARN  lan_mouse::dns] could not resolve laptop
+[2026-12-15T09:14:09Z ERROR lan_mouse::connect] connection refused
+";
+
+#[test]
+fn logs_are_filtered_and_copied() {
+    let mut window = on_page(Os::Mac, Page::Logs);
+    let log = &mut window.state_mut().view.log;
+    log.update(Update::Reset(LOG.to_owned()));
+    window.run();
+    control(&window, "Search").focus();
+    window.run();
+    control(&window, "Search").type_text("RESOLVE");
+    window.run();
+    control(&window, "Copy").click();
+    window.run_steps(3);
+    let line = LOG.lines().nth(1).unwrap();
+    assert_eq!(sent(&mut window), [Effect::Copy(format!("{line}\n"))]);
+    window.run_steps(12);
+    click(&mut window, "Open folder");
+    click(&mut window, "Detailed logs");
+    let expected = [ToApp::OpenLogFolder, ToApp::SetDetailedLogs(true)];
+    assert_eq!(sent(&mut window), expected.map(Effect::App));
+}
+
+#[test]
+fn the_app_log_is_followed_when_chosen() {
+    let mut window = on_page(Os::Mac, Page::Logs);
+    let file = |window: &Window| {
+        let file = window.state().view.log_file()?.file_name()?;
+        Some(file.to_string_lossy().into_owned())
+    };
+    assert_eq!(file(&window).as_deref(), Some("lan-mouse.log"));
+    click(&mut window, "App");
+    assert_eq!(file(&window).as_deref(), Some("perry.log"));
+    // nothing is read for the other pages
+    click(&mut window, "General");
+    assert_eq!(file(&window), None);
+}
+
+#[test]
+fn escape_closes_what_is_in_front() {
+    let mut window = on_page(Os::Mac, Page::Devices);
+    click(&mut window, "Add device…");
+    let escape = |window: &mut Window| {
+        window.key_down(Key::Escape);
+        window.step();
+        let closing = wants_to_close(window);
+        window.key_up(Key::Escape);
+        window.run();
+        closing
+    };
+    assert!(!escape(&mut window));
+    assert!(!shows(&window, "Cancel"));
+    assert!(escape(&mut window));
+
+    click(&mut window, "Logs");
+    control(&window, "Search").focus();
+    window.run();
+    assert!(!escape(&mut window));
+    assert!(escape(&mut window));
+    window.event(egui::Event::Key {
+        key: Key::W,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::COMMAND,
+    });
+    window.step();
+    assert!(wants_to_close(&window));
+}
+
+#[test]
+fn an_idle_window_does_not_draw() {
+    for page in [Page::Devices, Page::Input, Page::General, Page::Logs] {
+        let mut window = on_page(Os::Mac, page);
+        // `run` ends only when no further frame is wanted
+        assert!(window.run() <= 2, "{page:?}");
+    }
+}
+
+/// Not a test: draws all pages to look at them.
+///
+/// `PERRY_SHOTS=<dir> cargo test -p perry-tray window_shots -- --ignored`
+#[test]
+#[ignore = "draws pictures to look at"]
+fn window_shots() {
+    let dir = std::env::var("PERRY_SHOTS").expect("PERRY_SHOTS is a directory");
+    let dir = std::path::PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let save = |window: &mut Window, name: &str| {
+        let image = window.render().unwrap();
+        image.save(dir.join(format!("{name}.png"))).unwrap();
+    };
+    let log: String = (0..40)
+        .flat_map(|_| LOG.lines())
+        .map(|line| format!("{line}\n"))
+        .chain([
+            "[2026-12-15T09:15:00Z DEBUG lan_mouse::capture] a long line that does not fit into \
+             the window, because it says a lot about what happened while nobody was looking\n"
+                .to_owned(),
+        ])
+        .collect();
+    let pages = [
+        ("devices", Page::Devices),
+        ("input", Page::Input),
+        ("general", Page::General),
+        ("logs", Page::Logs),
+    ];
+    let shoot = |name: &str, mut model: Model, page: Page, look: &Look| {
+        model.page = page;
+        let mut window = open_as(model, look);
+        let log_update = Update::Reset(log.clone());
+        window.state_mut().view.log.update(log_update);
+        window.run();
+        save(&mut window, name);
+    };
+    let dark = |scale| Look {
+        theme: Theme::Dark,
+        scale,
+        ..Default::default()
+    };
+    for (os, system) in [(Os::Mac, "mac"), (Os::Windows, "windows")] {
+        for (name, page) in pages {
+            let light = Look {
+                scale: 2.,
+                ..Default::default()
+            };
+            shoot(&format!("{system}-{name}-light"), ready(os), page, &light);
+            shoot(&format!("{system}-{name}-dark"), ready(os), page, &dark(1.));
+            let tall = Look {
+                size: [760., 1000.],
+                ..dark(2.)
+            };
+            shoot(&format!("{system}-{name}-tall"), ready(os), page, &tall);
+            let narrow = Look {
+                size: [700., 440.],
+                scale: 2.,
+                ..Default::default()
+            };
+            shoot(&format!("{system}-{name}-narrow"), ready(os), page, &narrow);
+        }
+    }
+    let changed = |os, change: &dyn Fn(&mut perry_tray::control::Status)| {
+        let mut model = ready(os);
+        model.app(with_status(os, change));
+        model
+    };
+    let look = Look {
+        scale: 2.,
+        ..Default::default()
+    };
+    for (name, page) in pages {
+        let stopped = changed(Os::Mac, &|s| s.service = Service::Stopped);
+        shoot(&format!("state-stopped-{name}"), stopped, page, &look);
+        let loading = Model::new(Os::Mac);
+        shoot(&format!("state-loading-{name}"), loading, page, &look);
+    }
+    let pending = |s: &mut perry_tray::control::Status| s.pending = vec![FP_NEW.into()];
+    let mut model = changed(Os::Mac, &pending);
+    shoot("state-pending", model, Page::Devices, &look);
+    shoot(
+        "state-pending-dark",
+        changed(Os::Windows, &pending),
+        Page::Devices,
+        &dark(2.),
+    );
+    let missing = changed(Os::Mac, &|s| {
+        s.service = Service::NeedsPermission;
+        s.permissions = Some(Permissions {
+            accessibility: false,
+            input_monitoring: false,
+            post_event: false,
+        });
+        s.launch_at_login = Some(LaunchAtLogin {
+            enabled: false,
+            needs_approval: true,
+        });
+    });
+    let tall = Look {
+        size: [760., 900.],
+        ..dark(2.)
+    };
+    shoot("state-permission", missing, Page::General, &tall);
+    let failed = changed(Os::Windows, &|s| {
+        s.service = Service::Failed("the service ended with code 1, 3 times in a row".into());
+        s.uac_helper = Some(UacHelper {
+            installed: true,
+            running: false,
+            busy: false,
+        });
+    });
+    shoot("state-failed", failed, Page::Devices, &look);
+    let foreign = changed(Os::Windows, &|s| {
+        s.service = Service::Foreign;
+        s.error = Some("cannot open the config file: access is denied".into());
+        s.uac_helper = Some(UacHelper {
+            installed: true,
+            running: false,
+            busy: false,
+        });
+    });
+    shoot("state-foreign", foreign, Page::General, &look);
+    model = ready(Os::Mac);
+    for event in [
+        FrontendEvent::Enumerate(vec![]),
+        FrontendEvent::AuthorizedUpdated(Default::default()),
+    ] {
+        model.event(event, Instant::now(), &mut vec![]);
+    }
+    shoot("state-empty", model, Page::Devices, &look);
+
+    let dialogs: [(&str, &[&str]); 4] = [
+        ("dialog-add", &["Add device…"]),
+        ("dialog-disallow", &["Remove Office PC…"]),
+        ("menu-device", &["More for office-pc"]),
+        ("dialog-edit", &["More for 192.0.2.31", "Change address…"]),
+    ];
+    for (name, clicks) in dialogs {
+        for (suffix, theme) in [("light", Theme::Light), ("dark", Theme::Dark)] {
+            let look = Look {
+                theme,
+                scale: 2.,
+                ..Default::default()
+            };
+            let mut window = open_as(ready(Os::Mac), &look);
+            for label in clicks {
+                // the harness misses with the pointer unless the scale is 1
+                control(&window, label).click_accesskit();
+                window.run();
+            }
+            save(&mut window, &format!("{name}-{suffix}"));
+        }
+    }
+    let mut model = ready(Os::Windows);
+    model.page = Page::Input;
+    let size = [760., 900.];
+    let look = Look {
+        size,
+        scale: 2.,
+        ..Default::default()
+    };
+    let mut window = open_as(model, &look);
+    control(&window, "Alt acts as").click_accesskit();
+    window.run();
+    save(&mut window, "menu-modifier");
+}

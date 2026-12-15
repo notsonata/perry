@@ -167,6 +167,18 @@ allow it in the Login Items settings. On Windows it is the value `Perry` of
 starts this very `perry.exe`. Switching Perry off in Task Manager is not noticed. The state
 is read again every 10 s. The switch is in the window.
 
+## Settings window
+
+`perry --window` is the settings window, a process of its own that the app starts
+(ADR 0005). It talks to the app in lines of JSON on stdin and stdout
+(`src/control.rs`) and ends when stdin does; its log goes to stderr. The code is in
+`src/window/`: `model.rs` decides, `view/` draws, `mod.rs` connects. It is tested
+without showing a window. To look at all pages as pictures:
+
+```sh
+PERRY_SHOTS=<dir> cargo test -p perry-tray window_shots -- --ignored
+```
+
 ## Code
 
 `src/lib.rs` holds the UI-free, unit-tested parts (`state`, `menu`, `paths`,

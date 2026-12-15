@@ -24,12 +24,18 @@ mod supervisor;
 #[cfg(any(target_os = "macos", windows))]
 mod tray;
 #[cfg(any(target_os = "macos", windows))]
+mod window;
+#[cfg(any(target_os = "macos", windows))]
 mod window_host;
 #[cfg(windows)]
 mod windows;
 
 #[cfg(any(target_os = "macos", windows))]
 fn main() {
+    // the settings window, started by the app
+    if std::env::args().nth(1).as_deref() == Some("--window") {
+        return window::run();
+    }
     app::run()
 }
 

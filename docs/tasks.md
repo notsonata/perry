@@ -141,8 +141,20 @@ Reported 2026-12-15. Recorded on both machines and compared event by event; numb
 
 - **Files**: input-stream/, src/{connect,capture,listen,emulation}.rs, input-emulation/
 - **Context**: Daily usability. Replaces the earlier entry about lag, which had blamed the network delay alone.
+- **Follow-up 2026-12-16**: the user found pointer and typing good and scrolling "skipping a bit". Steps arrive bunched after short Wi-Fi gaps, so the PC now plays them out evenly, about 30 ms later (ADR 0003, decision 3). To check: slow scrolling and flicks are smooth and stop promptly; a click while scrolling; no CPU use when idle.
 - **To check on the PC**: typing over Wi-Fi loses nothing; pointer distance matches the Mac's; scrolling in a browser, Explorer and an old-style program; the first scroll after a start; scrolling in an admin window that came to the front without moving the pointer; no scrolling goes on by itself after an error.
 - **Status**: Active (built and reviewed on 2026-12-15, to be tested on both machines)
+
+### [P0] Menu and settings window
+
+Asked for 2026-12-15: a menu bar / taskbar UI that is the same on both systems, with start, stop, restart, settings and logs. Design: [ADR 0005](decisions/0005-menu-and-settings-window.md).
+
+To check on both machines: menu texts, Start/Stop/Restart; Stop survives quitting and reopening Perry; "Settings…" and "Logs…" open one window that comes to the front, also when it was minimised; the window ends on Quit; every page; "Detailed logs" restarts the service; light and dark.
+- **Mac:** revoking and granting Accessibility while stopped starts nothing; the faded icon of the stopped state is readable; Cmd+Q right after moving a slider keeps the change; the window shows in the Dock and Cmd+Tab with Perry's icon, the app itself does not.
+- **PC:** no console window flashes; ending `perry.exe` in the Task Manager ends `lan-mouse.exe` too; launch at login after a restart; sharp text at 150%; the UAC switch; a log over 5 MB rotates while the service runs.
+
+- **Files**: perry-tray/, lan-mouse-ipc/src/lib.rs, src/{config,service}.rs
+- **Status**: Active (built 2026-12-16)
 
 ### [P1] Clipboard text in both directions
 

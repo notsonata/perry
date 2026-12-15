@@ -21,12 +21,25 @@ serde_json = "1.0"
 # Everything that touches the desktop is limited to macOS and Windows, so that
 # upstream's Linux `--workspace` builds don't pull in GTK through tray-icon/tao.
 [target.'cfg(any(target_os = "macos", windows))'.dependencies]
-arboard = { version = "3.7", default-features = false }
+eframe = { version = "0.35", default-features = false, features = [
+    "accesskit",
+    "default_fonts",
+    "persistence",
+    "wgpu_no_default_features",
+] }
 env_logger = "0.11"
 tao = { version = "0.38", default-features = false, features = ["rwh_06"] }
 tray-icon = { version = "0.28", default-features = false }
 
+[target.'cfg(any(target_os = "macos", windows))'.dev-dependencies]
+egui_kittest = { version = "0.35", default-features = false, features = ["wgpu"] }
+
+# The window draws with Metal or Direct3D 12; eframe without its default features
+# selects neither. The resize fix of egui-wgpu brings Metal along.
 [target.'cfg(target_os = "macos")'.dependencies]
+egui-wgpu = { version = "0.35", default-features = false, features = [
+    "macos-window-resize-jitter-fix",
+] }
 libc = "0.2"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
@@ -55,9 +68,13 @@ objc2-service-management = { version = "0.3.2", default-features = false, featur
 pollster = "1.0"
 rfd = { version = "0.18", default-features = false }
 signal-hook = "0.4"
+# the version eframe uses, for the option it has only on macOS
+winit = { version = "0.30", default-features = false }
 
-# same version as tray-icon, muda and tao's dependencies use
 [target.'cfg(windows)'.dependencies]
+# the version egui-wgpu uses, only to select Direct3D 12
+wgpu = { version = "29", default-features = false, features = ["dx12"] }
+# same version as tray-icon, muda and tao's dependencies use
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
@@ -66,6 +83,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_Registry",
     "Win32_System_Services",
     "Win32_System_Threading",
+    "Win32_System_Time",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
