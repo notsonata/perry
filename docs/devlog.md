@@ -34,3 +34,18 @@ The user decided Perry runs as an app (menu bar / notification area, a simple dr
   - Mac smoke runs: the daemon was spawned and synced over IPC, a second instance exits, and Quit leaves no daemon.
   - Two Codex review rounds; the findings are fixed or tracked in `docs/tasks.md`.
   - Not verified: menu clicks, dialogs, and anything at runtime on Windows.
+
+## 2026-12-07: macOS app bundle, signing and permissions (Phase 0.5, unit A2)
+
+- **Changes**:
+  - `scripts/macos/create-signing-identity.sh`: a self-signed "Perry Local Code Signing" identity in a dedicated keychain, with no login-keychain, trust or search-list changes. Secrets stay off argv, re-runs are idempotent and serialized, and each run ends with a test signature.
+  - `scripts/macos/build-app.sh [--install]`: builds and signs `Perry.app` (`io.github.notsonata.perry`), checks that the designated requirement is pinned to the certificate, and installs atomically with an inode-checked backup and restore. It refuses on overlapping paths and while Perry is running.
+  - perry-tray: Accessibility, Input Monitoring and Post Event handling (revoke stops the owned daemon from the watcher thread), launch at login via SMAppService, and "Relaunch Perry". It reclaims its own orphaned daemon by provenance record (pid + start time + path).
+  - `src/service.rs`: the daemon no longer loses a SIGINT that arrives while it handles another event.
+  - README rewritten for Perry.
+- **Impact**: Perry can be built, signed and installed as a menu bar app whose macOS permission grants should survive rebuilds. On-hardware confirmation is the A0 checklist.
+- **Validation**:
+  - fmt, clippy `-D warnings` (macOS and Windows target), 96 tray tests, and the GTK-free build all pass.
+  - Scripted script tests used throwaway keychains and temporary install directories, covering interruption, rollback, overlap and the running-app checks. The real identity was only re-checked.
+  - Reviews: three Codex rounds plus Fable as second reviewer (destructive operations).
+  - Not run: install to `/Applications`, launching the app, real permission prompts, and launch at login.

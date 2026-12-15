@@ -51,9 +51,9 @@ Codex reviewed it twice (2026-12-07). The second round found no blocking issues.
   - the daemon drops a frontend that does not read an event within 1 s.
 - **Accepted or deferred:**
   - stale client handles after a config reload (follow-up below);
-  - after a forced tray exit the daemon is left running and gets adopted. This needs the Windows Job Object (A3) and, on macOS, an IPC `Shutdown` request (follow-up below);
+  - after a forced tray exit the daemon is left running. Since A2, macOS reclaims it: the next Perry identifies its own daemon binary through the IPC socket's peer PID, stops it and spawns a fresh child. Windows still needs the Job Object (A3);
   - a reader thread of an abandoned session lingers until the stuck daemon writes or exits (`lan-mouse-ipc` has no way to shut its socket down).
-- **Upstream code touched:** `lan-mouse-ipc/src/listen.rs` (`write_all` plus a per-frontend send timeout). It is a candidate upstream PR.
+- **Upstream code touched:** `lan-mouse-ipc/src/listen.rs` (`write_all` plus a per-frontend send timeout) and `src/service.rs` (the `ctrl_c()` future is now created once, so a SIGINT that arrives while the daemon is handling another event is no longer lost; found during A2). Both are candidate upstream PRs.
 
 Checks pass: fmt, clippy `-D warnings` on macOS and the Windows target, 45 tests, and the upstream GTK-free build. Not verified: menu clicks, dialogs, and anything at runtime on Windows.
 
@@ -63,7 +63,7 @@ Checks pass: fmt, clippy `-D warnings` on macOS and the Windows target, 45 tests
 
 ### [P2] Follow-up: IPC `Shutdown` request
 
-The tray cannot stop a daemon it adopted (for example one left running after a forced tray exit), because `lan-mouse-ipc` has no shutdown request. A one-variant `FrontendRequest::Shutdown` handled in `src/service.rs` would fix this. It is a small hook and a candidate for upstream.
+The tray cannot stop a daemon it adopted from somewhere else (for example one started from a terminal), because `lan-mouse-ipc` has no shutdown request. Perry's own orphans are already reclaimed on macOS (A2), but by signal: the PID is re-verified (pid + start time + path) right before each signal, yet macOS has no pidfd, so a PID reused within that microsecond window would be hit. This is accepted for now; a `Shutdown` request sent over the daemon's own IPC connection removes the race. A one-variant `FrontendRequest::Shutdown` handled in `src/service.rs` would fix this. It is a small hook and a candidate for upstream.
 
 - **Files**: lan-mouse-ipc/src/lib.rs, src/service.rs, perry-tray/src/app.rs
 - **Context**: Raised by the second A1 review.
@@ -79,13 +79,33 @@ The daemon keeps clients in a `Slab` and recreates all of them when `config.toml
 
 ### [P0] A0 / A2 macOS bundle, signing and permissions
 
-A self-signed code-signing identity, the bundle script, the privacy port and launch at login. A0 needs the user at the Mac (creating the certificate in the login keychain, granting permissions).
+A self-signed code-signing identity, the bundle script, the privacy port and launch at login. A0 needs the user at the Mac to grant permissions.
 
-Found in A1: without Accessibility, the daemon falls back to a dummy emulation backend and still reports "Emulation: Enabled". The tray's status line must use its own `AXIsProcessTrusted` check.
+A2a (signing identity and bundle script), done 2026-12-07:
+- The user approved the certificate. `scripts/macos/create-signing-identity.sh` created "Perry Local Code Signing" (SHA-1 `AAF1A334F66376021320CC15348F4EC5221274ED`). It lives in a dedicated keychain under `~/Library/Application Support/Perry/signing/`, not in the login keychain, and the search list is unchanged. A re-run reuses it.
+- `scripts/macos/build-app.sh [--install] [--adhoc]` builds and signs `target/macos/Perry.app`. Two builds gave the same designated requirement (`identifier "io.github.notsonata.perry" and certificate leaf = H"aaf1a334…"`) with different cdhashes, and `codesign --verify --deep --strict` passes.
+- Documented in `docs/reference/BUILD.md` ("macOS app (Perry.app)").
+- Not run: `--install` and launching the app.
+- Waiting on the user: the A0 checklist in BUILD.md (grants, a grant surviving a rebuild, the daemon child's attribution, a fresh daemon after a grant, launch at login after a reboot).
 
-- **Files**: perry-tray/src (macOS), scripts/ (bundle), docs/reference/BUILD.md
+A2b (permissions and launch at login in `perry-tray`), integrated 2026-12-07:
+- Accessibility, Input Monitoring and Post Event checks and prompts, ported from `lan-mouse-gtk/src/macos_privacy.rs` and polled every 2 s.
+- On a grant, the spawned daemon restarts (an adopted one gets `EnableCapture`/`EnableEmulation`). Revoking Accessibility kills the spawned daemon at once and holds respawns until access is granted again.
+- The status lines say "needs …" instead of trusting the daemon's "Enabled" (A1 found that the daemon falls back to a dummy emulation backend and still reports "Enabled"). There are "Grant …" items and a "Relaunch Perry" item (bundle only).
+- "Launch at login" uses `SMAppService.mainApp` (hidden outside a bundle); the Windows side is a `TODO(A3)` stub.
+- Checks: 66 tests, plus clippy `-D warnings` on macOS and the Windows target. Nothing has run on the real Mac yet.
+
+- **Files**: perry-tray/src (macOS), scripts/macos/ (bundle, signing), docs/reference/BUILD.md
 - **Context**: Permission grants must survive rebuilds.
-- **Status**: Blocked on A1 and on the user's go-ahead for the certificate
+Review history: round 1 (Codex) had 2 blocking and 5 important findings; round 2 (Codex, plus Fable as second reviewer for the destructive operations) had 3 blocking (per Codex) and 8 important findings. Round 3 (a focused Codex check) had 4 blocking findings. Three were fixed (symlinked install/build overlap, inode-checked rollback, record temp file and watcher threading), along with the important ones. One was accepted: PID reuse between verification and signal (see the IPC `Shutdown` follow-up). The round-3 fixes were tested by the workers but not reviewed again; the threat model is a single-user Mac where the user's own processes are trusted. Remaining accepted limitations are listed in `docs/reference/BUILD.md` and `perry-tray/README.md`.
+
+What the fixes added:
+- **Install:** an atomic install with a verified swap, rollback driven by explicit progress flags, a refusal when build and install paths overlap, and a "Perry is running" check by real executable path.
+- **Signing:** designated-requirement verification on every build, and a test signature on every setup run.
+- **Tray:** orphan reclaim only by provenance record (pid + start time + path), revocation handled directly on the watcher thread, and login-item polling on its own thread.
+- **Daemon (upstream):** `src/service.rs` no longer loses a SIGINT.
+
+- **Status**: Active (A2 done and integrated; A0 waiting on the user: run the A0 checklist in `docs/reference/BUILD.md`)
 
 ### [P0] A3 Windows packaging
 
