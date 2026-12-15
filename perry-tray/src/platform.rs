@@ -1,5 +1,6 @@
 //! The few things that need per-OS code: opening files, bringing the app to the
-//! front, termination signals, the native dialog and open-menu detection.
+//! front, termination signals, the native dialog, open-menu detection and the
+//! hooks into [`crate::macos`].
 
 use std::{path::Path, process::Command, thread};
 
@@ -200,6 +201,26 @@ pub fn wake_run_loop() {
     if let Some(run_loop) = objc2_core_foundation::CFRunLoop::main() {
         run_loop.wake_up();
     }
+}
+
+/// only reachable on macOS, where the menu offers it
+pub fn open_accessibility_settings() {
+    #[cfg(target_os = "macos")]
+    crate::macos::privacy::open_accessibility_settings();
+}
+
+/// only reachable on macOS, where the menu offers it
+pub fn open_input_monitoring_settings() {
+    #[cfg(target_os = "macos")]
+    crate::macos::privacy::open_input_monitoring_settings();
+}
+
+/// schedule a new instance for when this one has quit; macOS only
+pub fn relaunch() -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    return crate::macos::relaunch::schedule();
+    #[cfg(not(target_os = "macos"))]
+    Err(std::io::ErrorKind::Unsupported.into())
 }
 
 /// call `quit` on SIGINT, SIGTERM and SIGHUP

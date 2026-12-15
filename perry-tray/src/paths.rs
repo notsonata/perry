@@ -43,6 +43,26 @@ pub fn lock_file(env: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
     )))
 }
 
+/// the macOS record of the daemon Perry launched:
+/// `~/Library/Application Support/Perry/daemon.record`
+pub fn daemon_record(env: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    Some(PathBuf::from(format!(
+        "{}/Library/Application Support/Perry/daemon.record",
+        env("HOME")?
+    )))
+}
+
+/// the `<name>.app` that `current_exe` is inside of (`Contents/MacOS/`), if any
+pub fn app_bundle(current_exe: &Path) -> Option<PathBuf> {
+    let named = |dir: &&Path, name: &str| dir.file_name().is_some_and(|n| n == name);
+    let macos = current_exe.parent().filter(|d| named(d, "MacOS"))?;
+    let contents = macos.parent().filter(|d| named(d, "Contents"))?;
+    let bundle = contents
+        .parent()
+        .filter(|d| d.extension().is_some_and(|e| e == "app"))?;
+    Some(bundle.to_owned())
+}
+
 /// `PERRY_LAN_MOUSE_BIN`, else `lan-mouse` next to the tray executable
 pub fn daemon_binary(current_exe: &Path, env: impl Fn(&str) -> Option<String>) -> PathBuf {
     match env(DAEMON_BIN_ENV).filter(|p| !p.is_empty()) {
@@ -122,6 +142,33 @@ mod tests {
             path("/Users/me/Library/Application Support/Perry/perry.lock")
         );
         assert_eq!(lock_file(env(&[])), None);
+    }
+
+    #[test]
+    fn daemon_record_is_next_to_the_lock() {
+        assert_eq!(
+            daemon_record(env(&[("HOME", "/Users/me")])),
+            path("/Users/me/Library/Application Support/Perry/daemon.record")
+        );
+        assert_eq!(daemon_record(env(&[])), None);
+    }
+
+    #[test]
+    fn app_bundle_needs_the_bundle_layout() {
+        let bundle = |exe: &str| app_bundle(Path::new(exe));
+        assert_eq!(
+            bundle("/Applications/Perry.app/Contents/MacOS/perry"),
+            path("/Applications/Perry.app")
+        );
+        for exe in [
+            "/repo/target/debug/perry",
+            "/Applications/Perry.app/Resources/MacOS/perry",
+            "/Applications/Perry/Contents/MacOS/perry",
+            "/Applications/Perry.app/Contents/perry",
+            "perry",
+        ] {
+            assert_eq!(bundle(exe), None, "{exe}");
+        }
     }
 
     #[test]

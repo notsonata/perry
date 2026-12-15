@@ -6,17 +6,23 @@
 #[cfg(any(target_os = "macos", windows))]
 mod app;
 #[cfg(any(target_os = "macos", windows))]
+mod autostart;
+#[cfg(any(target_os = "macos", windows))]
 mod instance;
 #[cfg(any(target_os = "macos", windows))]
 mod ipc;
 #[cfg(any(target_os = "macos", windows))]
 mod logging;
+#[cfg(target_os = "macos")]
+mod macos;
 #[cfg(any(target_os = "macos", windows))]
 mod platform;
 #[cfg(any(target_os = "macos", windows))]
 mod supervisor;
 #[cfg(any(target_os = "macos", windows))]
 mod tray;
+#[cfg(windows)]
+mod windows;
 
 #[cfg(any(target_os = "macos", windows))]
 fn main() {

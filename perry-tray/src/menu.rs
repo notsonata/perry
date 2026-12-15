@@ -2,7 +2,10 @@
 
 use lan_mouse_ipc::{ClientHandle, Position, Status};
 
-use crate::state::{State, short_fingerprint};
+use crate::{
+    permissions::Permissions,
+    state::{Process, State, short_fingerprint},
+};
 
 const MAX_ERROR_CHARS: usize = 90;
 
@@ -17,6 +20,14 @@ pub enum Action {
     OpenConfig,
     OpenLogs,
     RestartDaemon,
+    /// open the Accessibility pane of System Settings
+    GrantAccessibility,
+    /// open the Input Monitoring pane of System Settings
+    GrantInputMonitoring,
+    /// start Perry anew, for grants a running process does not pick up
+    Relaunch,
+    SetLaunchAtLogin(bool),
+    OpenLoginItems,
     Quit,
 }
 
@@ -79,6 +90,7 @@ fn same_target(a: &Action, b: &Action) -> bool {
     match (a, b) {
         // the flag follows the check mark; the item stays the peer's
         (Action::SetActive(a, _), Action::SetActive(b, _)) => a == b,
+        (Action::SetLaunchAtLogin(_), Action::SetLaunchAtLogin(_)) => true,
         _ => a == b,
     }
 }
@@ -91,28 +103,97 @@ fn item(label: impl Into<String>, action: Action) -> Entry {
     }
 }
 
-fn status_label(name: &str, status: Option<Status>) -> Entry {
-    let status = match status {
-        Some(Status::Enabled) => "Enabled",
-        Some(Status::Disabled) => "Disabled",
-        None => "unknown",
+/// `missing`: the permission without which the daemon's report means nothing
+fn status_label(name: &str, status: Option<Status>, missing: Option<&str>) -> Entry {
+    let status = match (missing, status) {
+        (Some(permission), _) => return Entry::Label(format!("{name}: needs {permission}")),
+        (None, Some(Status::Enabled)) => "Enabled",
+        (None, Some(Status::Disabled)) => "Disabled",
+        (None, None) => "unknown",
     };
     Entry::Label(format!("{name}: {status}"))
 }
 
+fn capture_needs(permissions: Permissions) -> Option<&'static str> {
+    if !permissions.accessibility {
+        Some("Accessibility")
+    } else if !permissions.input_monitoring {
+        Some("Input Monitoring")
+    } else {
+        None
+    }
+}
+
+fn emulation_needs(permissions: Permissions) -> Option<&'static str> {
+    if !permissions.accessibility {
+        Some("Accessibility")
+    } else if !permissions.post_event {
+        Some("input control (Accessibility)")
+    } else {
+        None
+    }
+}
+
+/// Whether the daemon's "Enabled" for emulation cannot be believed. A daemon
+/// Perry did not start may still run the dummy backend it fell back to without
+/// the permissions: it ignores `EnableEmulation` while that runs, reports
+/// "Enabled" all the same, and IPC does not say which backend is active. Perry's
+/// own grants say nothing about it either, and it is not restarted by Perry.
+/// Capture has no such fallback. Only matters where there are permissions.
+fn emulation_unverified(state: &State) -> bool {
+    state.permissions().is_some()
+        && *state.process() == Process::Adopted
+        && state.emulation() == Some(Status::Enabled)
+}
+
 pub fn menu_model(state: &State) -> Vec<Entry> {
-    // TODO(A2): macOS "needs Accessibility" status line goes with these.
+    let permissions = state.permissions();
+    let capture_needs = permissions.and_then(capture_needs);
+    let emulation_needs = permissions.and_then(emulation_needs);
     let mut menu = vec![
         Entry::Label(format!("Daemon: {}", state.daemon_status())),
-        status_label("Capture", state.capture()),
-        status_label("Emulation", state.emulation()),
+        status_label("Capture", state.capture(), capture_needs),
     ];
+    if emulation_needs.is_none() && emulation_unverified(state) {
+        menu.push(Entry::Label(
+            "Emulation: Lan Mouse service needs a restart to apply permissions".to_owned(),
+        ));
+        menu.push(Entry::Label(
+            "Stop that service and Perry starts its own".to_owned(),
+        ));
+    } else {
+        menu.push(status_label(
+            "Emulation",
+            state.emulation(),
+            emulation_needs,
+        ));
+    }
     if let Some(error) = state.error() {
         let mut short: String = error.chars().take(MAX_ERROR_CHARS).collect();
         if short.len() < error.len() {
             short.push('…');
         }
         menu.push(Entry::Label(format!("Error: {short}")));
+    }
+    if let Some(permissions) = permissions {
+        // input control is granted through the Accessibility pane as well
+        if !permissions.accessibility || !permissions.post_event {
+            menu.push(item("Grant Accessibility…", Action::GrantAccessibility));
+        }
+        // Accessibility comes first and usually covers Input Monitoring
+        if permissions.accessibility && !permissions.input_monitoring {
+            menu.push(item(
+                "Grant Input Monitoring…",
+                Action::GrantInputMonitoring,
+            ));
+        }
+        let stuck = capture_needs.is_some()
+            || emulation_needs.is_some()
+            || state.capture() == Some(Status::Disabled)
+            || state.emulation() == Some(Status::Disabled);
+        if stuck && state.relaunchable() {
+            menu.push(item("Relaunch Perry", Action::Relaunch));
+        }
     }
     menu.push(Entry::Separator);
 
@@ -158,20 +239,36 @@ pub fn menu_model(state: &State) -> Vec<Entry> {
             Action::Approve(fp.clone()),
         ));
     }
-    if state.capture() == Some(Status::Disabled) {
+    if state.capture() == Some(Status::Disabled) && capture_needs.is_none() {
         menu.push(item("Re-enable capture", Action::EnableCapture));
     }
-    if state.emulation() == Some(Status::Disabled) {
+    if state.emulation() == Some(Status::Disabled) && emulation_needs.is_none() {
         menu.push(item("Re-enable emulation", Action::EnableEmulation));
     }
     menu.push(Entry::Separator);
 
     menu.push(item("Open config file", Action::OpenConfig));
     menu.push(item("Open logs", Action::OpenLogs));
-    // TODO(A2/A3): "Launch at login" check item goes here.
+    if let Some(login_item) = state.login_item() {
+        // a registration awaiting approval is one that can still be taken back
+        let registered = login_item.enabled || login_item.needs_approval;
+        let label = if login_item.needs_approval {
+            "Launch at login (needs approval)"
+        } else {
+            "Launch at login"
+        };
+        menu.push(Entry::Check {
+            label: label.to_owned(),
+            checked: registered,
+            action: Action::SetLaunchAtLogin(!registered),
+        });
+        if login_item.needs_approval {
+            menu.push(item("Open Login Items settings…", Action::OpenLoginItems));
+        }
+    }
     menu.push(Entry::Separator);
 
-    if state.process().owned() {
+    if state.process().owned() && *state.process() != Process::Suspended {
         menu.push(item("Restart daemon", Action::RestartDaemon));
     }
     menu.push(item("Quit Perry", Action::Quit));
@@ -183,7 +280,7 @@ mod tests {
     use lan_mouse_ipc::{ClientConfig, ClientState, FrontendEvent};
 
     use super::*;
-    use crate::state::Process;
+    use crate::state::LoginItem;
 
     /// all actions in the menu, including submenus, that can be clicked
     fn actions(menu: &[Entry]) -> Vec<Action> {
@@ -317,6 +414,192 @@ mod tests {
         assert!(!actions(&menu_model(&state)).contains(&Action::RestartDaemon));
         state.set_process(Process::Spawned);
         assert!(actions(&menu_model(&state)).contains(&Action::RestartDaemon));
+    }
+
+    fn permissions(accessibility: bool, input_monitoring: bool, post_event: bool) -> Permissions {
+        Permissions {
+            accessibility,
+            input_monitoring,
+            post_event,
+        }
+    }
+
+    /// a daemon that claims everything works, as it does with dummy emulation
+    fn enabled_state() -> State {
+        let mut state = State::default();
+        state.apply(FrontendEvent::CaptureStatus(Status::Enabled));
+        state.apply(FrontendEvent::EmulationStatus(Status::Enabled));
+        state
+    }
+
+    #[test]
+    fn missing_accessibility_overrides_the_daemon_status() {
+        let mut state = enabled_state();
+        state.set_permissions(permissions(false, false, false));
+        let menu = menu_model(&state);
+        let labels = labels(&menu);
+        assert!(labels.contains(&"Capture: needs Accessibility"));
+        assert!(labels.contains(&"Emulation: needs Accessibility"));
+        assert!(!labels.iter().any(|l| l.ends_with("Enabled")));
+        let actions = actions(&menu);
+        assert!(actions.contains(&Action::GrantAccessibility));
+        assert!(!actions.contains(&Action::GrantInputMonitoring));
+        assert!(!actions.contains(&Action::Relaunch), "not from a bundle");
+
+        // re-enabling cannot help either
+        state.apply(FrontendEvent::CaptureStatus(Status::Disabled));
+        state.apply(FrontendEvent::EmulationStatus(Status::Disabled));
+        let actions = self::actions(&menu_model(&state));
+        assert!(!actions.contains(&Action::EnableCapture));
+        assert!(!actions.contains(&Action::EnableEmulation));
+    }
+
+    #[test]
+    fn missing_input_monitoring_only_affects_capture() {
+        let mut state = enabled_state();
+        state.set_permissions(permissions(true, false, true));
+        let menu = menu_model(&state);
+        assert!(labels(&menu).contains(&"Capture: needs Input Monitoring"));
+        assert!(labels(&menu).contains(&"Emulation: Enabled"));
+        let actions = actions(&menu);
+        assert!(actions.contains(&Action::GrantInputMonitoring));
+        assert!(!actions.contains(&Action::GrantAccessibility));
+    }
+
+    #[test]
+    fn missing_input_control_only_affects_emulation() {
+        let mut state = enabled_state();
+        state.set_permissions(permissions(true, true, false));
+        let menu = menu_model(&state);
+        assert!(labels(&menu).contains(&"Capture: Enabled"));
+        assert!(labels(&menu).contains(&"Emulation: needs input control (Accessibility)"));
+        assert!(actions(&menu).contains(&Action::GrantAccessibility));
+    }
+
+    #[test]
+    fn full_permissions_add_nothing() {
+        let mut state = enabled_state();
+        state.set_relaunchable(true);
+        let without = menu_model(&state);
+        state.set_permissions(permissions(true, true, true));
+        assert_eq!(menu_model(&state), without);
+    }
+
+    #[test]
+    fn a_grant_does_not_make_an_adopted_daemon_emulate() {
+        const RESTART: &str = "Emulation: Lan Mouse service needs a restart to apply permissions";
+        let mut state = enabled_state();
+        state.set_process(Process::Adopted);
+        state.set_permissions(permissions(false, false, false));
+        assert!(labels(&menu_model(&state)).contains(&"Emulation: needs Accessibility"));
+
+        // granted after adoption; the daemon still says "Enabled"
+        state.set_permissions(permissions(true, true, true));
+        let menu = menu_model(&state);
+        assert!(labels(&menu).contains(&RESTART));
+        assert!(!labels(&menu).contains(&"Emulation: Enabled"));
+        assert!(labels(&menu).contains(&"Capture: Enabled"));
+
+        // nor can it be told for one adopted with all grants already there
+        let mut fresh = enabled_state();
+        fresh.set_permissions(permissions(true, true, true));
+        fresh.set_process(Process::Adopted);
+        assert!(labels(&menu_model(&fresh)).contains(&RESTART));
+
+        // what the daemon says about not emulating is believed
+        state.apply(FrontendEvent::EmulationStatus(Status::Disabled));
+        assert!(labels(&menu_model(&state)).contains(&"Emulation: Disabled"));
+
+        // our own daemon is restarted on a grant, so it can be believed
+        state.apply(FrontendEvent::EmulationStatus(Status::Enabled));
+        state.set_process(Process::Spawned);
+        let menu = menu_model(&state);
+        assert!(labels(&menu).contains(&"Emulation: Enabled"));
+        assert!(!labels(&menu).contains(&RESTART));
+    }
+
+    #[test]
+    fn without_permissions_an_adopted_daemon_is_believed() {
+        // Windows
+        let mut state = enabled_state();
+        state.set_process(Process::Adopted);
+        assert!(labels(&menu_model(&state)).contains(&"Emulation: Enabled"));
+    }
+
+    #[test]
+    fn relaunch_is_offered_while_something_is_stuck() {
+        let mut state = enabled_state();
+        state.set_relaunchable(true);
+        state.set_permissions(permissions(false, false, false));
+        assert!(actions(&menu_model(&state)).contains(&Action::Relaunch));
+
+        // granted, but the daemon still did not come up
+        state.set_permissions(permissions(true, true, true));
+        state.apply(FrontendEvent::CaptureStatus(Status::Disabled));
+        let actions = actions(&menu_model(&state));
+        assert!(actions.contains(&Action::Relaunch));
+        assert!(actions.contains(&Action::EnableCapture));
+    }
+
+    #[test]
+    fn a_suspended_daemon_cannot_be_restarted_from_the_menu() {
+        let mut state = State::default();
+        state.set_process(Process::Suspended);
+        assert!(!actions(&menu_model(&state)).contains(&Action::RestartDaemon));
+    }
+
+    #[test]
+    fn launch_at_login_is_hidden_where_unsupported() {
+        let state = State::default();
+        assert!(!labels(&menu_model(&state)).contains(&"Launch at login"));
+    }
+
+    #[test]
+    fn launch_at_login_follows_the_state() {
+        let mut state = State::default();
+        state.set_login_item(Some(LoginItem::default()));
+        let off = menu_model(&state);
+        assert!(actions(&off).contains(&Action::SetLaunchAtLogin(true)));
+        assert!(!actions(&off).contains(&Action::OpenLoginItems));
+
+        state.set_login_item(Some(LoginItem {
+            enabled: true,
+            needs_approval: false,
+        }));
+        let on = menu_model(&state);
+        assert!(actions(&on).contains(&Action::SetLaunchAtLogin(false)));
+        assert_eq!(menu_update(Some(&off), &on), Update::InPlace);
+
+        state.set_login_item(Some(LoginItem {
+            enabled: false,
+            needs_approval: true,
+        }));
+        let waiting = menu_model(&state);
+        assert!(actions(&waiting).contains(&Action::OpenLoginItems));
+    }
+
+    #[test]
+    fn a_pending_login_registration_can_be_cancelled() {
+        let mut state = State::default();
+        state.set_login_item(Some(LoginItem {
+            enabled: false,
+            needs_approval: true,
+        }));
+        let menu = menu_model(&state);
+        assert!(menu.contains(&Entry::Check {
+            label: "Launch at login (needs approval)".to_owned(),
+            checked: true,
+            // a click unregisters, rather than registering again
+            action: Action::SetLaunchAtLogin(false),
+        }));
+        assert!(!actions(&menu).contains(&Action::SetLaunchAtLogin(true)));
+
+        state.set_login_item(Some(LoginItem::default()));
+        assert!(menu_model(&state).contains(&Entry::Check {
+            label: "Launch at login".to_owned(),
+            checked: false,
+            action: Action::SetLaunchAtLogin(true),
+        }));
     }
 
     #[test]

@@ -9,6 +9,17 @@ use std::{
 
 use lan_mouse_ipc::{ClientConfig, ClientHandle, ClientState, FrontendEvent, Status};
 
+use crate::permissions::Permissions;
+
+/// "Launch at login", where the platform offers it
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LoginItem {
+    /// Perry will be started at the next login
+    pub enabled: bool,
+    /// registered, but the user has to allow it in System Settings
+    pub needs_approval: bool,
+}
+
 /// The daemon process, as seen by the supervisor.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Process {
@@ -27,6 +38,9 @@ pub enum Process {
     },
     /// the daemon binary could not be started
     SpawnFailed { error: String, retry_in: Duration },
+    /// the tray stopped its daemon and starts none until Accessibility is
+    /// granted again
+    Suspended,
 }
 
 impl Process {
@@ -34,7 +48,10 @@ impl Process {
     pub fn owned(&self) -> bool {
         matches!(
             self,
-            Process::Spawned | Process::Exited { .. } | Process::SpawnFailed { .. }
+            Process::Spawned
+                | Process::Exited { .. }
+                | Process::SpawnFailed { .. }
+                | Process::Suspended
         )
     }
 }
@@ -62,6 +79,7 @@ pub enum DaemonStatus {
     SpawnFailed {
         retry_in: Duration,
     },
+    Suspended,
 }
 
 impl fmt::Display for DaemonStatus {
@@ -81,6 +99,7 @@ impl fmt::Display for DaemonStatus {
             DaemonStatus::SpawnFailed { retry_in } => {
                 write!(f, "failed to start, retrying in {} s", retry_in.as_secs())
             }
+            DaemonStatus::Suspended => f.write_str("stopped until Accessibility is granted"),
         }
     }
 }
@@ -119,6 +138,12 @@ pub struct State {
     /// fingerprints the user chose to ignore for the lifetime of the tray
     ignored: HashSet<String>,
     error: Option<String>,
+    /// `None` where the system has no such permissions (Windows)
+    permissions: Option<Permissions>,
+    /// `None` hides "Launch at login"
+    login_item: Option<LoginItem>,
+    /// whether Perry runs from an app bundle it can reopen
+    relaunchable: bool,
 }
 
 impl State {
@@ -222,8 +247,34 @@ impl State {
         self.error = None;
     }
 
+    /// returns what was known before
+    pub fn set_permissions(&mut self, permissions: Permissions) -> Option<Permissions> {
+        self.permissions.replace(permissions)
+    }
+
+    pub fn permissions(&self) -> Option<Permissions> {
+        self.permissions
+    }
+
+    pub fn set_login_item(&mut self, login_item: Option<LoginItem>) {
+        self.login_item = login_item;
+    }
+
+    pub fn login_item(&self) -> Option<LoginItem> {
+        self.login_item
+    }
+
+    pub fn set_relaunchable(&mut self, relaunchable: bool) {
+        self.relaunchable = relaunchable;
+    }
+
+    pub fn relaunchable(&self) -> bool {
+        self.relaunchable
+    }
+
     pub fn daemon_status(&self) -> DaemonStatus {
         match (&self.process, self.link) {
+            (Process::Suspended, _) => DaemonStatus::Suspended,
             (&Process::Exited { code, retry_in }, _) => DaemonStatus::Exited { code, retry_in },
             (&Process::SpawnFailed { retry_in, .. }, _) => DaemonStatus::SpawnFailed { retry_in },
             (Process::Adopted, Link::Connected) => DaemonStatus::Adopted,
@@ -476,6 +527,22 @@ mod tests {
             state.daemon_status().to_string(),
             "failed to start, retrying in 4 s"
         );
+    }
+
+    #[test]
+    fn a_suspended_daemon_says_why() {
+        let mut state = State::default();
+        state.connected(1);
+        // even while the connection to the killed daemon is not yet gone
+        state.set_process(Process::Suspended);
+        assert_eq!(state.daemon_status(), DaemonStatus::Suspended);
+        state.disconnected();
+        assert_eq!(
+            state.daemon_status().to_string(),
+            "stopped until Accessibility is granted"
+        );
+        state.set_process(Process::Spawned);
+        assert_eq!(state.daemon_status(), DaemonStatus::Starting);
     }
 
     #[test]

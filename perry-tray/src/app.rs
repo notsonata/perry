@@ -12,7 +12,8 @@ use lan_mouse_ipc::{FrontendEvent, FrontendRequest};
 use perry_tray::{
     menu::{Action, menu_model},
     paths,
-    state::{Process, State, approval_description, short_fingerprint},
+    permissions::{Permissions, Reaction, reactions},
+    state::{LoginItem, Process, State, approval_description, short_fingerprint},
 };
 use tao::{
     event::{Event, StartCause},
@@ -23,8 +24,12 @@ use tray_icon::{
     menu::{MenuEvent, MenuId},
 };
 
+#[cfg(target_os = "macos")]
+use crate::macos::{privacy, process};
+#[cfg(windows)]
+use crate::windows::process;
 use crate::{
-    instance, ipc, logging,
+    autostart, instance, ipc, logging,
     platform::{self, Decision},
     supervisor::{self, Supervisor},
     tray::Tray,
@@ -33,6 +38,12 @@ use crate::{
 enum UserEvent {
     Ipc(ipc::Message),
     Daemon(Process),
+    /// the macOS grants changed
+    #[cfg_attr(windows, allow(dead_code))]
+    Permissions(Permissions),
+    /// "Launch at login" may have been changed in System Settings
+    #[cfg_attr(windows, allow(dead_code))]
+    LoginItem(Option<LoginItem>),
     Menu(MenuId),
     /// the answer to a dialog opened during `session`
     Approval {
@@ -48,6 +59,14 @@ enum UserEvent {
     /// termination signal; Windows has none for a windowless app
     #[cfg_attr(windows, allow(dead_code))]
     Quit,
+}
+
+/// where launches of the daemon are recorded; only macOS reclaims orphans
+fn daemon_record() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    return paths::daemon_record(|key| std::env::var(key).ok());
+    #[cfg(not(target_os = "macos"))]
+    None
 }
 
 /// how soon to try again to replace an open menu
@@ -82,7 +101,6 @@ pub fn run() {
         event_loop.set_activation_policy(ActivationPolicy::Accessory);
         event_loop.set_activate_ignoring_other_apps(false);
     }
-    // TODO(A2): macOS permission checks and prompts hook in here.
 
     let proxy = event_loop.create_proxy();
     let menu_proxy = proxy.clone();
@@ -159,6 +177,10 @@ struct App {
 impl App {
     /// create the icon, then start the daemon and the IPC reader
     fn start(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+        // before the first menu, so it never claims more than is true
+        #[cfg(target_os = "macos")]
+        self.check_permissions();
+        self.state.set_login_item(autostart::item());
         self.tray = Some(Tray::new()?);
         self.refresh();
         platform::wake_run_loop();
@@ -176,7 +198,9 @@ impl App {
                 let options = supervisor::Options {
                     binary: paths::daemon_binary(&exe, |key| std::env::var(key).ok()),
                     log_file: Some(self.log_dir.join(logging::DAEMON_LOG)),
+                    record: daemon_record(),
                     is_running: lan_mouse_ipc::is_service_running,
+                    server_pid: process::server_pid,
                 };
                 let proxy = self.proxy.clone();
                 match Supervisor::start(options, move |process| {
@@ -188,8 +212,82 @@ impl App {
             }
             Err(e) => self.report_error(format!("cannot locate the daemon: {e}")),
         }
+        #[cfg(target_os = "macos")]
+        {
+            self.watch_permissions();
+            self.watch_login_item();
+        }
         self.refresh();
         Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn check_permissions(&mut self) {
+        let permissions = privacy::current();
+        log::info!("{permissions:?}");
+        self.state.set_permissions(permissions);
+        let exe = std::env::current_exe().ok();
+        let bundle = exe.and_then(|exe| paths::app_bundle(&exe));
+        self.state.set_relaunchable(bundle.is_some());
+    }
+
+    /// follow changes of the grants, and ask for what is missing
+    #[cfg(target_os = "macos")]
+    fn watch_permissions(&mut self) {
+        let Some(permissions) = self.state.permissions() else {
+            return;
+        };
+        let proxy = self.proxy.clone();
+        // a revoke must not wait for the event loop to get around to it
+        let supervisor = self.supervisor.as_ref().map(|s| s.handle().clone());
+        let watched = supervisor.clone();
+        let watching = privacy::watch(permissions, move |before, now| {
+            supervisor::on_permission_change(watched.as_ref(), before, now, |now| {
+                proxy.send_event(UserEvent::Permissions(now)).is_ok()
+            })
+        });
+        if let Err(error) = supervisor::require_watcher(supervisor.as_ref(), watching) {
+            self.report_error(error);
+        }
+        // after the watcher, so a grant given to a prompt is seen
+        privacy::initial_prompts();
+    }
+
+    /// follow changes made in System Settings, where there is a login item
+    #[cfg(target_os = "macos")]
+    fn watch_login_item(&mut self) {
+        if self.state.login_item().is_none() {
+            return;
+        }
+        let proxy = self.proxy.clone();
+        let watching = autostart::watch(move |login_item| {
+            proxy.send_event(UserEvent::LoginItem(login_item)).is_ok()
+        });
+        if let Err(e) = watching {
+            self.report_error(format!("cannot watch launch at login: {e}"));
+        }
+    }
+
+    fn permissions_changed(&mut self, now: Permissions) {
+        let Some(before) = self.state.set_permissions(now) else {
+            return;
+        };
+        let adopted = *self.state.process() == Process::Adopted;
+        // `Hold` and `Reload` were applied to the supervisor by the watcher
+        // thread (`supervisor::on_permission_change`); what is left is UI and IPC
+        for reaction in reactions(before, now, adopted) {
+            match reaction {
+                Reaction::Hold if adopted => self.report_error(
+                    "Accessibility revoked: stop the daemon Perry did not start".to_owned(),
+                ),
+                Reaction::Hold | Reaction::Reload => {}
+                Reaction::Reenable => {
+                    log::info!("permissions: {reaction:?}");
+                    self.request(FrontendRequest::EnableCapture);
+                    self.request(FrontendRequest::EnableEmulation);
+                }
+            }
+        }
     }
 
     /// stop the daemon we spawned and remove the icon; safe to call twice
@@ -240,6 +338,8 @@ impl App {
         match event {
             UserEvent::Ipc(message) => self.ipc(message),
             UserEvent::Daemon(process) => self.state.set_process(process),
+            UserEvent::Permissions(permissions) => self.permissions_changed(permissions),
+            UserEvent::LoginItem(login_item) => self.state.set_login_item(login_item),
             UserEvent::Approval {
                 session,
                 fingerprint,
@@ -303,7 +403,7 @@ impl App {
         self.writer = None;
         self.state.disconnected();
         if let Some(supervisor) = &self.supervisor {
-            supervisor.connection_lost();
+            supervisor.handle().connection_lost();
         }
     }
 
@@ -372,6 +472,19 @@ impl App {
         self.state.clear_error();
         match action {
             Action::Quit => return true,
+            Action::Relaunch => match platform::relaunch() {
+                Ok(()) => return true,
+                Err(e) => self.report_error(format!("cannot relaunch: {e}")),
+            },
+            Action::GrantAccessibility => platform::open_accessibility_settings(),
+            Action::GrantInputMonitoring => platform::open_input_monitoring_settings(),
+            Action::SetLaunchAtLogin(enabled) => {
+                if let Err(e) = autostart::set(enabled) {
+                    self.report_error(format!("launch at login: {e}"));
+                }
+                self.state.set_login_item(autostart::item());
+            }
+            Action::OpenLoginItems => autostart::open_approval_settings(),
             Action::SetActive(handle, active) => {
                 self.request(FrontendRequest::Activate(handle, active));
             }
@@ -412,7 +525,7 @@ impl App {
             Action::OpenLogs => platform::open_folder(&self.log_dir, self.error_sender()),
             Action::RestartDaemon => {
                 if let Some(supervisor) = &self.supervisor {
-                    supervisor.restart();
+                    supervisor.handle().restart();
                 }
             }
         }
