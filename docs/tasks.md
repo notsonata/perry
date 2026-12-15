@@ -155,7 +155,7 @@ Next: the Mac on 5 GHz or a cable, then measure again. If it still lags, look at
 
 Reported 2026-12-15. Windows shows the prompt on the secure desktop and refuses `SendInput` from a normal process. Fix: the optional service `perry-input-helper`, see [ADR 0002](decisions/0002-windows-input-helper.md), which also has the PC checklist. Built and installed on the PC on 2026-12-15 (`f5903ce`): its tests pass there, the service runs, the agent starts in the user's session and `status` finds its pipe owned by SYSTEM. The daemon's log shows that Windows reports refused input, which the default routing relies on. The user confirmed that UAC prompts work from the Mac.
 
-Next: a menu item in Perry on Windows that installs and removes it, so no command is needed (chosen by the user).
+The menu item "Allow input on UAC prompts" (installs and removes the helper after a confirmation) is written and reviewed, and compile-checked for Windows on the Mac. To check on the PC: it shows as ticked while the helper is installed; removing and installing work; the Windows prompt comes to the front and not only as a flashing taskbar icon; declining it shows no error and enables the item again; no console window flashes.
 
 Also check on the PC that `dumpbin /loadconfig` on the built helper shows the dependent load flag `0800`.
 
@@ -163,7 +163,7 @@ Reviewed 2026-12-15 by Codex and, for security, Fable. Fixed: the agent could no
 
 - **Files**: perry-input-helper/, input-emulation/src/windows.rs
 - **Context**: UAC prompts have to be answered with the PC's own mouse until then.
-- **Status**: Active (works; menu item and the rest of the PC checklist are open)
+- **Status**: Active (the helper works; the menu item and the rest of the PC checklist are to be tested on the PC)
 
 ### [P1] Trackpad scrolling feels bad on the PC
 
