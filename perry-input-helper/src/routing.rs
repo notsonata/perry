@@ -99,6 +99,13 @@ impl<T: Transport> Router<T> {
         }
     }
 
+    /// Does input currently not reach Windows by the direct way: it goes through the helper, or
+    /// the last direct attempt was refused (an elevated window or the secure desktop has focus)?
+    /// Input that cannot use the helper, such as a synthetic touchpad, should not be used now.
+    pub fn diverted(&self) -> bool {
+        self.helping || self.refused
+    }
+
     /// Returns whether the event counts as sent. `direct` is called at most once and returns
     /// the OS error code if `SendInput` refused.
     pub fn send(&mut self, event: &InputEvent, direct: impl FnOnce() -> Result<(), u32>) -> bool {
@@ -229,6 +236,25 @@ mod tests {
             assert!(run(mode, false, false, Reply::Unknown).0);
             assert!(!run(mode, true, false, Reply::Unknown).0);
         }
+    }
+
+    #[test]
+    fn router_says_when_input_is_diverted() {
+        let fake = Fake::new();
+        let mut router = Router::new(Mode::Fallback, Rc::clone(&fake));
+        assert!(!router.diverted());
+        assert!(router.send(&MOTION, || Ok(())));
+        assert!(!router.diverted());
+        // refused, and the helper takes it
+        assert!(router.send(&MOTION, || Err(5)));
+        assert!(router.diverted());
+        // refused, and nobody takes it: still diverted
+        fake.next(Err(RoundTripError::NotDelivered));
+        assert!(!router.send(&MOTION, || Err(5)));
+        assert!(router.diverted());
+        // direct input works again
+        assert!(router.send(&MOTION, || Ok(())));
+        assert!(!router.diverted());
     }
 
     #[test]

@@ -9,7 +9,7 @@ use perry_input_helper::protocol::InputEvent;
 use std::collections::HashMap;
 use std::ops::BitOrAssign;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::task::AbortHandle;
 use windows::Win32::Foundation::GetLastError;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -21,11 +21,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT_0, KEYEVENTF_EXTENDEDKEY, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, SendInput,
 };
-use windows::Win32::UI::WindowsAndMessaging::{XBUTTON1, XBUTTON2};
+use windows::Win32::UI::WindowsAndMessaging::{
+    SPI_GETMOUSE, SPI_GETMOUSESPEED, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    XBUTTON1, XBUTTON2,
+};
 
 use super::{Emulation, EmulationHandle};
 use crate::held_input::{Action, Injector, Outcome, RETRY_INTERVAL, retry_pending_releases};
+use crate::pointer_speed::{Compensator, Reading, Watcher};
 use crate::scroll::{Carry, WHEEL_UNITS_PER_POINT};
+use crate::transform::Modifier;
+use crate::windows_touchpad::Touchpad;
 
 const DEFAULT_REPEAT_DELAY: Duration = Duration::from_millis(500);
 const DEFAULT_REPEAT_INTERVAL: Duration = Duration::from_millis(32);
@@ -46,6 +52,12 @@ pub(crate) struct WindowsEmulation {
     injector: Shared,
     /// fractions of wheel units, for each handle that scrolled
     wheel_carry: HashMap<EmulationHandle, Carry>,
+    /// the pointer speed of this PC, read again every second
+    pointer: Watcher,
+    /// fractions of movement units, for each handle that moved
+    motion_carry: HashMap<EmulationHandle, Compensator>,
+    /// trackpad scrolling as a precision touchpad, see `windows_touchpad`
+    touchpad: Touchpad,
 }
 
 impl WindowsEmulation {
@@ -55,6 +67,9 @@ impl WindowsEmulation {
             retry_task: None,
             injector: Arc::new(Mutex::new(Injector::new(send_action))),
             wheel_carry: HashMap::new(),
+            pointer: Watcher::new(read_pointer_setting),
+            motion_carry: HashMap::new(),
+            touchpad: Touchpad::new(),
         })
     }
 
@@ -80,13 +95,16 @@ impl Emulation for WindowsEmulation {
         match event {
             Event::Pointer(pointer_event) => match pointer_event {
                 PointerEvent::Motion { time: _, dx, dy } => {
-                    self.submit(
-                        handle,
-                        Action::Motion {
-                            dx: dx as i32,
-                            dy: dy as i32,
-                        },
-                    );
+                    // Windows multiplies injected movement with the pointer speed
+                    let factor = self.pointer.factor(Instant::now());
+                    let (dx, dy) = self
+                        .motion_carry
+                        .entry(handle)
+                        .or_default()
+                        .whole(dx, dy, factor);
+                    if dx != 0 || dy != 0 {
+                        self.submit(handle, Action::Motion { dx, dy });
+                    }
                 }
                 PointerEvent::Button {
                     time: _,
@@ -109,16 +127,21 @@ impl Emulation for WindowsEmulation {
                     axis,
                     value,
                 } => {
-                    let value = self
-                        .wheel_carry
-                        .entry(handle)
-                        .or_default()
-                        .whole(axis, value * WHEEL_UNITS_PER_POINT);
-                    if value != 0 {
-                        self.submit(handle, Action::Scroll { axis, value });
+                    if !self.scroll_by_touchpad(handle, axis, value) {
+                        // an unused touch ends before the wheel scrolls
+                        self.touchpad.lift();
+                        let value = self
+                            .wheel_carry
+                            .entry(handle)
+                            .or_default()
+                            .whole(axis, value * WHEEL_UNITS_PER_POINT);
+                        if value != 0 {
+                            self.submit(handle, Action::Scroll { axis, value });
+                        }
                     }
                 }
                 PointerEvent::AxisDiscrete120 { axis, value } => {
+                    self.touchpad.lift();
                     self.submit(handle, Action::Scroll { axis, value });
                 }
             },
@@ -161,12 +184,15 @@ impl Emulation for WindowsEmulation {
         if self.repeat_task.as_ref().is_some_and(|(h, _)| *h == handle) {
             self.kill_repeat_task();
         }
+        self.touchpad.lift_handle(handle);
         self.wheel_carry.remove(&handle);
+        self.motion_carry.remove(&handle);
         lock(&self.injector).release_handle(handle);
         self.ensure_retry_task();
     }
 
     async fn terminate(&mut self) {
+        self.touchpad.terminate();
         self.kill_repeat_task();
         lock(&self.injector).release_all();
         // nothing will be left to retry on
@@ -175,6 +201,33 @@ impl Emulation for WindowsEmulation {
 }
 
 impl WindowsEmulation {
+    /// Try to scroll `value` pixels along `axis` as a touchpad. `false` means that the wheel is
+    /// to be used for this step: a modifier is held (the wheel zooms and scrolls sideways with
+    /// them), Windows refuses direct input or it goes through the helper (an elevated window or
+    /// a UAC prompt has focus, a synthetic touchpad cannot go through the helper), or the
+    /// touchpad is not available, see `windows_touchpad`.
+    fn scroll_by_touchpad(&mut self, handle: EmulationHandle, axis: u8, value: f64) -> bool {
+        let (dx, dy) = match axis {
+            0 => (0., value),
+            1 => (value, 0.),
+            _ => return false,
+        };
+        if lock(&self.injector).any_key_held(&Modifier::all_keys()) {
+            return false;
+        }
+        // Windows ignores the touchpad in an elevated window without an error, while it refuses
+        // `SendInput`. So ask with a movement by nothing before each touch: the window may have
+        // come to the front since the last real input.
+        let now = Instant::now();
+        if self.touchpad.would_start(now) {
+            self.submit(handle, Action::Motion { dx: 0, dy: 0 });
+        }
+        if perry_input_helper::diverted() {
+            return false;
+        }
+        self.touchpad.scroll(handle, now, dx, dy).is_ok()
+    }
+
     fn spawn_repeat_task(&mut self, handle: EmulationHandle, key: u32) {
         let injector = Arc::clone(&self.injector);
         let repeat_task = tokio::task::spawn_local(async move {
@@ -219,9 +272,41 @@ impl WindowsEmulation {
 
 impl Drop for WindowsEmulation {
     fn drop(&mut self) {
+        self.touchpad.terminate();
         self.kill_repeat_task();
         self.kill_retry_task();
     }
+}
+
+/// The pointer speed (1 to 20) and "Enhance pointer precision" of this PC.
+fn read_pointer_setting() -> Option<Reading> {
+    let mut speed: u32 = 0;
+    // SAFETY: SPI_GETMOUSESPEED writes one u32 to the pointer.
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETMOUSESPEED,
+            0,
+            Some(&mut speed as *mut u32 as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .ok()?;
+    // threshold 1, threshold 2 and the acceleration, which is 1 or 2 when precision is on
+    let mut mouse = [0i32; 3];
+    // SAFETY: SPI_GETMOUSE writes three i32 to the pointer.
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETMOUSE,
+            0,
+            Some(mouse.as_mut_ptr() as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .ok()?;
+    Some(Reading {
+        speed: i32::try_from(speed).ok()?,
+        enhanced: mouse[2] != 0,
+    })
 }
 
 /// Submit one event to the OS with a single `SendInput` call.

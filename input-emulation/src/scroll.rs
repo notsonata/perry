@@ -18,16 +18,24 @@ pub(crate) struct Carry {
 }
 
 impl Carry {
+    /// For scrolling: what is left from one direction must not eat into the other, or the
+    /// first step after turning around would be lost.
     pub(crate) fn whole(&mut self, axis: u8, amount: f64) -> i32 {
+        if let Some(rest) = self.rest.get_mut(usize::from(axis)) {
+            if *rest * amount < 0. {
+                *rest = 0.;
+            }
+        }
+        self.exact(axis, amount)
+    }
+
+    /// For positions: nothing is ever dropped, so moving back and forth ends where it began.
+    pub(crate) fn exact(&mut self, axis: u8, amount: f64) -> i32 {
         let Some(rest) = self.rest.get_mut(usize::from(axis)) else {
             return amount as i32;
         };
         if !amount.is_finite() {
             return 0;
-        }
-        // what is left from the other direction must not eat into this one
-        if *rest * amount < 0. {
-            *rest = 0.;
         }
         let total = *rest + amount;
         // 5 * 1.2 adds up to a little less than 6
@@ -72,6 +80,15 @@ mod tests {
         assert_eq!(carry.whole(0, -0.5), 0);
         assert_eq!(carry.whole(0, -0.5), -1);
         assert_eq!(carry.whole(1, 0.75), 1);
+    }
+
+    #[test]
+    fn positions_do_not_drift() {
+        let mut carry = Carry::default();
+        let total: i32 = (0..1000)
+            .map(|i| carry.exact(0, if i % 2 == 0 { 1.6 } else { -1.6 }))
+            .sum();
+        assert_eq!(total, 0);
     }
 
     #[test]

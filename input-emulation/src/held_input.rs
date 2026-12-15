@@ -167,6 +167,13 @@ impl<S: Fn(Action) -> Outcome> Injector<S> {
         stuck
     }
 
+    /// Is any of these keys (evdev codes) down because of us, whichever handle pressed it?
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn any_key_held(&self, keys: &[u32]) -> bool {
+        keys.iter()
+            .any(|&key| self.down.contains_key(&Held::Key(key)))
+    }
+
     /// is a release the OS refused still waiting to be retried
     pub(crate) fn has_pending(&self) -> bool {
         !self.pending.is_empty()
@@ -299,6 +306,26 @@ mod tests {
 
     fn key(key: u32, down: bool) -> Action {
         Action::Key { key, down }
+    }
+
+    #[test]
+    fn held_keys_are_found_whoever_pressed_them() {
+        let (_os, mut inj) = setup();
+        assert!(!inj.any_key_held(&[A, B]));
+        inj.submit(H, key(B, true));
+        inj.submit(
+            7,
+            Action::Button {
+                button: LEFT,
+                down: true,
+            },
+        );
+        assert!(inj.any_key_held(&[A, B]));
+        assert!(!inj.any_key_held(&[A]));
+        // buttons are not keys
+        assert!(!inj.any_key_held(&[LEFT]));
+        inj.submit(H, key(B, false));
+        assert!(!inj.any_key_held(&[A, B]));
     }
 
     #[test]

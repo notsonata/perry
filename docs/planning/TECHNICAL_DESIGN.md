@@ -88,6 +88,7 @@ remap = { meta = "ctrl", ctrl = "meta" }   # sender's key = key produced here
 invert_scroll_vertical = false
 invert_scroll_horizontal = false
 scroll_speed = 1.0                         # factor, 0.1 to 10
+pointer_speed = 1.0                        # factor, 0.1 to 10
 
 [incoming."<sender fingerprint>"]          # optional; replaces default for that sender
 remap = { meta = "ctrl" }

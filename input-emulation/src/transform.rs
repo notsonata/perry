@@ -1,7 +1,7 @@
 //! Receiver-side input transformation (Perry).
 //!
 //! Every connected peer gets a [`PeerTransform`]. It applies the peer's
-//! [`PeerSettings`] (modifier remap, scroll direction and speed) to incoming events
+//! [`PeerSettings`] (modifier remap, scroll direction and speed, pointer speed) to incoming events
 //! before they reach the emulation backend, and it records what was *actually
 //! emulated* (keys and mouse buttons) so everything can be released again when
 //! control leaves, the peer disconnects, or the settings change.
@@ -18,7 +18,7 @@ use std::fmt::{self, Display};
 
 use input_event::{Event, KeyboardEvent, PointerEvent, scancode::Linux};
 
-use crate::scroll::Carry;
+use crate::scroll::{Carry, WHEEL_UNITS_PER_POINT};
 
 /// axis ids carried by [`PointerEvent::Axis`] / [`PointerEvent::AxisDiscrete120`]
 const AXIS_VERTICAL: u8 = 0;
@@ -63,6 +63,20 @@ impl Modifier {
             (Modifier::Meta, Side::Left) => Linux::KeyLeftMeta,
             (Modifier::Meta, Side::Right) => Linux::KeyRightmeta,
         }) as u32
+    }
+
+    /// The keys (evdev codes) of all modifiers, left and right.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn all_keys() -> [u32; 8] {
+        let mut keys = [0; 8];
+        for (i, key) in Modifier::ALL
+            .into_iter()
+            .flat_map(|m| [m.key(Side::Left), m.key(Side::Right)])
+            .enumerate()
+        {
+            keys[i] = key;
+        }
+        keys
     }
 
     /// X11-style bit in the masks carried by [`KeyboardEvent::Modifiers`].
@@ -110,6 +124,11 @@ pub struct PeerSettings {
     invert_scroll_horizontal: bool,
     /// factor for scroll distances
     scroll_speed: f64,
+    /// factor for pointer movement
+    pointer_speed: f64,
+    /// Trackpad scrolling reaches the backend as distances (`PointerEvent::Axis`), which the
+    /// Windows backend may inject as a touchpad. If this is off, they become wheel events here.
+    touchpad_scroll: bool,
 }
 
 impl Default for PeerSettings {
@@ -129,12 +148,30 @@ impl PeerSettings {
             invert_scroll_vertical,
             invert_scroll_horizontal,
             scroll_speed: 1.,
+            pointer_speed: 1.,
+            touchpad_scroll: true,
         }
     }
 
     pub fn with_scroll_speed(self, scroll_speed: f64) -> Self {
         Self {
             scroll_speed,
+            ..self
+        }
+    }
+
+    pub fn with_pointer_speed(self, pointer_speed: f64) -> Self {
+        Self {
+            pointer_speed,
+            ..self
+        }
+    }
+
+    /// `false` turns trackpad scrolling into wheel events (Windows only, other backends are not
+    /// affected)
+    pub fn with_touchpad_scroll(self, touchpad_scroll: bool) -> Self {
+        Self {
+            touchpad_scroll,
             ..self
         }
     }
@@ -173,6 +210,12 @@ impl PeerSettings {
             }
         }
         out
+    }
+
+    /// Are scroll distances turned into wheel events here? Only the Windows backend can do
+    /// something else with them.
+    fn wheel_only(&self) -> bool {
+        cfg!(any(windows, test)) && !self.touchpad_scroll
     }
 
     /// what scroll distances on `axis` are multiplied with
@@ -289,6 +332,14 @@ impl PeerTransform {
             }
             Event::Pointer(PointerEvent::Axis { time, axis, value }) => {
                 let value = value * self.settings.scroll_factor(axis);
+                if self.settings.wheel_only() && matches!(axis, AXIS_VERTICAL | AXIS_HORIZONTAL) {
+                    // the units of a point are the same as for the wheel path of the backend
+                    let value = self.wheel_carry.whole(axis, value * WHEEL_UNITS_PER_POINT);
+                    return (value != 0).then_some(Event::Pointer(PointerEvent::AxisDiscrete120 {
+                        axis,
+                        value,
+                    }));
+                }
                 Some(Event::Pointer(PointerEvent::Axis { time, axis, value }))
             }
             Event::Pointer(PointerEvent::AxisDiscrete120 { axis, value }) => {
@@ -299,7 +350,13 @@ impl PeerTransform {
                     value,
                 }))
             }
-            event @ Event::Pointer(PointerEvent::Motion { .. }) => Some(event),
+            Event::Pointer(PointerEvent::Motion { time, dx, dy }) => {
+                Some(Event::Pointer(PointerEvent::Motion {
+                    time,
+                    dx: dx * self.settings.pointer_speed,
+                    dy: dy * self.settings.pointer_speed,
+                }))
+            }
         }
     }
 
@@ -695,6 +752,75 @@ mod tests {
     }
 
     #[test]
+    fn touchpad_scroll_off_turns_distances_into_wheel_events() {
+        let mut t = transform(PeerSettings::default().with_touchpad_scroll(false));
+        // 1.2 wheel units per point, the fractions are carried
+        assert_eq!(t.transform(axis(0, 5.)), Some(axis120(0, 6)));
+        assert_eq!(t.transform(axis(0, 1.)), Some(axis120(0, 1)));
+        assert_eq!(t.transform(axis(0, 1.)), Some(axis120(0, 1)));
+        assert_eq!(t.transform(axis(0, 0.25)), None);
+        assert_eq!(t.transform(axis(0, 0.25)), Some(axis120(0, 1)));
+        assert_eq!(t.transform(axis(1, -10.)), Some(axis120(1, -12)));
+        // wheel events and everything else are as before, unknown axes are left alone
+        assert_eq!(t.transform(axis120(0, 120)), Some(axis120(0, 120)));
+        assert_eq!(t.transform(axis(7, 2.)), Some(axis(7, 2.)));
+        // the default is the touchpad: distances are passed on
+        let mut on = transform(PeerSettings::default());
+        assert_eq!(on.transform(axis(0, 5.)), Some(axis(0, 5.)));
+        assert!(
+            PeerSettings::default()
+                .with_touchpad_scroll(true)
+                .is_identity()
+        );
+        assert!(
+            !PeerSettings::default()
+                .with_touchpad_scroll(false)
+                .is_identity()
+        );
+    }
+
+    #[test]
+    fn touchpad_scroll_off_keeps_scroll_speed_and_inversion() {
+        let settings = PeerSettings::new([], true, false)
+            .with_scroll_speed(2.)
+            .with_touchpad_scroll(false);
+        let mut t = transform(settings);
+        // inverted vertically and twice as fast: 5 points are -12 units
+        assert_eq!(t.transform(axis(0, 5.)), Some(axis120(0, -12)));
+        assert_eq!(t.transform(axis(1, 5.)), Some(axis120(1, 12)));
+        // slow scrolling adds up
+        let slow = PeerSettings::default()
+            .with_scroll_speed(0.5)
+            .with_touchpad_scroll(false);
+        let mut t = transform(slow);
+        let total: i32 = (0..100)
+            .filter_map(|_| match t.transform(axis(0, 1.)) {
+                Some(Event::Pointer(PointerEvent::AxisDiscrete120 { value, .. })) => Some(value),
+                _ => None,
+            })
+            .sum();
+        assert_eq!(total, 60);
+    }
+
+    #[test]
+    fn changing_touchpad_scroll_releases_held_input() {
+        let mut t = PeerTransform::default();
+        t.transform(button(BTN_LEFT, 1));
+        let releases = t.set_settings(PeerSettings::default().with_touchpad_scroll(false));
+        assert_eq!(releases, vec![button_release(BTN_LEFT)]);
+    }
+
+    #[test]
+    fn modifier_keys_are_all_of_them() {
+        let keys = Modifier::all_keys();
+        for key in [LCTRL, RCTRL, LSHIFT, LALT, RALT, LMETA, RMETA] {
+            assert!(keys.contains(&key), "{key}");
+        }
+        assert!(!keys.contains(&A));
+        assert!(!keys.contains(&0));
+    }
+
+    #[test]
     fn scroll_settings_do_not_touch_other_pointer_events() {
         let mut t = transform(PeerSettings::new([], true, true).with_scroll_speed(2.));
         let motion = Event::Pointer(PointerEvent::Motion {
@@ -703,6 +829,39 @@ mod tests {
             dy: -2.0,
         });
         assert_eq!(t.transform(motion), Some(motion));
+    }
+
+    #[test]
+    fn pointer_speed_scales_motion_and_nothing_else() {
+        let motion = |dx, dy| Event::Pointer(PointerEvent::Motion { time: 1, dx, dy });
+        let mut t = transform(
+            PeerSettings::new([], true, true)
+                .with_scroll_speed(2.)
+                .with_pointer_speed(1.5),
+        );
+        assert_eq!(t.transform(motion(2., -4.)), Some(motion(3., -6.)));
+        assert_eq!(t.transform(motion(0.5, 0.)), Some(motion(0.75, 0.)));
+        // scrolling and buttons are not affected by it
+        let mut only = transform(PeerSettings::default().with_pointer_speed(3.));
+        assert_eq!(only.transform(axis(0, 1.5)), Some(axis(0, 1.5)));
+        assert_eq!(
+            only.transform(button(BTN_LEFT, 1)),
+            Some(button(BTN_LEFT, 1))
+        );
+        assert!(
+            !PeerSettings::default()
+                .with_pointer_speed(1.5)
+                .is_identity()
+        );
+        assert!(PeerSettings::default().with_pointer_speed(1.).is_identity());
+    }
+
+    #[test]
+    fn a_pointer_speed_change_releases_held_input() {
+        let mut t = PeerTransform::default();
+        t.transform(button(BTN_LEFT, 1));
+        let releases = t.set_settings(PeerSettings::default().with_pointer_speed(2.));
+        assert_eq!(releases, vec![button_release(BTN_LEFT)]);
     }
 
     #[test]

@@ -94,24 +94,44 @@ struct TomlIncomingPeer {
     /// factor for scroll distances
     #[serde(default, deserialize_with = "deserialize_scroll_speed")]
     scroll_speed: Option<f64>,
+    /// factor for pointer movement
+    #[serde(default, deserialize_with = "deserialize_pointer_speed")]
+    pointer_speed: Option<f64>,
+    /// trackpad scrolling as a precision touchpad on Windows; `false` makes wheel events
+    /// (default `true`)
+    touchpad_scroll: Option<bool>,
 }
 
-/// Limits for `scroll_speed`; a typo should not make scrolling unusable.
-const SCROLL_SPEED: RangeInclusive<f64> = 0.1..=10.0;
+/// Limits for `scroll_speed` and `pointer_speed`; a typo should not make them unusable.
+const SPEED_FACTOR: RangeInclusive<f64> = 0.1..=10.0;
 
-fn deserialize_scroll_speed<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
+fn deserialize_speed_factor<'de, D>(deserializer: D, name: &str) -> Result<Option<f64>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     let speed = Option::<f64>::deserialize(deserializer)?;
     match speed {
-        Some(speed) if !SCROLL_SPEED.contains(&speed) => Err(serde::de::Error::custom(format!(
-            "scroll_speed must be between {} and {}",
-            SCROLL_SPEED.start(),
-            SCROLL_SPEED.end()
+        Some(speed) if !SPEED_FACTOR.contains(&speed) => Err(serde::de::Error::custom(format!(
+            "{name} must be between {} and {}",
+            SPEED_FACTOR.start(),
+            SPEED_FACTOR.end()
         ))),
         speed => Ok(speed),
     }
+}
+
+fn deserialize_scroll_speed<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_speed_factor(deserializer, "scroll_speed")
+}
+
+fn deserialize_pointer_speed<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    deserialize_speed_factor(deserializer, "pointer_speed")
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -145,6 +165,8 @@ impl From<&TomlIncomingPeer> for PeerSettings {
             peer.invert_scroll_horizontal.unwrap_or(false),
         )
         .with_scroll_speed(peer.scroll_speed.unwrap_or(1.))
+        .with_pointer_speed(peer.pointer_speed.unwrap_or(1.))
+        .with_touchpad_scroll(peer.touchpad_scroll.unwrap_or(true))
     }
 }
 
@@ -1075,6 +1097,69 @@ invert_scroll_horizontal = true
     }
 
     #[test]
+    fn pointer_speed_is_a_number_within_limits() {
+        for (text, speed) in [("1.5", 1.5), ("2", 2.), ("0.1", 0.1), ("10", 10.)] {
+            let text = format!("[incoming.default]\npointer_speed = {text}\n");
+            // at startup and on reload
+            let reloaded =
+                toml_edit::de::from_document(text.parse::<DocumentMut>().unwrap()).unwrap();
+            for config in [parse(&text).unwrap(), reloaded] {
+                assert_eq!(
+                    incoming(&config).settings_for(FP_A),
+                    PeerSettings::default().with_pointer_speed(speed)
+                );
+            }
+        }
+        for bad in ["0", "-1", "0.05", "11", "nan", "inf", "\"fast\""] {
+            let err = parse(&format!("[incoming.default]\npointer_speed = {bad}\n"));
+            assert!(err.is_err(), "{bad}");
+        }
+        // the message names the key
+        let err = parse("[incoming.default]\npointer_speed = 11\n").unwrap_err();
+        assert!(err.to_string().contains("pointer_speed"), "{err}");
+        let err = parse("[incoming.default]\nscroll_speed = 11\n").unwrap_err();
+        assert!(err.to_string().contains("scroll_speed"), "{err}");
+    }
+
+    #[test]
+    fn touchpad_scroll_is_a_boolean_that_defaults_to_on() {
+        assert!(PeerSettings::default() == PeerSettings::default().with_touchpad_scroll(true));
+        for (text, on) in [("true", true), ("false", false)] {
+            let text = format!("[incoming.default]\ntouchpad_scroll = {text}\n");
+            // at startup and on reload
+            let reloaded =
+                toml_edit::de::from_document(text.parse::<DocumentMut>().unwrap()).unwrap();
+            for config in [parse(&text).unwrap(), reloaded] {
+                assert_eq!(
+                    incoming(&config).settings_for(FP_A),
+                    PeerSettings::default().with_touchpad_scroll(on)
+                );
+            }
+        }
+        // not set: on, and the other settings do not change it
+        let config = parse("[incoming.default]\nscroll_speed = 2\n").unwrap();
+        assert_eq!(
+            incoming(&config).settings_for(FP_A),
+            PeerSettings::default().with_scroll_speed(2.)
+        );
+        // a peer of its own, and the default for the others
+        let config = parse(&format!(
+            "[incoming.default]\ntouchpad_scroll = false\n[incoming.\"{FP_A}\"]\ntouchpad_scroll = true\n"
+        ))
+        .unwrap();
+        let incoming = incoming(&config);
+        assert_eq!(incoming.settings_for(FP_A), PeerSettings::default());
+        assert_eq!(
+            incoming.settings_for(FP_B),
+            PeerSettings::default().with_touchpad_scroll(false)
+        );
+        for bad in ["\"off\"", "1", "0", "[]"] {
+            let err = parse(&format!("[incoming.default]\ntouchpad_scroll = {bad}\n"));
+            assert!(err.is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn rejects_unknown_modifier_names() {
         for bad in [
             r#"remap = { hyper = "ctrl" }"#,
@@ -1141,6 +1226,7 @@ invert_scroll_horizontal = false
 [incoming."{FP_A}"]
 remap = {{ meta = "ctrl" }}
 scroll_speed = 1.5
+pointer_speed = 0.8
 "#
         ))
         .unwrap();

@@ -81,3 +81,14 @@ pub fn send(event: &InputEvent, direct: impl FnOnce() -> Result<(), u32>) -> boo
         .get_or_insert_with(|| Router::new(Mode::from_env(), PipeTransport))
         .send(event, direct)
 }
+
+/// Does input currently not go the direct way: through the helper, or refused (an elevated
+/// window or the secure desktop has focus)? `false` before the first [`send`]. This only
+/// reports what [`send`] found out last, it does not try anything.
+pub fn diverted() -> bool {
+    ROUTER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|router| router.diverted())
+}

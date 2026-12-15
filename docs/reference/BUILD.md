@@ -247,6 +247,7 @@ remap = { meta = "ctrl", ctrl = "meta" }    # sender's key = key pressed here
 invert_scroll_vertical = false
 invert_scroll_horizontal = false
 scroll_speed = 1.0                          # 0.1 to 10; 2.0 scrolls twice as far
+pointer_speed = 1.0                         # 0.1 to 10; at 1.0 movement matches the sender
 
 [incoming."aa:bb:...:99"]                   # optional: one sender, by certificate fingerprint
 remap = { meta = "ctrl" }                   # replaces default for that sender
@@ -254,6 +255,8 @@ remap = { meta = "ctrl" }                   # replaces default for that sender
 
 Names are `ctrl`, `shift`, `alt` and `meta` (Cmd or the Windows key); each covers the left and right key. Without
 `[incoming]`, nothing changes. Saving the file applies it at once and releases any keys being held.
+
+**Pointer speed on Windows:** Perry cancels out the PC's own pointer speed setting. Turn "Enhance pointer precision" off in the Windows mouse settings, or fast movements are accelerated twice.
 
 **Tuning trackpad scrolling on Windows:** at `scroll_speed = 1.0` a Mac trackpad scrolls a Chromium browser on the PC as far as on the Mac. Other apps turn the same wheel amount into different distances, so pick the value that suits the apps you use most: change it, save, scroll, repeat. If a browser also feels slow to react, its own smooth scrolling is animating every small step; in Chromium browsers it can be turned off under `chrome://flags/#smooth-scrolling`.
 

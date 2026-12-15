@@ -14,4 +14,4 @@ pub mod session;
 pub mod win;
 
 #[cfg(windows)]
-pub use win::transport::send;
+pub use win::transport::{diverted, send};

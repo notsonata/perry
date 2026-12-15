@@ -10,7 +10,11 @@ pub use self::error::{EmulationCreationError, EmulationError, InputEmulationErro
 use self::transform::PeerTransform;
 pub use self::transform::{Modifier, PeerSettings};
 
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+mod pointer_speed;
 mod scroll;
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+mod touchpad;
 mod transform;
 
 #[cfg(any(windows, test))]
@@ -18,6 +22,9 @@ mod held_input;
 
 #[cfg(windows)]
 mod windows;
+
+#[cfg(windows)]
+mod windows_touchpad;
 
 #[cfg(x11)]
 mod x11;
