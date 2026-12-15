@@ -109,7 +109,7 @@ impl Service {
         let capture_backend = config.capture_backend().map(|b| b.into());
         let capture = Capture::new(capture_backend, conn, config.release_bind());
         let emulation_backend = config.emulation_backend().map(|b| b.into());
-        let emulation = Emulation::new(emulation_backend, listener);
+        let emulation = Emulation::new(emulation_backend, listener, config.incoming());
 
         // create dns resolver
         let resolver = DnsResolver::new()?;
@@ -276,6 +276,7 @@ impl Service {
         }
         let release_bind = self.config.release_bind();
         self.capture.set_release_bind(release_bind);
+        self.emulation.set_incoming(self.config.incoming());
         let authorized_keys = self.config.authorized_fingerprints();
         self.authorized_keys
             .write()

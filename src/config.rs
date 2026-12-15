@@ -4,7 +4,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use notify::event::ModifyKind;
 use notify::{EventKind, RecommendedWatcher, Watcher};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::env::{self, VarError};
 use std::fmt::Display;
 use std::fs::{self, File};
@@ -16,6 +16,7 @@ use thiserror::Error;
 use toml;
 use toml_edit::{self, DocumentMut};
 
+use input_emulation::{Modifier, PeerSettings};
 use lan_mouse_cli::CliArgs;
 use lan_mouse_ipc::{DEFAULT_PORT, Position};
 
@@ -69,6 +70,136 @@ struct ConfigToml {
     cert_path: Option<PathBuf>,
     clients: Option<Vec<TomlClient>>,
     authorized_fingerprints: Option<HashMap<String, String>>,
+    /// Perry: how input from each sending peer is transformed on this machine.
+    /// Keys are `default` or a certificate fingerprint. A real field (not a
+    /// passthrough), because `write_back` drops everything the structs do not
+    /// know.
+    #[serde(default, deserialize_with = "deserialize_incoming")]
+    incoming: Option<BTreeMap<String, TomlIncomingPeer>>,
+}
+
+/// settings table name used for peers without an entry of their own
+const INCOMING_DEFAULT: &str = "default";
+
+/// `[incoming.default]` or `[incoming."<fingerprint>"]`
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct TomlIncomingPeer {
+    /// modifier remap, e.g. `{ meta = "ctrl", ctrl = "meta" }`
+    remap: Option<BTreeMap<ModifierName, ModifierName>>,
+    invert_scroll_vertical: Option<bool>,
+    invert_scroll_horizontal: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum ModifierName {
+    Ctrl,
+    Shift,
+    Alt,
+    Meta,
+}
+
+impl From<ModifierName> for Modifier {
+    fn from(name: ModifierName) -> Self {
+        match name {
+            ModifierName::Ctrl => Modifier::Ctrl,
+            ModifierName::Shift => Modifier::Shift,
+            ModifierName::Alt => Modifier::Alt,
+            ModifierName::Meta => Modifier::Meta,
+        }
+    }
+}
+
+impl From<&TomlIncomingPeer> for PeerSettings {
+    fn from(peer: &TomlIncomingPeer) -> Self {
+        PeerSettings::new(
+            peer.remap
+                .iter()
+                .flatten()
+                .map(|(from, to)| ((*from).into(), (*to).into())),
+            peer.invert_scroll_vertical.unwrap_or(false),
+            peer.invert_scroll_horizontal.unwrap_or(false),
+        )
+    }
+}
+
+/// Normalize a fingerprint to the format of `authorized_fingerprints`
+/// (what `crypto::generate_fingerprint` produces): 32 lowercase hex bytes
+/// separated by colons.
+fn normalize_fingerprint(fingerprint: &str) -> Option<String> {
+    let fingerprint = fingerprint.to_ascii_lowercase();
+    let groups = fingerprint.split(':').collect::<Vec<_>>();
+    let valid = groups.len() == 32
+        && groups
+            .iter()
+            .all(|g| g.len() == 2 && g.bytes().all(|b| b.is_ascii_hexdigit()));
+    valid.then_some(fingerprint)
+}
+
+fn deserialize_incoming<'de, D>(
+    deserializer: D,
+) -> Result<Option<BTreeMap<String, TomlIncomingPeer>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error;
+    let Some(table) = Option::<BTreeMap<String, TomlIncomingPeer>>::deserialize(deserializer)?
+    else {
+        return Ok(None);
+    };
+    let mut normalized = BTreeMap::new();
+    for (name, peer) in table {
+        let key = if name == INCOMING_DEFAULT {
+            name
+        } else {
+            normalize_fingerprint(&name).ok_or_else(|| {
+                D::Error::custom(format!(
+                    "invalid key `{name}` in [incoming]: expected `{INCOMING_DEFAULT}` or a \
+                     sha256 certificate fingerprint like `ab:cd:...` (32 colon-separated hex bytes)"
+                ))
+            })?
+        };
+        if normalized.insert(key.clone(), peer).is_some() {
+            return Err(D::Error::custom(format!(
+                "duplicate fingerprint `{key}` in [incoming]"
+            )));
+        }
+    }
+    Ok(Some(normalized))
+}
+
+/// How input from each sending peer is transformed on this machine.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct IncomingConfig {
+    /// for peers without an entry of their own
+    default: PeerSettings,
+    /// by certificate fingerprint; replaces `default` for that peer
+    peers: HashMap<String, PeerSettings>,
+}
+
+impl IncomingConfig {
+    /// the settings for the peer with the given certificate fingerprint
+    pub fn settings_for(&self, fingerprint: &str) -> PeerSettings {
+        self.peers
+            .get(&fingerprint.to_ascii_lowercase())
+            .unwrap_or(&self.default)
+            .clone()
+    }
+}
+
+impl From<&BTreeMap<String, TomlIncomingPeer>> for IncomingConfig {
+    fn from(table: &BTreeMap<String, TomlIncomingPeer>) -> Self {
+        let mut config = IncomingConfig::default();
+        for (name, peer) in table {
+            if name == INCOMING_DEFAULT {
+                config.default = peer.into();
+            } else {
+                config.peers.insert(name.clone(), peer.into());
+            }
+        }
+        config
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug, Eq, PartialEq)]
@@ -500,6 +631,15 @@ impl Config {
             .unwrap_or(Vec::from_iter(DEFAULT_RELEASE_KEYS.iter().cloned()))
     }
 
+    /// per sending peer input transformation (remap, scroll inversion)
+    pub fn incoming(&self) -> IncomingConfig {
+        self.config_toml
+            .as_ref()
+            .and_then(|c| c.incoming.as_ref())
+            .map(IncomingConfig::from)
+            .unwrap_or_default()
+    }
+
     /// set configured clients
     pub fn set_clients(&mut self, clients: Vec<ConfigClient>) {
         if clients.is_empty() {
@@ -582,5 +722,200 @@ impl Config {
         let _ = self.watch();
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FP_A: &str = "aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99";
+    const FP_B: &str = "01:02:03:04:05:06:07:08:09:0a:0b:0c:0d:0e:0f:10:11:12:13:14:15:16:17:18:19:1a:1b:1c:1d:1e:1f:20";
+
+    fn parse(text: &str) -> Result<ConfigToml, toml::de::Error> {
+        toml::from_str(text)
+    }
+
+    fn settings(remap: &[(Modifier, Modifier)], v: bool, h: bool) -> PeerSettings {
+        PeerSettings::new(remap.iter().copied(), v, h)
+    }
+
+    fn incoming(config: &ConfigToml) -> IncomingConfig {
+        config
+            .incoming
+            .as_ref()
+            .map(IncomingConfig::from)
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn no_incoming_table_changes_nothing() {
+        let config = parse("port = 4242\n").unwrap();
+        assert_eq!(config.incoming, None);
+        assert_eq!(
+            incoming(&config).settings_for(FP_A),
+            PeerSettings::default()
+        );
+        // and the default config serializes without an [incoming] table
+        let out = toml::to_string_pretty(&ConfigToml::default()).unwrap();
+        assert!(!out.contains("incoming"), "{out}");
+    }
+
+    #[test]
+    fn parses_default_and_per_fingerprint_entries() {
+        let config = parse(&format!(
+            r#"
+[incoming.default]
+remap = {{ meta = "ctrl", ctrl = "meta" }}
+invert_scroll_vertical = true
+
+[incoming."{FP_A}"]
+remap = {{ meta = "alt" }}
+invert_scroll_horizontal = true
+"#
+        ))
+        .unwrap();
+        let incoming = incoming(&config);
+
+        // any other peer gets the default
+        assert_eq!(
+            incoming.settings_for(FP_B),
+            settings(
+                &[
+                    (Modifier::Meta, Modifier::Ctrl),
+                    (Modifier::Ctrl, Modifier::Meta)
+                ],
+                true,
+                false
+            )
+        );
+        // the fingerprint entry replaces the default entirely (no merging)
+        assert_eq!(
+            incoming.settings_for(FP_A),
+            settings(&[(Modifier::Meta, Modifier::Alt)], false, true)
+        );
+        // lookup is case insensitive
+        assert_eq!(
+            incoming.settings_for(&FP_A.to_ascii_uppercase()),
+            incoming.settings_for(FP_A)
+        );
+    }
+
+    #[test]
+    fn entry_without_default_leaves_other_peers_unchanged() {
+        let config = parse(&format!(
+            "[incoming.\"{FP_A}\"]\ninvert_scroll_vertical = true\n"
+        ))
+        .unwrap();
+        let incoming = incoming(&config);
+        assert_eq!(incoming.settings_for(FP_B), PeerSettings::default());
+        assert_eq!(incoming.settings_for(FP_A), settings(&[], true, false));
+    }
+
+    #[test]
+    fn uppercase_fingerprints_are_normalized() {
+        let config = parse(&format!(
+            "[incoming.\"{}\"]\ninvert_scroll_vertical = true\n",
+            FP_A.to_ascii_uppercase()
+        ))
+        .unwrap();
+        assert!(config.incoming.unwrap().contains_key(FP_A));
+    }
+
+    #[test]
+    fn rejects_unknown_modifier_names() {
+        for bad in [
+            r#"remap = { hyper = "ctrl" }"#,
+            r#"remap = { meta = "super" }"#,
+            r#"remap = { Meta = "ctrl" }"#,
+            r#"remap = { meta = 3 }"#,
+            r#"remap = "meta""#,
+        ] {
+            let err = parse(&format!("[incoming.default]\n{bad}\n")).unwrap_err();
+            assert!(!err.to_string().is_empty(), "{bad}");
+        }
+        let err = parse("[incoming.default]\nremap = { meta = \"super\" }\n").unwrap_err();
+        assert!(err.to_string().contains("unknown variant `super`"), "{err}");
+    }
+
+    #[test]
+    fn rejects_malformed_entries() {
+        // misspelled field
+        assert!(parse("[incoming.default]\ninvert_scroll = true\n").is_err());
+        // wrong type
+        assert!(parse("[incoming.default]\ninvert_scroll_vertical = \"yes\"\n").is_err());
+        // not `default` and not a fingerprint
+        let err = parse("[incoming.laptop]\ninvert_scroll_vertical = true\n").unwrap_err();
+        assert!(err.to_string().contains("invalid key `laptop`"), "{err}");
+        // truncated fingerprint
+        assert!(parse("[incoming.\"aa:bb\"]\ninvert_scroll_vertical = true\n").is_err());
+        // right shape, not hex
+        let not_hex = FP_A.replace("aa", "zz");
+        assert!(parse(&format!("[incoming.\"{not_hex}\"]\n")).is_err());
+        // same fingerprint twice, once in upper case
+        let err = parse(&format!(
+            "[incoming.\"{FP_A}\"]\n[incoming.\"{}\"]\n",
+            FP_A.to_ascii_uppercase()
+        ))
+        .unwrap_err();
+        assert!(err.to_string().contains("duplicate"), "{err}");
+    }
+
+    #[test]
+    fn invalid_incoming_is_an_error_on_the_reload_path_too() {
+        // `read_from_disk` uses toml_edit and keeps the previous config on Err
+        let doc = "[incoming.default]\nremap = { hyper = \"ctrl\" }\n"
+            .parse::<DocumentMut>()
+            .unwrap();
+        assert!(toml_edit::de::from_document::<ConfigToml>(doc).is_err());
+    }
+
+    #[test]
+    fn survives_load_write_back_load() {
+        let original = parse(&format!(
+            r#"
+port = 4343
+authorized_fingerprints = {{ "{FP_B}" = "pc" }}
+
+[[clients]]
+hostname = "pc"
+position = "left"
+
+[incoming.default]
+remap = {{ meta = "ctrl", ctrl = "meta", alt = "alt" }}
+invert_scroll_vertical = true
+invert_scroll_horizontal = false
+
+[incoming."{FP_A}"]
+remap = {{ meta = "ctrl" }}
+"#
+        ))
+        .unwrap();
+        assert!(original.incoming.is_some());
+
+        // `write_back` serializes with toml_edit, `Config::new` writes with toml
+        let written = [
+            toml_edit::ser::to_string_pretty(&original).unwrap(),
+            toml::to_string_pretty(&original).unwrap(),
+            toml::to_string(&original).unwrap(),
+        ];
+        for text in written {
+            let reloaded = parse(&text).unwrap();
+            assert_eq!(reloaded, original, "{text}");
+            // also through the toml_edit reload path
+            let doc = text.parse::<DocumentMut>().unwrap();
+            let reloaded = toml_edit::de::from_document::<ConfigToml>(doc).unwrap();
+            assert_eq!(reloaded, original, "{text}");
+        }
+    }
+
+    #[test]
+    fn other_config_edits_keep_incoming() {
+        // mirrors what `set_clients` / `set_authorized_keys` do before write_back
+        let mut config = parse("[incoming.default]\ninvert_scroll_vertical = true\n").unwrap();
+        config.clients = Some(vec![]);
+        config.authorized_fingerprints = Some(HashMap::from([(FP_A.to_owned(), "x".to_owned())]));
+        let text = toml_edit::ser::to_string_pretty(&config).unwrap();
+        assert_eq!(parse(&text).unwrap().incoming, config.incoming);
     }
 }

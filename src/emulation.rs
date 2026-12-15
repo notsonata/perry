@@ -1,7 +1,7 @@
-use crate::config::local_commit;
+use crate::config::{IncomingConfig, local_commit};
 use crate::listen::{LanMouseListener, ListenEvent, ListenerCreationError};
 use futures::StreamExt;
-use input_emulation::{EmulationHandle, InputEmulation, InputEmulationError};
+use input_emulation::{EmulationHandle, InputEmulation, InputEmulationError, PeerSettings};
 use input_event::Event;
 use lan_mouse_proto::{Position, ProtoEvent};
 use local_channel::mpsc::{Receiver, Sender, channel};
@@ -70,6 +70,8 @@ enum EmulationRequest {
     Reenable,
     Release(SocketAddr),
     ChangePort(u16),
+    /// the `[incoming]` config was (re)loaded
+    SetIncoming(IncomingConfig),
     Terminate,
 }
 
@@ -77,6 +79,7 @@ impl Emulation {
     pub(crate) fn new(
         backend: Option<input_emulation::Backend>,
         listener: LanMouseListener,
+        incoming: IncomingConfig,
     ) -> Self {
         let emulation_proxy = EmulationProxy::new(backend);
         let (request_tx, request_rx) = channel();
@@ -86,6 +89,8 @@ impl Emulation {
             emulation_proxy,
             request_rx,
             event_tx,
+            incoming,
+            fingerprints: HashMap::new(),
         };
         let task = spawn_local(emulation_task.run());
         Self {
@@ -104,6 +109,14 @@ impl Emulation {
     pub(crate) fn reenable(&self) {
         self.request_tx
             .send(EmulationRequest::Reenable)
+            .expect("channel closed");
+    }
+
+    /// Apply a new `[incoming]` config. Connected peers pick it up immediately;
+    /// input they are holding down is released first if their settings changed.
+    pub(crate) fn set_incoming(&self, incoming: IncomingConfig) {
+        self.request_tx
+            .send(EmulationRequest::SetIncoming(incoming))
             .expect("channel closed");
     }
 
@@ -134,9 +147,41 @@ struct ListenTask {
     emulation_proxy: EmulationProxy,
     request_rx: Receiver<EmulationRequest>,
     event_tx: Sender<EmulationEvent>,
+    /// per sending peer input transformation
+    incoming: IncomingConfig,
+    /// certificate fingerprint of every connected peer, by address
+    fingerprints: HashMap<SocketAddr, String>,
 }
 
 impl ListenTask {
+    /// resolve the settings of a connected peer and hand them to the emulation
+    fn apply_incoming(&self, addr: SocketAddr) {
+        let Some(fingerprint) = self.fingerprints.get(&addr) else {
+            return;
+        };
+        let settings = self.incoming.settings_for(fingerprint);
+        if !settings.is_identity() {
+            log::info!("{addr}: input from this peer is transformed: {settings:?}");
+        }
+        self.emulation_proxy.set_settings(addr, Some(settings));
+    }
+
+    /// forget peers whose connection is gone
+    async fn prune_fingerprints(&mut self) {
+        let addrs = self.fingerprints.keys().copied().collect::<Vec<_>>();
+        for addr in addrs {
+            if self
+                .listener
+                .get_certificate_fingerprint(addr)
+                .await
+                .is_none()
+            {
+                self.fingerprints.remove(&addr);
+                self.emulation_proxy.set_settings(addr, None);
+            }
+        }
+    }
+
     async fn run(mut self) {
         let mut interval = tokio::time::interval(Duration::from_secs(5));
         let mut last_response = HashMap::new();
@@ -181,6 +226,8 @@ impl ListenTask {
                         }
                     }
                     Some(ListenEvent::Accept { addr, fingerprint }) => {
+                        self.fingerprints.insert(addr, fingerprint.clone());
+                        self.apply_incoming(addr);
                         self.event_tx.send(EmulationEvent::Connected { addr, fingerprint }).expect("channel closed");
                     }
                     Some(ListenEvent::Rejected { fingerprint }) => {
@@ -204,9 +251,16 @@ impl ListenTask {
                         let result = self.listener.port_changed().await;
                         self.event_tx.send(EmulationEvent::PortChanged(result)).expect("channel closed");
                     }
+                    EmulationRequest::SetIncoming(incoming) => {
+                        self.incoming = incoming;
+                        for addr in self.fingerprints.keys().copied().collect::<Vec<_>>() {
+                            self.apply_incoming(addr);
+                        }
+                    }
                     EmulationRequest::Terminate => break,
                 },
                 _ = interval.tick() => {
+                    self.prune_fingerprints().await;
                     last_response.retain(|&addr,instant| {
                         if instant.elapsed() > Duration::from_secs(1) {
                             log::warn!("releasing keys: {addr} not responding!");
@@ -238,6 +292,8 @@ pub(crate) struct EmulationProxy {
 enum ProxyRequest {
     Input(Event, SocketAddr),
     Remove(SocketAddr),
+    /// how input from this peer is transformed; `None` once the peer is gone
+    Settings(SocketAddr, Option<PeerSettings>),
     Terminate,
     Reenable,
 }
@@ -254,6 +310,7 @@ impl EmulationProxy {
             request_rx,
             event_tx,
             handles: Default::default(),
+            settings: Default::default(),
             next_id: 0,
         };
         let task = spawn_local(emulation_task.run());
@@ -292,6 +349,15 @@ impl EmulationProxy {
             .expect("channel closed");
     }
 
+    /// Set (or, with `None`, forget) the settings for input from `addr`. Sent
+    /// even while emulation is disabled; they are cached and applied once a
+    /// handle exists.
+    fn set_settings(&self, addr: SocketAddr, settings: Option<PeerSettings>) {
+        self.request_tx
+            .send(ProxyRequest::Settings(addr, settings))
+            .expect("channel closed");
+    }
+
     fn reenable(&self) {
         self.request_tx
             .send(ProxyRequest::Reenable)
@@ -313,6 +379,8 @@ struct EmulationTask {
     request_rx: Receiver<ProxyRequest>,
     event_tx: Sender<EmulationEvent>,
     handles: HashMap<SocketAddr, EmulationHandle>,
+    /// settings by peer address; survives handle removal and backend restarts
+    settings: HashMap<SocketAddr, PeerSettings>,
     next_id: EmulationHandle,
 }
 
@@ -332,6 +400,9 @@ impl EmulationTask {
                     ProxyRequest::Terminate => return,
                     ProxyRequest::Input(..) => { /* emulation inactive => ignore */ }
                     ProxyRequest::Remove(..) => { /* emulation inactive => ignore */ }
+                    ProxyRequest::Settings(addr, settings) => {
+                        cache_settings(&mut self.settings, addr, settings)
+                    }
                 }
             }
         }
@@ -342,7 +413,7 @@ impl EmulationTask {
         let mut emulation = tokio::select! {
             r = InputEmulation::new(self.backend) => r?,
             // allow termination event while requesting input emulation
-            _ = wait_for_termination(&mut self.request_rx) => return Ok(()),
+            _ = wait_for_termination(&mut self.request_rx, &mut self.settings) => return Ok(()),
         };
 
         // used to send enabled and disabled events
@@ -371,7 +442,14 @@ impl EmulationTask {
         for handle in self.handles.values() {
             tokio::select! {
                 _ = emulation.create(*handle) => {},
-                _ = wait_for_termination(&mut self.request_rx) => return Ok(()),
+                _ = wait_for_termination(&mut self.request_rx, &mut self.settings) => return Ok(()),
+            }
+        }
+        // A fresh backend knows nothing about the peers' settings. Applied
+        // after the loop so updates received while creating are included.
+        for (addr, handle) in self.handles.iter() {
+            if let Some(settings) = self.settings.get(addr) {
+                emulation.set_settings(*handle, settings.clone()).await?;
             }
         }
         Ok(())
@@ -391,6 +469,9 @@ impl EmulationTask {
                                 let handle = self.next_id;
                                 self.next_id += 1;
                                 emulation.create(handle).await;
+                                if let Some(settings) = self.settings.get(&addr) {
+                                    emulation.set_settings(handle, settings.clone()).await?;
+                                }
                                 self.handles.insert(addr, handle);
                                 handle
                             }
@@ -400,6 +481,14 @@ impl EmulationTask {
                     ProxyRequest::Remove(addr) => {
                         if let Some(handle) = self.handles.remove(&addr) {
                             emulation.destroy(handle).await;
+                        }
+                    }
+                    ProxyRequest::Settings(addr, settings) => {
+                        cache_settings(&mut self.settings, addr, settings);
+                        if let Some(&handle) = self.handles.get(&addr) {
+                            // releases whatever the peer holds if this changes anything
+                            let settings = self.settings.get(&addr).cloned().unwrap_or_default();
+                            emulation.set_settings(handle, settings).await?;
                         }
                     }
                     ProxyRequest::Terminate => break Ok(()),
@@ -419,15 +508,32 @@ fn to_ipc_pos(pos: Position) -> lan_mouse_ipc::Position {
     }
 }
 
-async fn wait_for_termination(rx: &mut Receiver<ProxyRequest>) {
+/// Wait for a termination request, caching settings updates that arrive in
+/// the meantime (everything else is dropped, emulation being inactive).
+async fn wait_for_termination(
+    rx: &mut Receiver<ProxyRequest>,
+    settings: &mut HashMap<SocketAddr, PeerSettings>,
+) {
     loop {
         match rx.recv().await.expect("channel closed") {
             ProxyRequest::Terminate => return,
             ProxyRequest::Input(_, _) => continue,
             ProxyRequest::Remove(_) => continue,
             ProxyRequest::Reenable => continue,
+            ProxyRequest::Settings(addr, s) => cache_settings(settings, addr, s),
         }
     }
+}
+
+fn cache_settings(
+    cache: &mut HashMap<SocketAddr, PeerSettings>,
+    addr: SocketAddr,
+    settings: Option<PeerSettings>,
+) {
+    match settings {
+        Some(settings) => cache.insert(addr, settings),
+        None => cache.remove(&addr),
+    };
 }
 
 struct DropGuard<T> {

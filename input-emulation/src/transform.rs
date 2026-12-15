@@ -1,0 +1,668 @@
+//! Receiver-side input transformation (Perry).
+//!
+//! Every connected peer gets a [`PeerTransform`]. It applies the peer's
+//! [`PeerSettings`] (modifier remap, scroll inversion) to incoming events
+//! before they reach the emulation backend, and it records what was *actually
+//! emulated* (keys and mouse buttons) so everything can be released again when
+//! control leaves, the peer disconnects, or the settings change.
+//!
+//! The module is pure: it never talks to a backend, so it is fully unit
+//! testable. [`crate::InputEmulation`] feeds it events and forwards its output.
+//!
+//! The remap tables and mask handling follow feschber/lan-mouse#483 and #538
+//! (KhacPM, Teng Lin), re-keyed onto the receiver and made per peer. The
+//! held-button tracking follows #572 (zhoujinze).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt::{self, Display};
+
+use input_event::{Event, KeyboardEvent, PointerEvent, scancode::Linux};
+
+/// axis ids carried by [`PointerEvent::Axis`] / [`PointerEvent::AxisDiscrete120`]
+const AXIS_VERTICAL: u8 = 0;
+const AXIS_HORIZONTAL: u8 = 1;
+
+/// A modifier family. Each covers the left and the right key.
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum Modifier {
+    Ctrl,
+    Shift,
+    Alt,
+    /// Windows key / Command
+    Meta,
+}
+
+impl Modifier {
+    pub const ALL: [Modifier; 4] = [
+        Modifier::Ctrl,
+        Modifier::Shift,
+        Modifier::Alt,
+        Modifier::Meta,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Modifier::Ctrl => "ctrl",
+            Modifier::Shift => "shift",
+            Modifier::Alt => "alt",
+            Modifier::Meta => "meta",
+        }
+    }
+
+    /// The key (evdev code) for one side of this modifier.
+    const fn key(self, side: Side) -> u32 {
+        (match (self, side) {
+            (Modifier::Ctrl, Side::Left) => Linux::KeyLeftCtrl,
+            (Modifier::Ctrl, Side::Right) => Linux::KeyRightCtrl,
+            (Modifier::Shift, Side::Left) => Linux::KeyLeftShift,
+            (Modifier::Shift, Side::Right) => Linux::KeyRightShift,
+            (Modifier::Alt, Side::Left) => Linux::KeyLeftAlt,
+            (Modifier::Alt, Side::Right) => Linux::KeyRightalt,
+            (Modifier::Meta, Side::Left) => Linux::KeyLeftMeta,
+            (Modifier::Meta, Side::Right) => Linux::KeyRightmeta,
+        }) as u32
+    }
+
+    /// X11-style bit in the masks carried by [`KeyboardEvent::Modifiers`].
+    const fn mask_bit(self) -> u32 {
+        match self {
+            Modifier::Shift => 1 << 0,
+            Modifier::Ctrl => 1 << 2,
+            Modifier::Alt => 1 << 3,  // Mod1
+            Modifier::Meta => 1 << 6, // Mod4
+        }
+    }
+
+    /// The modifier and side a key (evdev code) belongs to, if it is one.
+    fn of_key(key: u32) -> Option<(Modifier, Side)> {
+        Modifier::ALL.into_iter().find_map(|m| {
+            [Side::Left, Side::Right]
+                .into_iter()
+                .find(|&s| m.key(s) == key)
+                .map(|s| (m, s))
+        })
+    }
+}
+
+impl Display for Modifier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Side {
+    Left,
+    Right,
+}
+
+/// How events from one peer are transformed before they are emulated.
+///
+/// The default changes nothing.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PeerSettings {
+    /// source modifier => emitted modifier; identity entries are dropped so
+    /// that equal behavior compares equal
+    remap: BTreeMap<Modifier, Modifier>,
+    invert_scroll_vertical: bool,
+    invert_scroll_horizontal: bool,
+}
+
+impl PeerSettings {
+    pub fn new(
+        remap: impl IntoIterator<Item = (Modifier, Modifier)>,
+        invert_scroll_vertical: bool,
+        invert_scroll_horizontal: bool,
+    ) -> Self {
+        Self {
+            remap: remap.into_iter().filter(|(from, to)| from != to).collect(),
+            invert_scroll_vertical,
+            invert_scroll_horizontal,
+        }
+    }
+
+    /// true if events pass through unchanged
+    pub fn is_identity(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// the key actually emulated when `key` is pressed on the peer
+    fn map_key(&self, key: u32) -> u32 {
+        match Modifier::of_key(key) {
+            Some((modifier, side)) => match self.remap.get(&modifier) {
+                Some(to) => to.key(side),
+                None => key,
+            },
+            None => key,
+        }
+    }
+
+    /// Rewrite a modifier mask consistently with [`Self::map_key`].
+    fn map_mask(&self, mask: u32) -> u32 {
+        if self.remap.is_empty() {
+            return mask;
+        }
+        // Clear every source bit before setting any target bit, so that a
+        // swap (a => b together with b => a) keeps both, and so that all
+        // mappings apply simultaneously instead of chaining.
+        let mut out = mask;
+        for from in self.remap.keys() {
+            out &= !from.mask_bit();
+        }
+        for (from, to) in &self.remap {
+            if mask & from.mask_bit() != 0 {
+                out |= to.mask_bit();
+            }
+        }
+        out
+    }
+
+    fn invert_axis(&self, axis: u8) -> bool {
+        match axis {
+            AXIS_VERTICAL => self.invert_scroll_vertical,
+            AXIS_HORIZONTAL => self.invert_scroll_horizontal,
+            _ => false,
+        }
+    }
+}
+
+/// Per-handle state: the settings, and what is currently held down on the
+/// receiving machine because of this peer.
+#[derive(Debug, Default)]
+pub(crate) struct PeerTransform {
+    settings: PeerSettings,
+    /// physical (source) key => key that was emulated for it
+    keys: HashMap<u32, u32>,
+    /// emulated key => number of source keys holding it down. The emulated key
+    /// is released only when this drops to zero.
+    emulated: BTreeMap<u32, usize>,
+    /// mouse buttons that are held down
+    buttons: BTreeSet<u32>,
+}
+
+impl PeerTransform {
+    #[cfg(test)]
+    pub(crate) fn settings(&self) -> &PeerSettings {
+        &self.settings
+    }
+
+    pub(crate) fn has_pressed_keys(&self) -> bool {
+        !self.keys.is_empty()
+    }
+
+    /// Replace the settings. If they differ, the releases for everything held
+    /// under the old settings are returned and must be emulated first.
+    pub(crate) fn set_settings(&mut self, settings: PeerSettings) -> Vec<Event> {
+        if self.settings == settings {
+            return Vec::new();
+        }
+        let releases = self.release_all();
+        self.settings = settings;
+        releases
+    }
+
+    /// Transform an incoming event. Returns the event to emulate, or `None` if
+    /// it must be dropped (a repeated press, or a key release that was never
+    /// seen pressed).
+    pub(crate) fn transform(&mut self, event: Event) -> Option<Event> {
+        match event {
+            Event::Keyboard(KeyboardEvent::Key { time, key, state }) => {
+                if state != 0 {
+                    self.press_key(time, key, state)
+                } else {
+                    self.release_key(time, key)
+                }
+            }
+            Event::Keyboard(KeyboardEvent::Modifiers {
+                depressed,
+                latched,
+                locked,
+                group,
+            }) => Some(Event::Keyboard(KeyboardEvent::Modifiers {
+                depressed: self.settings.map_mask(depressed),
+                latched: self.settings.map_mask(latched),
+                locked: self.settings.map_mask(locked),
+                group,
+            })),
+            Event::Pointer(PointerEvent::Button {
+                time,
+                button,
+                state,
+            }) => {
+                if state != 0 {
+                    // a press of a button that is already down is dropped
+                    self.buttons
+                        .insert(button)
+                        .then_some(Event::Pointer(PointerEvent::Button {
+                            time,
+                            button,
+                            state,
+                        }))
+                } else {
+                    // Always forwarded, as before this module existed: a
+                    // release for a button we did not see pressed (e.g. the
+                    // press predates a settings change) must not be swallowed.
+                    self.buttons.remove(&button);
+                    Some(event)
+                }
+            }
+            Event::Pointer(PointerEvent::Axis { time, axis, value }) => {
+                let value = if self.settings.invert_axis(axis) {
+                    -value
+                } else {
+                    value
+                };
+                Some(Event::Pointer(PointerEvent::Axis { time, axis, value }))
+            }
+            Event::Pointer(PointerEvent::AxisDiscrete120 { axis, value }) => {
+                let value = if self.settings.invert_axis(axis) {
+                    value.saturating_neg()
+                } else {
+                    value
+                };
+                Some(Event::Pointer(PointerEvent::AxisDiscrete120 {
+                    axis,
+                    value,
+                }))
+            }
+            event @ Event::Pointer(PointerEvent::Motion { .. }) => Some(event),
+        }
+    }
+
+    fn press_key(&mut self, time: u32, key: u32, state: u8) -> Option<Event> {
+        if self.keys.contains_key(&key) {
+            // double press
+            return None;
+        }
+        let emulated = self.settings.map_key(key);
+        self.keys.insert(key, emulated);
+        let holders = self.emulated.entry(emulated).or_insert(0);
+        *holders += 1;
+        // another source key already holds the emulated key down
+        (*holders == 1).then_some(Event::Keyboard(KeyboardEvent::Key {
+            time,
+            key: emulated,
+            state,
+        }))
+    }
+
+    fn release_key(&mut self, time: u32, key: u32) -> Option<Event> {
+        // release of a key that is not held (or was already released)
+        let emulated = self.keys.remove(&key)?;
+        let holders = self.emulated.get_mut(&emulated)?;
+        *holders -= 1;
+        if *holders > 0 {
+            // another source key still holds the emulated key down
+            return None;
+        }
+        self.emulated.remove(&emulated);
+        Some(Event::Keyboard(KeyboardEvent::Key {
+            time,
+            key: emulated,
+            state: 0,
+        }))
+    }
+
+    /// Releases for everything currently emulated as held (keys, then
+    /// buttons), and forget about it. Does not include the modifier mask reset;
+    /// see [`crate::InputEmulation::release_keys`].
+    pub(crate) fn release_all(&mut self) -> Vec<Event> {
+        self.keys.clear();
+        let keys = std::mem::take(&mut self.emulated)
+            .into_keys()
+            .map(|key| {
+                if let Ok(name) = Linux::try_from(key) {
+                    log::warn!("releasing stuck key: {name:?}");
+                }
+                Event::Keyboard(KeyboardEvent::Key {
+                    time: 0,
+                    key,
+                    state: 0,
+                })
+            })
+            .collect::<Vec<_>>();
+        let buttons = std::mem::take(&mut self.buttons).into_iter().map(|button| {
+            log::warn!("releasing stuck button: {button:#x}");
+            Event::Pointer(PointerEvent::Button {
+                time: 0,
+                button,
+                state: 0,
+            })
+        });
+        keys.into_iter().chain(buttons).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Modifier::*;
+    use input_event::{BTN_LEFT, BTN_RIGHT};
+
+    const A: u32 = Linux::KeyA as u32;
+    const LCTRL: u32 = Linux::KeyLeftCtrl as u32;
+    const RCTRL: u32 = Linux::KeyRightCtrl as u32;
+    const LSHIFT: u32 = Linux::KeyLeftShift as u32;
+    const LALT: u32 = Linux::KeyLeftAlt as u32;
+    const RALT: u32 = Linux::KeyRightalt as u32;
+    const LMETA: u32 = Linux::KeyLeftMeta as u32;
+    const RMETA: u32 = Linux::KeyRightmeta as u32;
+
+    fn key(key: u32, state: u8) -> Event {
+        Event::Keyboard(KeyboardEvent::Key {
+            time: 7,
+            key,
+            state,
+        })
+    }
+
+    fn mods(depressed: u32, latched: u32, locked: u32) -> Event {
+        Event::Keyboard(KeyboardEvent::Modifiers {
+            depressed,
+            latched,
+            locked,
+            group: 3,
+        })
+    }
+
+    fn button(button: u32, state: u32) -> Event {
+        Event::Pointer(PointerEvent::Button {
+            time: 7,
+            button,
+            state,
+        })
+    }
+
+    fn axis(axis: u8, value: f64) -> Event {
+        Event::Pointer(PointerEvent::Axis {
+            time: 7,
+            axis,
+            value,
+        })
+    }
+
+    fn axis120(axis: u8, value: i32) -> Event {
+        Event::Pointer(PointerEvent::AxisDiscrete120 { axis, value })
+    }
+
+    fn transform(settings: PeerSettings) -> PeerTransform {
+        let mut t = PeerTransform::default();
+        assert!(t.set_settings(settings).is_empty());
+        t
+    }
+
+    fn remap(pairs: &[(Modifier, Modifier)]) -> PeerTransform {
+        transform(PeerSettings::new(pairs.iter().copied(), false, false))
+    }
+
+    #[test]
+    fn default_settings_change_nothing() {
+        let mut t = PeerTransform::default();
+        assert!(t.settings().is_identity());
+        for e in [
+            key(LMETA, 1),
+            key(A, 1),
+            key(A, 0),
+            key(LMETA, 0),
+            mods(1 << 6, 0, 0),
+            button(BTN_LEFT, 1),
+            button(BTN_LEFT, 0),
+            axis(0, 1.5),
+            axis120(1, 120),
+            Event::Pointer(PointerEvent::Motion {
+                time: 1,
+                dx: 1.0,
+                dy: 2.0,
+            }),
+        ] {
+            assert_eq!(t.transform(e), Some(e));
+        }
+    }
+
+    #[test]
+    fn identity_entries_do_not_count_as_a_change() {
+        assert_eq!(
+            PeerSettings::new([(Ctrl, Ctrl)], false, false),
+            PeerSettings::default()
+        );
+        assert!(PeerSettings::new([(Ctrl, Ctrl)], false, false).is_identity());
+    }
+
+    #[test]
+    fn single_remap_meta_to_ctrl() {
+        let mut t = remap(&[(Meta, Ctrl)]);
+        assert_eq!(t.transform(key(LMETA, 1)), Some(key(LCTRL, 1)));
+        assert_eq!(t.transform(key(A, 1)), Some(key(A, 1)));
+        assert_eq!(t.transform(key(A, 0)), Some(key(A, 0)));
+        assert_eq!(t.transform(key(LMETA, 0)), Some(key(LCTRL, 0)));
+        // unmapped modifiers are untouched
+        assert_eq!(t.transform(key(LALT, 1)), Some(key(LALT, 1)));
+        assert_eq!(t.transform(key(LSHIFT, 1)), Some(key(LSHIFT, 1)));
+    }
+
+    #[test]
+    fn swap_meta_and_ctrl() {
+        let mut t = remap(&[(Meta, Ctrl), (Ctrl, Meta)]);
+        assert_eq!(t.transform(key(LMETA, 1)), Some(key(LCTRL, 1)));
+        assert_eq!(t.transform(key(LCTRL, 1)), Some(key(LMETA, 1)));
+        assert_eq!(t.transform(key(LMETA, 0)), Some(key(LCTRL, 0)));
+        assert_eq!(t.transform(key(LCTRL, 0)), Some(key(LMETA, 0)));
+    }
+
+    #[test]
+    fn left_maps_to_left_and_right_to_right() {
+        let mut t = remap(&[(Meta, Ctrl), (Alt, Meta)]);
+        assert_eq!(t.transform(key(LMETA, 1)), Some(key(LCTRL, 1)));
+        assert_eq!(t.transform(key(RMETA, 1)), Some(key(RCTRL, 1)));
+        assert_eq!(t.transform(key(LALT, 1)), Some(key(LMETA, 1)));
+        assert_eq!(t.transform(key(RALT, 1)), Some(key(RMETA, 1)));
+    }
+
+    #[test]
+    fn release_uses_the_key_that_was_emulated_at_press_time() {
+        let mut t = remap(&[(Meta, Ctrl)]);
+        assert_eq!(t.transform(key(LMETA, 1)), Some(key(LCTRL, 1)));
+        // even if the table were different now, the release matches the press
+        t.settings.remap.clear();
+        assert_eq!(t.transform(key(LMETA, 0)), Some(key(LCTRL, 0)));
+    }
+
+    #[test]
+    fn mask_is_remapped_with_the_keys() {
+        let t_meta_to_ctrl = |m| {
+            remap(&[(Meta, Ctrl)])
+                .transform(mods(m, 0, 0))
+                .map(|e| match e {
+                    Event::Keyboard(KeyboardEvent::Modifiers { depressed, .. }) => depressed,
+                    _ => unreachable!(),
+                })
+                .unwrap()
+        };
+        assert_eq!(t_meta_to_ctrl(Meta.mask_bit()), Ctrl.mask_bit());
+        // the source bit does not survive
+        assert_eq!(
+            t_meta_to_ctrl(Meta.mask_bit() | Shift.mask_bit()),
+            Ctrl.mask_bit() | Shift.mask_bit()
+        );
+        // many-to-one merges
+        assert_eq!(
+            t_meta_to_ctrl(Meta.mask_bit() | Ctrl.mask_bit()),
+            Ctrl.mask_bit()
+        );
+        // caps lock bit is not a modifier family and passes through
+        assert_eq!(t_meta_to_ctrl(1 << 1), 1 << 1);
+    }
+
+    #[test]
+    fn mask_swap_keeps_both_bits_and_remaps_all_three_masks() {
+        let mut t = remap(&[(Meta, Ctrl), (Ctrl, Meta)]);
+        assert_eq!(
+            t.transform(mods(Meta.mask_bit(), Ctrl.mask_bit(), Shift.mask_bit())),
+            Some(mods(Ctrl.mask_bit(), Meta.mask_bit(), Shift.mask_bit()))
+        );
+        assert_eq!(
+            t.transform(mods(Meta.mask_bit() | Ctrl.mask_bit(), 0, 0)),
+            Some(mods(Meta.mask_bit() | Ctrl.mask_bit(), 0, 0))
+        );
+    }
+
+    #[test]
+    fn mask_mappings_do_not_chain() {
+        // meta => ctrl and ctrl => alt apply simultaneously
+        let mut t = remap(&[(Meta, Ctrl), (Ctrl, Alt)]);
+        assert_eq!(
+            t.transform(mods(Meta.mask_bit() | Ctrl.mask_bit(), 0, 0)),
+            Some(mods(Ctrl.mask_bit() | Alt.mask_bit(), 0, 0))
+        );
+    }
+
+    #[test]
+    fn many_to_one_releases_only_after_the_last_source_is_released() {
+        // Cmd => Ctrl while Ctrl itself is unchanged
+        let mut t = remap(&[(Meta, Ctrl)]);
+        assert_eq!(t.transform(key(LCTRL, 1)), Some(key(LCTRL, 1)));
+        // the second source for an already-held key is not pressed again
+        assert_eq!(t.transform(key(LMETA, 1)), None);
+        assert_eq!(t.transform(key(LMETA, 0)), None);
+        assert_eq!(t.transform(key(LCTRL, 0)), Some(key(LCTRL, 0)));
+
+        // in the other order
+        assert_eq!(t.transform(key(LMETA, 1)), Some(key(LCTRL, 1)));
+        assert_eq!(t.transform(key(LCTRL, 1)), None);
+        assert_eq!(t.transform(key(LMETA, 0)), None);
+        assert_eq!(t.transform(key(LCTRL, 0)), Some(key(LCTRL, 0)));
+        assert!(!t.has_pressed_keys());
+    }
+
+    #[test]
+    fn double_press_and_unseen_release_of_keys_are_dropped() {
+        let mut t = remap(&[]);
+        assert_eq!(t.transform(key(A, 1)), Some(key(A, 1)));
+        assert_eq!(t.transform(key(A, 1)), None);
+        assert_eq!(t.transform(key(A, 0)), Some(key(A, 0)));
+        assert_eq!(t.transform(key(A, 0)), None);
+    }
+
+    #[test]
+    fn release_all_releases_the_emulated_keys_not_the_source_keys() {
+        let mut t = remap(&[(Meta, Ctrl), (Alt, Shift)]);
+        t.transform(key(LMETA, 1));
+        t.transform(key(LALT, 1));
+        t.transform(key(A, 1));
+        let mut released = t.release_all();
+        released.sort_by_key(|e| e.to_string());
+        let mut expected = vec![key_release(LCTRL), key_release(LSHIFT), key_release(A)];
+        expected.sort_by_key(|e| e.to_string());
+        assert_eq!(released, expected);
+        assert!(!t.has_pressed_keys());
+        // nothing left
+        assert!(t.release_all().is_empty());
+        // and a late physical release is swallowed
+        assert_eq!(t.transform(key(LMETA, 0)), None);
+    }
+
+    #[test]
+    fn many_to_one_release_all_releases_the_emulated_key_once() {
+        let mut t = remap(&[(Meta, Ctrl)]);
+        t.transform(key(LCTRL, 1));
+        t.transform(key(LMETA, 1));
+        assert_eq!(t.release_all(), vec![key_release(LCTRL)]);
+    }
+
+    fn key_release(key: u32) -> Event {
+        Event::Keyboard(KeyboardEvent::Key {
+            time: 0,
+            key,
+            state: 0,
+        })
+    }
+
+    fn button_release(b: u32) -> Event {
+        Event::Pointer(PointerEvent::Button {
+            time: 0,
+            button: b,
+            state: 0,
+        })
+    }
+
+    #[test]
+    fn settings_change_releases_held_input_then_applies() {
+        let mut t = remap(&[(Meta, Ctrl)]);
+        t.transform(key(LMETA, 1));
+        t.transform(button(BTN_LEFT, 1));
+        let releases = t.set_settings(PeerSettings::new([(Meta, Alt)], false, false));
+        assert_eq!(releases, vec![key_release(LCTRL), button_release(BTN_LEFT)]);
+        // new settings are active, old held state is gone
+        assert_eq!(t.transform(key(LMETA, 1)), Some(key(LALT, 1)));
+        assert_eq!(t.transform(key(LMETA, 0)), Some(key(LALT, 0)));
+    }
+
+    #[test]
+    fn unchanged_settings_do_not_release_anything() {
+        let mut t = remap(&[(Meta, Ctrl)]);
+        t.transform(key(LMETA, 1));
+        t.transform(button(BTN_LEFT, 1));
+        let same = PeerSettings::new([(Meta, Ctrl), (Alt, Alt)], false, false);
+        assert!(t.set_settings(same).is_empty());
+        assert_eq!(t.transform(key(LMETA, 0)), Some(key(LCTRL, 0)));
+    }
+
+    #[test]
+    fn scroll_inversion_is_per_axis_and_per_event_type() {
+        let mut v = transform(PeerSettings::new([], true, false));
+        assert_eq!(v.transform(axis(0, 1.5)), Some(axis(0, -1.5)));
+        assert_eq!(v.transform(axis120(0, 120)), Some(axis120(0, -120)));
+        assert_eq!(v.transform(axis(1, 1.5)), Some(axis(1, 1.5)));
+        assert_eq!(v.transform(axis120(1, 120)), Some(axis120(1, 120)));
+
+        let mut h = transform(PeerSettings::new([], false, true));
+        assert_eq!(h.transform(axis(1, 1.5)), Some(axis(1, -1.5)));
+        assert_eq!(h.transform(axis120(1, -240)), Some(axis120(1, 240)));
+        assert_eq!(h.transform(axis(0, 1.5)), Some(axis(0, 1.5)));
+        assert_eq!(h.transform(axis120(0, 120)), Some(axis120(0, 120)));
+
+        let mut both = transform(PeerSettings::new([], true, true));
+        assert_eq!(both.transform(axis(0, 2.0)), Some(axis(0, -2.0)));
+        assert_eq!(both.transform(axis120(1, 120)), Some(axis120(1, -120)));
+        // unknown axes are left alone
+        assert_eq!(both.transform(axis(7, 2.0)), Some(axis(7, 2.0)));
+    }
+
+    #[test]
+    fn scroll_inversion_does_not_touch_other_pointer_events() {
+        let mut t = transform(PeerSettings::new([], true, true));
+        let motion = Event::Pointer(PointerEvent::Motion {
+            time: 1,
+            dx: 3.0,
+            dy: -2.0,
+        });
+        assert_eq!(t.transform(motion), Some(motion));
+    }
+
+    #[test]
+    fn held_buttons_are_tracked_and_released() {
+        let mut t = PeerTransform::default();
+        assert_eq!(t.transform(button(BTN_LEFT, 1)), Some(button(BTN_LEFT, 1)));
+        assert_eq!(
+            t.transform(button(BTN_RIGHT, 1)),
+            Some(button(BTN_RIGHT, 1))
+        );
+        // a press of an already-held button is not forwarded again
+        assert_eq!(t.transform(button(BTN_LEFT, 1)), None);
+        assert_eq!(
+            t.release_all(),
+            vec![button_release(BTN_LEFT), button_release(BTN_RIGHT)]
+        );
+        assert!(t.release_all().is_empty());
+    }
+
+    #[test]
+    fn a_release_for_an_unseen_button_press_is_still_forwarded() {
+        let mut t = PeerTransform::default();
+        assert_eq!(t.transform(button(BTN_LEFT, 0)), Some(button(BTN_LEFT, 0)));
+        // a normal press / release cycle afterwards works
+        assert_eq!(t.transform(button(BTN_LEFT, 1)), Some(button(BTN_LEFT, 1)));
+        assert_eq!(t.transform(button(BTN_LEFT, 0)), Some(button(BTN_LEFT, 0)));
+        assert!(t.release_all().is_empty());
+    }
+}
