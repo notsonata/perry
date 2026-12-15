@@ -316,9 +316,14 @@ impl Exchange {
     }
 
     fn complete(&mut self, id: ConnectionId, peer: String, received: Received) -> Outcome {
-        // whatever it is, the peer has copied something since it received our text
-        self.delivered.remove(&peer);
-        self.clears.remove(&peer);
+        let copied_here = self.unread.or(self.clipboard.copied).max(self.switched_on);
+        let is_older = copied_here.is_some_and(|here| here > received.copied);
+        // Whatever it is, the peer has copied something since it received our text. Unless
+        // both were on their way at once: then ours is the later one there, too.
+        if !is_older {
+            self.delivered.remove(&peer);
+            self.clears.remove(&peer);
+        }
         if self.clear_pending.as_ref() == Some(&peer) {
             self.clear_pending = None;
         }
@@ -331,8 +336,7 @@ impl Exchange {
         }
         log::debug!("connection {id}: received a text of {} bytes", text.len());
         self.exchanged.insert(peer.clone(), text.clone());
-        let copied_here = self.unread.or(self.clipboard.copied).max(self.switched_on);
-        if copied_here.is_some_and(|here| here > received.copied) {
+        if is_older {
             log::debug!("not using it: something was copied here since, or sharing was off");
             return Outcome::Nothing;
         }

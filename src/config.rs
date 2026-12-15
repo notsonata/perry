@@ -16,7 +16,8 @@ use std::time::Duration;
 use std::{collections::HashSet, io};
 use thiserror::Error;
 use toml;
-use toml_edit::{self, DocumentMut};
+#[cfg(test)]
+use toml_edit::DocumentMut;
 
 use input_emulation::{Modifier, PeerSettings};
 use lan_mouse_cli::CliArgs;
@@ -531,7 +532,9 @@ pub struct Config {
     reload_at: Option<tokio::time::Instant>,
     /// The content of an invalid file that the frontends were told about, so that the
     /// same mistake is not reported again.
-    reported_invalid: Option<String>,
+    reported_invalid: Option<Vec<u8>>,
+    /// see [`Config::problem`]
+    problem: Option<String>,
 }
 
 /// What [`Config::changed`] found.
@@ -651,13 +654,17 @@ impl Config {
             fs::write(&config_path, default_toml)?;
         }
 
+        let (mut reported_invalid, mut problem) = (None, None);
         let config_toml = match ConfigToml::new(&config_path) {
             Err(e) => {
                 log::warn!("{config_path:?}: {e}");
                 log::warn!("Continuing without config file ...");
                 // the next `write_back` replaces the file with what is left in
                 // memory, so a typo would otherwise cost the whole config
-                keep_copy(&config_path);
+                let copy = keep_copy(&config_path);
+                let file = fs::read(&config_path).unwrap_or_default();
+                problem = Some(describe_mistake(&file, STARTED_WITHOUT, copy.as_deref()));
+                reported_invalid = Some(file);
                 None
             }
             Ok(c) => Some(c),
@@ -686,7 +693,8 @@ impl Config {
             watcher,
             watch_rx,
             reload_at: None,
-            reported_invalid: None,
+            reported_invalid,
+            problem,
         };
         config.watch()?;
         Ok(config)
@@ -744,8 +752,8 @@ impl Config {
     /// [`Self::read_from_disk`], except that a file that is empty (caught
     /// mid-write) is left alone. Reads once: the file can change in between.
     fn read_settled(&mut self) -> Result<Option<Reload>, io::Error> {
-        let config = fs::read_to_string(&self.config_path)?;
-        if config.trim().is_empty() {
+        let config = fs::read(&self.config_path)?;
+        if config.trim_ascii().is_empty() {
             log::debug!(
                 "{:?} is empty, keeping the current config",
                 self.config_path
@@ -913,21 +921,20 @@ impl Config {
     }
 
     pub fn read_from_disk(&mut self) -> Result<bool, io::Error> {
-        let config = fs::read_to_string(&self.config_path)?;
+        let config = fs::read(&self.config_path)?;
         Ok(self.load(&config) == Some(Reload::Changed))
     }
 
     /// Replace the loaded config with `config`, unless it is invalid: then the file is
     /// copied before anything can overwrite it, and the first time for this content the
     /// user is told.
-    fn load(&mut self, config: &str) -> Option<Reload> {
+    fn load(&mut self, config: &[u8]) -> Option<Reload> {
         log::info!("reading config from {:?}", self.config_path);
 
-        let parsed = config
-            .parse::<DocumentMut>()
+        let parsed = str::from_utf8(config)
             .map_err(|e| e.to_string())
-            .and_then(|doc| {
-                toml_edit::de::from_document::<ConfigToml>(doc).map_err(|e| e.to_string())
+            .and_then(|text| {
+                toml_edit::de::from_str::<ConfigToml>(text).map_err(|e| e.to_string())
             });
         let new = match parsed {
             Ok(new) => new,
@@ -938,10 +945,13 @@ impl Config {
                 }
                 self.reported_invalid = Some(config.to_owned());
                 let copy = keep_copy(&self.config_path);
-                return Some(Reload::Invalid(describe_mistake(config, copy.as_deref())));
+                let problem = describe_mistake(config, KEEPS_SETTINGS, copy.as_deref());
+                self.problem = Some(problem.clone());
+                return Some(Reload::Invalid(problem));
             }
         };
         self.reported_invalid = None;
+        self.problem = None;
         let changed = self.config_toml.as_ref().is_none_or(|c| c != &new);
         self.config_toml.replace(new);
         if changed {
@@ -952,7 +962,14 @@ impl Config {
         changed.then_some(Reload::Changed)
     }
 
-    pub fn write_back(&mut self) -> Result<(), io::Error> {
+    /// What to tell the user about the mistake in the file, as long as it is there.
+    pub fn problem(&self) -> Option<&str> {
+        self.problem.as_deref()
+    }
+
+    /// Returns what to tell the user if this has replaced a file with a mistake that
+    /// nobody has heard of yet.
+    pub fn write_back(&mut self) -> Result<Option<String>, io::Error> {
         log::info!("writing config to {:?}", self.config_path);
         /* the new config */
         let new_config = self.config_toml.clone().unwrap_or_default();
@@ -968,16 +985,21 @@ impl Config {
          */
 
         // a mistake that was just made in the file is not ours to overwrite
-        if let Ok(text) = fs::read_to_string(&self.config_path) {
-            if !text.trim().is_empty() && mistake(&text).is_some() {
-                keep_copy(&self.config_path);
+        let mut replaced = None;
+        if let Ok(file) = fs::read(&self.config_path) {
+            let is_known = self.reported_invalid.as_ref() == Some(&file);
+            if !is_known && !file.trim_ascii().is_empty() && mistake(&file).is_some() {
+                let copy = keep_copy(&self.config_path);
+                replaced = Some(describe_mistake(&file, WAS_REPLACED, copy.as_deref()));
             }
         }
         let _ = self.unwatch();
         let written = write_file(&self.config_path, &new_config);
         let _ = self.watch();
+        written?;
         self.reported_invalid = None;
-        written
+        self.problem = None;
+        Ok(replaced)
     }
 }
 
@@ -997,8 +1019,11 @@ fn keep_copy(config_path: &Path) -> Option<PathBuf> {
     }
 }
 
-/// what is wrong with `text` as a config file, and where, if it is
-fn mistake(text: &str) -> Option<(String, Option<usize>)> {
+/// what is wrong with `file` as a config file, and where, if it is
+fn mistake(file: &[u8]) -> Option<(String, Option<usize>)> {
+    let Ok(text) = str::from_utf8(file) else {
+        return Some(("it is not saved as UTF-8".to_owned(), None));
+    };
     let (message, span) = match toml_edit::de::from_str::<ConfigToml>(text) {
         Ok(_) => return None,
         Err(e) => (e.message().to_owned(), e.span()),
@@ -1010,19 +1035,22 @@ fn mistake(text: &str) -> Option<(String, Option<usize>)> {
     Some((message, line))
 }
 
-/// what to tell the user about a config file that cannot be used
-fn describe_mistake(text: &str, copy: Option<&Path>) -> String {
+const STARTED_WITHOUT: &str = "Perry started without your settings. Correct the file before \
+     changing anything in Perry, which replaces it.";
+const KEEPS_SETTINGS: &str = "Perry goes on with the settings it has. Correct the file before \
+     changing anything in Perry, which replaces it.";
+const WAS_REPLACED: &str = "A change made in Perry has replaced it.";
+
+/// what to tell the user about a config file that cannot be used, and what came of it
+fn describe_mistake(file: &[u8], result: &str, copy: Option<&Path>) -> String {
     let mut message = String::from("The config file has a mistake");
-    if let Some((what, line)) = mistake(text) {
+    if let Some((what, line)) = mistake(file) {
         if let Some(line) = line {
             message.push_str(&format!(" in line {line}"));
         }
         message.push_str(&format!(": {what}"));
     }
-    message.push_str(
-        ". Perry ignores the file until it is corrected, and goes on with the settings it \
-         has.",
-    );
+    message.push_str(&format!(". {result}"));
     if let Some(copy) = copy {
         message.push_str(&format!(" A copy of the file is in {}.", copy.display()));
     }
@@ -1041,6 +1069,11 @@ fn write_file(path: &Path, text: &str) -> io::Result<()> {
     if let Some(dir) = target.parent() {
         fs::create_dir_all(dir)?;
     }
+    // replacing it does not ask whether it may be written
+    match fs::OpenOptions::new().write(true).open(&target) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
     let name = target.file_name().unwrap_or_default().to_string_lossy();
     let temp = target.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
     let write = || {
@@ -1053,11 +1086,15 @@ fn write_file(path: &Path, text: &str) -> io::Result<()> {
         drop(f);
         fs::rename(&temp, &target)
     };
-    let written = write();
-    if written.is_err() {
+    write().or_else(|e| {
         let _ = fs::remove_file(&temp);
-    }
-    written
+        // Windows does not replace a file that another program has open, but often lets
+        // others write to it
+        log::info!("cannot replace the config file, writing to it: {e}");
+        let mut f = File::create(&target)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()
+    })
 }
 
 #[cfg(test)]
@@ -1095,7 +1132,7 @@ mod tests {
     }
 
     /// a config read from `<dir>/config.toml`, which starts out as `text`
-    fn config_with(dir: &TempDir, text: &str) -> Config {
+    fn config_with(dir: &TempDir, text: impl AsRef<[u8]>) -> Config {
         fs::write(dir.path("config.toml"), text).unwrap();
         let args = Args::parse_from([
             "perry-test",
@@ -1213,13 +1250,15 @@ mod tests {
         fs::write(dir.path("config.toml"), text).unwrap();
         let message = invalid(&mut config).await;
         assert!(message.contains("line 3"), "{message}");
-        assert!(message.contains("ignores the file until"), "{message}");
+        assert!(message.contains("settings it has"), "{message}");
         assert!(message.contains("config.toml.bak"), "{message}");
         assert_eq!(
             fs::read_to_string(dir.path("config.toml.bak")).unwrap(),
             text
         );
         assert_eq!(config.port(), 1000);
+
+        assert_eq!(config.problem(), Some(&*message));
 
         // the same content again says nothing
         fs::write(dir.path("config.toml"), text).unwrap();
@@ -1239,15 +1278,19 @@ mod tests {
     async fn a_save_does_not_overwrite_a_mistake_without_a_copy() {
         let dir = TempDir::new("mistake-save");
         let mut config = watched_config(&dir);
-        // before the file was read again
-        let text = "port = 1000\nclipboard = maybe\n";
-        fs::write(dir.path("config.toml"), text).unwrap();
         config.set_authorized_keys(HashMap::from([(FP_A.to_string(), "peer".to_string())]));
-        config.write_back().unwrap();
-        assert_eq!(
-            fs::read_to_string(dir.path("config.toml.bak")).unwrap(),
-            text
-        );
+        assert_eq!(config.write_back().unwrap(), None);
+        // before the file was read again; the second one is not UTF-8
+        for text in [
+            &b"port = 1000\nclipboard = maybe\n"[..],
+            b"# B\xfcro\nport = 1000\n",
+        ] {
+            fs::write(dir.path("config.toml"), text).unwrap();
+            let message = config.write_back().unwrap().unwrap();
+            assert!(message.contains("has replaced it"), "{message}");
+            assert_eq!(fs::read(dir.path("config.toml.bak")).unwrap(), text);
+            assert_eq!(config.problem(), None);
+        }
         assert_eq!(config.authorized_fingerprints().len(), 1);
         assert!(ConfigToml::new(&dir.path("config.toml")).is_ok());
     }
@@ -1270,6 +1313,36 @@ mod tests {
         config.write_back().unwrap();
         fs::write(dir.path("config.toml"), "port = 2001\n").unwrap();
         assert_reloaded(&mut config, 2001).await;
+    }
+
+    #[tokio::test]
+    async fn a_mistake_at_the_start_can_be_asked_for() {
+        let dir = TempDir::new("mistake-start");
+        for text in [&b"port = [\n"[..], b"# B\xfcro\nport = 1000\n"] {
+            let mut config = config_with(&dir, text);
+            let problem = config.problem().unwrap();
+            assert!(problem.contains("started without"), "{problem}");
+            assert_eq!(fs::read(dir.path("config.toml.bak")).unwrap(), text);
+            // known already
+            assert_eq!(config.write_back().unwrap(), None);
+            assert_eq!(config.problem(), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_write_protected_file_is_left_alone() {
+        let dir = TempDir::new("protected");
+        let mut config = watched_config(&dir);
+        let mut permissions = fs::metadata(dir.path("config.toml")).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(dir.path("config.toml"), permissions.clone()).unwrap();
+        config.set_clipboard(false);
+        assert!(config.write_back().is_err());
+        assert_eq!(fs::read(dir.path("config.toml")).unwrap(), b"port = 1000\n");
+        // so that the directory can be removed everywhere
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        fs::set_permissions(dir.path("config.toml"), permissions).unwrap();
     }
 
     #[cfg(unix)]

@@ -295,8 +295,15 @@ impl Service {
         self.config.set_clients(clients);
         let authorized_keys = self.authorized_keys.read().expect("lock").clone();
         self.config.set_authorized_keys(authorized_keys);
-        if let Err(e) = self.config.write_back() {
-            log::warn!("failed to write config: {e}");
+        let problem = match self.config.write_back() {
+            Ok(replaced) => replaced,
+            Err(e) => {
+                log::warn!("failed to write config: {e}");
+                Some(format!("The settings could not be saved: {e}"))
+            }
+        };
+        if let Some(problem) = problem {
+            self.notify_frontend(FrontendEvent::Error(problem));
         }
     }
 
@@ -469,6 +476,9 @@ impl Service {
         ));
         let keys = self.authorized_keys.read().expect("lock").clone();
         self.notify_frontend(FrontendEvent::AuthorizedUpdated(keys));
+        if let Some(problem) = self.config.problem() {
+            self.notify_frontend(FrontendEvent::Error(problem.to_owned()));
+        }
     }
 
     const ENTER_HANDLE_BEGIN: u64 = u64::MAX / 2 + 1;

@@ -815,6 +815,19 @@ fn a_peer_that_got_the_text_but_was_not_heard_from_is_emptied_too() {
     assert_eq!(network.machines[1].clipboard, "");
     assert_eq!(network.machines[1].cleared, 1);
 
+    // nor does it matter that an older text of the peer comes in during the transfer
+    let mut network = Network::new(2, 0, 1);
+    network.copy(1, "older");
+    network.run(SECOND);
+    network.copy(0, "secret");
+    network.run(SECOND);
+    network.connect(0, 1);
+    network.run(5 * SECOND);
+    assert_eq!(network.machines[1].clipboard, "secret");
+    network.empty(0);
+    network.run(5 * SECOND);
+    assert_eq!(network.machines[1].clipboard, "");
+
     // one that never received it is not asked
     let mut network = Network::new(2, 0, 1);
     let link = network.connect(0, 1);

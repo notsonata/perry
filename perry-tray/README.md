@@ -103,10 +103,11 @@ ended after 1 s. Its stderr goes to `perry.log`.
   fingerprint until Perry restarts.
 - An "Allow" given after the daemon connection changed is dropped; the peer
   retries and the entry comes back.
-- A config file that is edited into something invalid is ignored until corrected: the daemon
-  keeps its settings, copies the file to `config.toml.bak` before anything overwrites it, and
-  reports the mistake once as the last problem. The daemon writes the file through a
-  temporary file in the same folder, and keeps its permissions and a link's target.
+- A config file that is edited into something invalid is ignored: the daemon keeps its
+  settings, copies the file to `config.toml.bak` and reports the mistake as the last
+  problem. The next change made in Perry replaces the file. The daemon writes it through a
+  temporary file in the same folder and keeps its permissions (on Windows, those of the
+  folder apply) and a link's target. A write-protected file is never replaced.
 - "Open config file" in the window shows the daemon's default config. An adopted daemon started
   with `--config` uses a different file.
 
