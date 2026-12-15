@@ -71,6 +71,7 @@ The user decided Perry runs as an app (menu bar / notification area, a simple dr
 - **Changes**:
   - Menu and settings window, the same on both systems (ADR 0005): `perry-tray/src/{menu,supervisor,window_host,control}.rs` and `perry-tray/src/window/`. Start, Stop (kept across restarts) and Restart, devices, approvals, input settings, general settings, log viewer, log rotation, "Detailed logs". Windows: launch at login, and the service ends with the app (job object).
   - `IncomingSettings` over `lan-mouse-ipc` changes `[incoming.default]`. Config saves replace the file in one step; a mistake in the file is reported and copied before it is overwritten.
+  - "Sync settings…" gives other devices the mouse and keyboard settings of this one, over the existing connection (`src/settings_sync/`, ADR 0005 decision 8).
   - Touchpad scrolling on Windows is played out evenly, about 30 ms behind the sender (ADR 0003, decision 3). Scroll events carry the sender's time.
   - Clipboard (ADR 0004): received text stays out of the clipboard histories and cloud clipboards, and a cleared clipboard is cleared on the other machine too.
   - Nothing typed is logged above `trace` any more. The dummy backend, which the Mac uses without the Accessibility permission, had logged every event.

@@ -153,7 +153,9 @@ To check on both machines: menu texts, Start/Stop/Restart; Stop survives quittin
 - **Mac:** revoking and granting Accessibility while stopped starts nothing; the faded icon of the stopped state is readable; Cmd+Q right after moving a slider keeps the change; the window shows in the Dock and Cmd+Tab with Perry's icon, the app itself does not.
 - **PC:** no console window flashes; ending `perry.exe` in the Task Manager ends `lan-mouse.exe` too; launch at login after a restart; sharp text at 150%; the UAC switch; a log over 5 MB rotates while the service runs.
 
-- **Files**: perry-tray/, lan-mouse-ipc/src/lib.rs, src/{config,service}.rs
+- **Sync settings** (asked for 2026-12-16, ADR 0005 decision 8): "Sync settings…" under Mouse & keyboard gives checked devices the same settings. To check: both directions; right after both have started, before any edge was crossed; with Perry stopped on the other side, then "Try again". Follow-up: if a device's address is changed while the old address still answers, input and sync stay with the old connection until it ends.
+
+- **Files**: perry-tray/, lan-mouse-ipc/src/lib.rs, src/{config,service}.rs, src/settings_sync/
 - **Status**: Active (built and reviewed on 2026-12-16, to be tested on both machines)
 
 ### [P1] Clipboard text in both directions
