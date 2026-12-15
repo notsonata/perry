@@ -228,6 +228,8 @@ pub enum FrontendEvent {
     IncomingDisconnected(SocketAddr),
     /// failed connection attempt (approval for fingerprint required)
     ConnectionAttempt { fingerprint: String },
+    /// whether clipboard text is shared with the peers
+    ClipboardStatus(ClipboardStatus),
 }
 
 #[derive(Debug, Eq, PartialEq, Clone, Serialize, Deserialize)]
@@ -268,6 +270,8 @@ pub enum FrontendRequest {
     UpdateLeaveHook(u64, Option<String>),
     /// save config file
     SaveConfiguration,
+    /// share clipboard text with the peers, or stop doing so
+    ShareClipboard(bool),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
@@ -275,6 +279,17 @@ pub enum Status {
     #[default]
     Disabled,
     Enabled,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum ClipboardStatus {
+    /// not on this system
+    Unsupported,
+    Disabled,
+    Enabled,
+    /// Switched on, but the system does not let the service read the clipboard.
+    /// Texts from peers are still received.
+    AccessDenied,
 }
 
 impl From<Status> for bool {

@@ -1,0 +1,72 @@
+use super::{Access, MAX_UNITS, ReadText, SystemClipboard, WriteError};
+use crate::text::with_crlf;
+use clipboard_win::{Clipboard, formats::CF_UNICODETEXT, raw};
+
+/// attempts to open the clipboard, 5 ms apart; the caller tries again later
+const ATTEMPTS: usize = 5;
+
+pub(super) struct General;
+
+pub(super) fn system() -> Option<General> {
+    Some(General)
+}
+
+impl SystemClipboard for General {
+    fn change_count(&mut self) -> i64 {
+        // none without access to the window station; then nothing ever changes
+        raw::seq_num().map_or(0, |count| count.get().into())
+    }
+
+    fn access(&mut self) -> Access {
+        Access::Allowed
+    }
+
+    fn read_text(&mut self) -> ReadText {
+        // nobody can change it while it is open, so the marks belong to the text
+        let Ok(_open) = Clipboard::new_attempts(ATTEMPTS) else {
+            return ReadText::Busy;
+        };
+        if is_private() {
+            return ReadText::Private;
+        }
+        if !raw::is_format_avail(CF_UNICODETEXT) {
+            return ReadText::Nothing;
+        }
+        match raw::size(CF_UNICODETEXT) {
+            Some(size) if size.get() / size_of::<u16>() > MAX_UNITS + 1 => {
+                return ReadText::TooLong;
+            }
+            Some(_) => {}
+            None => return ReadText::Refused,
+        }
+        let mut text = vec![];
+        match raw::get_string(&mut text) {
+            Ok(_) => String::from_utf8(text).map_or(ReadText::Refused, ReadText::Text),
+            Err(_) => ReadText::Refused,
+        }
+    }
+
+    fn write_text(&mut self, text: &str) -> Result<(), WriteError> {
+        let text = with_crlf(text);
+        let _open = Clipboard::new_attempts(ATTEMPTS).map_err(|_| WriteError::Busy)?;
+        raw::set_string(&text).map_err(|_| WriteError::Failed)
+    }
+}
+
+/// The clipboard has to be open. The formats are documented under "Cloud Clipboard and
+/// Clipboard History Formats".
+fn is_private() -> bool {
+    let format = |name| {
+        raw::register_format(name)
+            .map(|format| format.get())
+            .filter(|&format| raw::is_format_avail(format))
+    };
+    if format("ExcludeClipboardContentFromMonitorProcessing").is_some() {
+        return true;
+    }
+    format("CanIncludeInClipboardHistory").is_some_and(|format| {
+        let mut value = vec![];
+        // a `DWORD`; when in doubt, it is private
+        raw::get_vec(format, &mut value).is_err() || value.iter().take(4).all(|&byte| byte == 0)
+    })
+}

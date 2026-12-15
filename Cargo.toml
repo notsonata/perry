@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "clipboard-sync",
     "input-capture",
     "input-emulation",
     "input-event",
@@ -30,6 +31,7 @@ panic = "abort"
 shadow-rs = "1.2.0"
 
 [dependencies]
+clipboard-sync = { path = "clipboard-sync", version = "0.1.0" }
 input-event = { path = "input-event", version = "0.4.0" }
 input-stream = { path = "input-stream", version = "0.1.0" }
 input-emulation = { path = "input-emulation", version = "0.4.0", default-features = false }

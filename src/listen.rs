@@ -22,6 +22,7 @@ use webrtc_dtls::{
 };
 use webrtc_util::{Conn, Error, conn::Listener};
 
+use crate::clipboard::{Clipboard, ClipboardConnection};
 use crate::crypto::{self, AuthorizedKeys};
 
 #[derive(Error, Debug)]
@@ -65,6 +66,7 @@ pub(crate) struct LanMouseListener {
     request_port_change: Sender<u16>,
     port_changed: Receiver<Result<u16, ListenerCreationError>>,
     authorized_keys: AuthorizedKeys,
+    clipboard: Clipboard,
 }
 
 /// DTLS configuration for incoming connections: clients must present an authorized certificate
@@ -87,6 +89,7 @@ impl LanMouseListener {
         port: u16,
         cert: Certificate,
         authorized_keys: AuthorizedKeys,
+        clipboard: Clipboard,
     ) -> Result<Self, ListenerCreationError> {
         let (listen_tx, listen_rx) = channel();
         let (request_port_change, mut request_port_change_rx) = channel();
@@ -113,6 +116,7 @@ impl LanMouseListener {
         let listen_task: JoinHandle<()> = {
             let listen_tx = listen_tx.clone();
             let connection_attempts = connection_attempts.clone();
+            let clipboard = clipboard.clone();
             spawn_local(async move {
                 loop {
                     let sleep = tokio::time::sleep(Duration::from_secs(2));
@@ -128,8 +132,9 @@ impl LanMouseListener {
                                 let certs = dtls_conn.connection_state().await.peer_certificates;
                                 let cert = certs.first().expect("cert");
                                 let fingerprint = crypto::generate_fingerprint(cert);
+                                let clipboard_conn = clipboard.opened(conn.clone(), fingerprint.clone());
                                 listen_tx.send(ListenEvent::Accept { addr, fingerprint }).expect("channel closed");
-                                spawn_local(read_loop(conns_clone.clone(), addr, conn, listen_tx.clone()));
+                                spawn_local(read_loop(conns_clone.clone(), addr, conn, listen_tx.clone(), clipboard_conn));
                             },
                             Err(e) => {
                                 if let Error::Std(ref e) = e {
@@ -178,6 +183,7 @@ impl LanMouseListener {
             port_changed,
             request_port_change,
             authorized_keys,
+            clipboard,
         })
     }
 
@@ -220,6 +226,13 @@ impl LanMouseListener {
         log::trace!("reply {event} >=>=>=>=>=> {addr}");
         let (buf, len): ([u8; MAX_EVENT_SIZE], usize) = event.into();
         self.reply_raw(addr, &buf[..len]).await
+    }
+
+    /// tell the peer whether clipboard texts are welcome
+    pub(crate) async fn announce_clipboard(&self, addr: SocketAddr) {
+        if let Some(announcement) = self.clipboard.announcement() {
+            self.reply_raw(addr, &announcement).await;
+        }
     }
 
     /// send a datagram that is not a [`ProtoEvent`]
@@ -276,10 +289,14 @@ async fn read_loop(
     addr: SocketAddr,
     conn: ArcConn,
     dtls_tx: Sender<ListenEvent>,
+    clipboard: ClipboardConnection,
 ) -> Result<(), Error> {
     let mut b = [0u8; RECEIVE_BUFFER_SIZE];
 
     while let Ok(len) = conn.recv(&mut b).await {
+        if clipboard.received(&b[..len]) {
+            continue;
+        }
         match Message::decode(&b[..len]) {
             Some(Message::Frame(frame)) => {
                 let frame = frame.to_vec();

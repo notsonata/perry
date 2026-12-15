@@ -1,6 +1,7 @@
 use crate::{
     capture::{Capture, CaptureType, ICaptureEvent},
     client::ClientManager,
+    clipboard::Clipboard,
     config::{Config, ConfigClient},
     connect::LanMouseConnection,
     crypto,
@@ -72,6 +73,8 @@ pub struct Service {
     next_trigger_handle: u64,
     /// fingerprints of peers that outgoing connections refused
     refused_peers: Receiver<String>,
+    /// shares clipboard text with the peers
+    clipboard: Clipboard,
 }
 
 #[derive(Debug)]
@@ -96,15 +99,26 @@ impl Service {
         let frontend_listener = AsyncFrontendListener::new().await?;
 
         let authorized_keys = Arc::new(RwLock::new(config.authorized_fingerprints()));
+        let clipboard = Clipboard::new(
+            authorized_keys.clone(),
+            config.clipboard(),
+            clipboard_sync::system(),
+        );
         // listener + connection
-        let listener =
-            LanMouseListener::new(config.port(), cert.clone(), authorized_keys.clone()).await?;
+        let listener = LanMouseListener::new(
+            config.port(),
+            cert.clone(),
+            authorized_keys.clone(),
+            clipboard.clone(),
+        )
+        .await?;
         let (refused_tx, refused_peers) = channel();
         let conn = LanMouseConnection::new(
             cert.clone(),
             client_manager.clone(),
             authorized_keys.clone(),
             refused_tx,
+            clipboard.clone(),
         );
 
         // input capture + emulation
@@ -136,6 +150,7 @@ impl Service {
             incoming_conns: Default::default(),
             next_trigger_handle: 0,
             refused_peers,
+            clipboard,
         };
         Ok(service)
     }
@@ -167,6 +182,7 @@ impl Service {
                 Some(fingerprint) = self.refused_peers.recv() => {
                     self.notify_frontend(FrontendEvent::ConnectionAttempt { fingerprint });
                 }
+                _ = self.clipboard.status_changed() => self.notify_clipboard(),
                 _ = self.config.changed() => self.handle_config_change(),
                 r = &mut ctrl_c => break r.expect("failed to wait for CTRL+C"),
             }
@@ -238,6 +254,11 @@ impl Service {
                 self.update_leave_hook(handle, leave_hook)
             }
             FrontendRequest::SaveConfiguration => self.save_config(),
+            FrontendRequest::ShareClipboard(enabled) => {
+                self.config.set_clipboard(enabled);
+                self.clipboard.set_enabled(enabled);
+                self.save_config();
+            }
         }
     }
 
@@ -280,6 +301,7 @@ impl Service {
         let release_bind = self.config.release_bind();
         self.capture.set_release_bind(release_bind);
         self.emulation.set_incoming(self.config.incoming());
+        self.clipboard.set_enabled(self.config.clipboard());
         let authorized_keys = self.config.authorized_fingerprints();
         self.authorized_keys
             .write()
@@ -423,6 +445,7 @@ impl Service {
         self.notify_frontend(FrontendEvent::EmulationStatus(self.emulation_status));
         self.notify_frontend(FrontendEvent::CaptureStatus(self.capture_status));
         self.notify_controlling();
+        self.notify_clipboard();
         self.notify_frontend(FrontendEvent::PortChanged(self.port, None));
         self.notify_frontend(FrontendEvent::PublicKeyFingerprint(
             self.public_key_fingerprint.clone(),
@@ -491,6 +514,10 @@ impl Service {
 
     fn notify_controlling(&mut self) {
         self.notify_frontend(FrontendEvent::Controlling(self.controlling.is_some()));
+    }
+
+    fn notify_clipboard(&mut self) {
+        self.notify_frontend(FrontendEvent::ClipboardStatus(self.clipboard.status()));
     }
 
     fn notify_frontend(&mut self, event: FrontendEvent) {

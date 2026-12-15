@@ -70,6 +70,8 @@ struct ConfigToml {
     port: Option<u16>,
     release_bind: Option<Vec<scancode::Linux>>,
     cert_path: Option<PathBuf>,
+    /// Perry: share clipboard text with authorized peers (default: true)
+    clipboard: Option<bool>,
     clients: Option<Vec<TomlClient>>,
     authorized_fingerprints: Option<HashMap<String, String>>,
     /// Perry: how input from each sending peer is transformed on this machine.
@@ -765,6 +767,20 @@ impl Config {
             .unwrap_or_default()
     }
 
+    /// whether clipboard text is shared with authorized peers
+    pub fn clipboard(&self) -> bool {
+        self.config_toml
+            .as_ref()
+            .and_then(|c| c.clipboard)
+            .unwrap_or(true)
+    }
+
+    pub fn set_clipboard(&mut self, enabled: bool) {
+        self.config_toml
+            .get_or_insert_with(Default::default)
+            .clipboard = Some(enabled);
+    }
+
     /// set configured clients
     pub fn set_clients(&mut self, clients: Vec<ConfigClient>) {
         if clients.is_empty() {
@@ -981,6 +997,28 @@ mod tests {
         config.write_back().unwrap();
         assert_quiet(&mut config).await;
         assert_eq!(config.authorized_fingerprints().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_clipboard_switch_is_kept_and_reloaded() {
+        let dir = TempDir::new("clipboard");
+        let mut config = watched_config(&dir);
+        assert!(config.clipboard(), "on by default");
+        for enabled in [false, true] {
+            config.set_clipboard(enabled);
+            config.write_back().unwrap();
+            let written = ConfigToml::new(&dir.path("config.toml")).unwrap();
+            assert_eq!(written.clipboard, Some(enabled));
+            assert_eq!(written.port, Some(1000));
+        }
+        fs::write(dir.path("config.toml"), "port = 2000\nclipboard = false\n").unwrap();
+        assert_reloaded(&mut config, 2000).await;
+        assert!(!config.clipboard());
+        // another change does not lose it
+        config.set_authorized_keys(HashMap::from([(FP_A.to_string(), "peer".to_string())]));
+        config.write_back().unwrap();
+        let written = ConfigToml::new(&dir.path("config.toml")).unwrap();
+        assert_eq!(written.clipboard, Some(false));
     }
 
     const FP_A: &str = "aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99";
@@ -1212,6 +1250,7 @@ invert_scroll_horizontal = true
         let original = parse(&format!(
             r#"
 port = 4343
+clipboard = false
 authorized_fingerprints = {{ "{FP_B}" = "pc" }}
 
 [[clients]]

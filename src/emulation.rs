@@ -342,6 +342,7 @@ impl ListenTask {
                                 // First, so that the peer usually knows before it may send
                                 // input. Peers that don't know this message ignore it.
                                 self.listener.reply_raw(addr, &CAPABILITY).await;
+                                self.listener.announce_clipboard(addr).await;
                                 self.listener.reply(addr, ProtoEvent::Pong(self.emulation_proxy.emulation_active.get())).await
                             }
                             // Peer's version handshake. Echo our own
@@ -815,6 +816,7 @@ impl<T> Drop for DropGuard<T> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::clipboard::Clipboard;
     use crate::connect::tests::{
         Local, Lose, certificate, enter, key, keys, local, lossy_relay, relay_to, until,
     };
@@ -824,7 +826,7 @@ pub(crate) mod tests {
 
     /// the real receiving side, with a recorder in place of the emulation
     pub(crate) struct Remote {
-        addr: SocketAddr,
+        pub(crate) addr: SocketAddr,
         /// what would be emulated
         emulated: Receiver<ProxyRequest>,
         requests: Sender<EmulationRequest>,
@@ -838,12 +840,20 @@ pub(crate) mod tests {
             cert: webrtc_dtls::crypto::Certificate,
             keys: crate::crypto::AuthorizedKeys,
         ) -> Self {
+            Self::start_with(cert, keys, Clipboard::unsupported()).await
+        }
+
+        pub(crate) async fn start_with(
+            cert: webrtc_dtls::crypto::Certificate,
+            keys: crate::crypto::AuthorizedKeys,
+            clipboard: Clipboard,
+        ) -> Self {
             // the listener does not reveal which port it got, so find a free one
             let port = {
                 let socket = UdpSocket::bind("127.0.0.1:0").expect("bind");
                 socket.local_addr().expect("addr").port()
             };
-            let listener = LanMouseListener::new(port, cert, keys.clone())
+            let listener = LanMouseListener::new(port, cert, keys.clone(), clipboard)
                 .await
                 .expect("listen");
             let (proxy_tx, emulated) = channel();
@@ -940,7 +950,7 @@ pub(crate) mod tests {
     }
 
     /// wait until the peer is known to support streams, without entering it
-    async fn connect(local: &Local) {
+    pub(crate) async fn connect(local: &Local) {
         until(async || {
             let _ = local.send(ProtoEvent::Ping).await;
             local.connection.supports_streams(local.handle).await

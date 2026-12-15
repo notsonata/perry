@@ -1,0 +1,66 @@
+//! the clipboard of this computer
+
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(not(any(target_os = "macos", windows)))]
+mod unsupported;
+#[cfg(windows)]
+mod windows;
+
+#[cfg(target_os = "macos")]
+use macos as platform;
+#[cfg(not(any(target_os = "macos", windows)))]
+use unsupported as platform;
+#[cfg(windows)]
+use windows as platform;
+
+/// whether the system lets this program read what others have copied
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Access {
+    Allowed,
+    /// reading may make the system ask the user
+    Asks,
+    Denied,
+}
+
+/// deliberately without `Debug`, like everything that carries clipboard content
+pub enum ReadText {
+    Text(String),
+    /// empty, or something else than text
+    Nothing,
+    /// marked as not for others
+    Private,
+    /// far beyond [`crate::MAX_TEXT_SIZE`]
+    TooLong,
+    /// there is a text, but the system or the user did not hand it out
+    Refused,
+    /// another program is using the clipboard
+    Busy,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WriteError {
+    /// another program is using the clipboard
+    Busy,
+    Failed,
+}
+
+/// Every method may block for a while.
+pub trait SystemClipboard: Send + 'static {
+    /// Differs after every change. Does not touch the content.
+    fn change_count(&mut self) -> i64;
+    fn access(&mut self) -> Access;
+    fn read_text(&mut self) -> ReadText;
+    /// `text` has LF line endings
+    fn write_text(&mut self, text: &str) -> Result<(), WriteError>;
+}
+
+/// The clipboard of this computer, `None` on systems that are not supported.
+pub fn system() -> Option<impl SystemClipboard> {
+    platform::system()
+}
+
+/// UTF-16 units above which a text is not even looked at. CRLF line endings take twice
+/// the space they need on the way.
+#[cfg(any(target_os = "macos", windows))]
+const MAX_UNITS: usize = 2 * crate::MAX_TEXT_SIZE;

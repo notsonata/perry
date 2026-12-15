@@ -1,4 +1,5 @@
 use crate::client::ClientManager;
+use crate::clipboard::{Clipboard, ClipboardConnection};
 use crate::config::local_commit;
 use crate::crypto::{self, AuthorizedKeys};
 use crate::listen::decode_event;
@@ -467,6 +468,7 @@ pub(crate) struct LanMouseConnection {
     recv_tx: Sender<(ClientHandle, ProtoEvent)>,
     ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
     streams: Streams,
+    clipboard: Clipboard,
     /// runs [`send_streams`] as long as this exists
     _stream_task: JoinSet<()>,
 }
@@ -478,6 +480,7 @@ impl LanMouseConnection {
         client_manager: ClientManager,
         authorized_keys: AuthorizedKeys,
         refused_tx: Sender<String>,
+        clipboard: Clipboard,
     ) -> Self {
         let (recv_tx, recv_rx) = channel();
         let auth = PeerAuth {
@@ -500,6 +503,7 @@ impl LanMouseConnection {
             recv_tx,
             ping_response: Default::default(),
             streams,
+            clipboard,
             _stream_task: stream_task,
         }
     }
@@ -643,6 +647,7 @@ impl LanMouseConnection {
                 self.recv_tx.clone(),
                 self.ping_response.clone(),
                 self.streams.clone(),
+                self.clipboard.clone(),
             ));
         }
         Err(LanMouseConnectionError::NotConnected)
@@ -660,6 +665,7 @@ async fn connect_to_handle(
     tx: Sender<(ClientHandle, ProtoEvent)>,
     ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
     streams: Streams,
+    clipboard: Clipboard,
 ) -> Result<(), LanMouseConnectionError> {
     log::info!("client {handle} connecting ...");
     // sending did not work, figure out active conn.
@@ -696,8 +702,16 @@ async fn connect_to_handle(
             log::debug!("hello send to {addr} failed: {e}");
         }
 
+        let clipboard_conn = clipboard.opened(peer.conn.clone(), peer.fingerprint.clone());
+
         // poll connection for active
-        spawn_local(ping_pong(addr, peer.clone(), auth, ping_response.clone()));
+        spawn_local(ping_pong(
+            addr,
+            peer.clone(),
+            auth,
+            ping_response.clone(),
+            clipboard,
+        ));
 
         // receiver
         spawn_local(receive_loop(
@@ -709,6 +723,7 @@ async fn connect_to_handle(
             tx,
             ping_response.clone(),
             streams,
+            clipboard_conn,
         ));
         return Ok(());
     }
@@ -721,6 +736,7 @@ async fn ping_pong(
     peer: PeerConn,
     auth: PeerAuth,
     ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
+    clipboard: Clipboard,
 ) {
     loop {
         let (buf, len) = ProtoEvent::Ping.into();
@@ -735,6 +751,9 @@ async fn ping_pong(
             }
             // peers that don't know this message ignore it
             let _ = peer.conn.send(&CAPABILITY).await;
+            if let Some(announcement) = clipboard.announcement() {
+                let _ = peer.conn.send(&announcement).await;
+            }
             if let Err(e) = peer.conn.send(&buf[..len]).await {
                 log::warn!("{addr}: send error `{e}`, closing connection");
                 peer.close().await;
@@ -763,6 +782,7 @@ async fn receive_loop(
     tx: Sender<(ClientHandle, ProtoEvent)>,
     ping_response: Rc<RefCell<HashSet<SocketAddr>>>,
     streams: Streams,
+    clipboard: ClipboardConnection,
 ) {
     let conn = &peer.conn;
     let mut buf = [0u8; RECEIVE_BUFFER_SIZE];
@@ -775,6 +795,9 @@ async fn receive_loop(
             log::warn!("recv error");
             break;
         };
+        if clipboard.received(&buf[..len]) {
+            continue;
+        }
         match Message::decode(&buf[..len]) {
             Some(Message::Capability) => {
                 if !peer.streams.replace(true) {
@@ -885,18 +908,20 @@ pub(crate) mod tests {
     }
 
     /// a remote machine on an ephemeral loopback port, behind a relay that inspects the traffic
-    struct Peer {
+    pub(crate) struct Peer {
         /// address of the relay
-        addr: SocketAddr,
+        pub(crate) addr: SocketAddr,
         events: Rc<RefCell<Vec<ProtoEvent>>>,
+        /// datagrams that older builds skip
+        pub(crate) unknown: Rc<RefCell<Vec<Vec<u8>>>>,
         /// content type of every DTLS record sent to the peer
         records: Rc<RefCell<Vec<u8>>>,
         /// number of outgoing sockets seen, i.e. connection attempts
-        attempts: Rc<RefCell<HashSet<SocketAddr>>>,
+        pub(crate) attempts: Rc<RefCell<HashSet<SocketAddr>>>,
     }
 
     impl Peer {
-        async fn start(config: Config) -> Self {
+        pub(crate) async fn start(config: Config) -> Self {
             let listener = webrtc_dtls::listener::listen("127.0.0.1:0", config)
                 .await
                 .expect("listen");
@@ -905,6 +930,7 @@ pub(crate) mod tests {
             let peer = Self {
                 addr: front.local_addr().expect("addr"),
                 events: Default::default(),
+                unknown: Default::default(),
                 records: Default::default(),
                 attempts: Default::default(),
             };
@@ -915,18 +941,18 @@ pub(crate) mod tests {
                 peer.attempts.clone(),
                 Rc::new(|_| false),
             ));
-            let events = peer.events.clone();
+            let (events, unknown) = (peer.events.clone(), peer.unknown.clone());
             spawn_local(async move {
                 loop {
                     if let Ok((conn, _)) = listener.accept().await {
-                        spawn_local(serve(conn, events.clone()));
+                        spawn_local(serve(conn, events.clone(), unknown.clone()));
                     }
                 }
             });
             peer
         }
 
-        fn received(&self, event: ProtoEvent) -> bool {
+        pub(crate) fn received(&self, event: ProtoEvent) -> bool {
             let event = event.to_string();
             self.events.borrow().iter().any(|e| e.to_string() == event)
         }
@@ -1044,11 +1070,16 @@ pub(crate) mod tests {
     }
 
     /// record events and answer like the listening side does
-    async fn serve(conn: ArcConn, events: Rc<RefCell<Vec<ProtoEvent>>>) {
+    async fn serve(
+        conn: ArcConn,
+        events: Rc<RefCell<Vec<ProtoEvent>>>,
+        unknown: Rc<RefCell<Vec<Vec<u8>>>>,
+    ) {
         let mut buf = [0u8; MAX_EVENT_SIZE];
-        while conn.recv(&mut buf).await.is_ok() {
+        while let Ok(len) = conn.recv(&mut buf).await {
             // an old peer skips what it doesn't know
             let Ok(event) = ProtoEvent::try_from(buf) else {
+                unknown.borrow_mut().push(buf[..len].to_vec());
                 continue;
             };
             events.borrow_mut().push(event);
@@ -1078,6 +1109,15 @@ pub(crate) mod tests {
             authorized_keys: AuthorizedKeys,
             peer: SocketAddr,
         ) -> Self {
+            Self::with_clipboard(cert, authorized_keys, peer, Clipboard::unsupported())
+        }
+
+        pub(crate) fn with_clipboard(
+            cert: Certificate,
+            authorized_keys: AuthorizedKeys,
+            peer: SocketAddr,
+            clipboard: Clipboard,
+        ) -> Self {
             let client_manager = ClientManager::default();
             let handle = client_manager.add_client();
             client_manager.set_fix_ips(handle, vec![peer.ip()]);
@@ -1088,6 +1128,7 @@ pub(crate) mod tests {
                 client_manager.clone(),
                 authorized_keys.clone(),
                 refused_tx,
+                clipboard,
             );
             Self {
                 authorized_keys,
@@ -1103,7 +1144,7 @@ pub(crate) mod tests {
         }
 
         /// keep sending until the peer got the event, like moving the mouse would
-        async fn send_until_received(&self, event: ProtoEvent, peer: &Peer) {
+        pub(crate) async fn send_until_received(&self, event: ProtoEvent, peer: &Peer) {
             until(async || {
                 let _ = self.send(event).await;
                 peer.received(event)
