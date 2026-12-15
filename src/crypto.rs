@@ -1,11 +1,14 @@
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufWriter, Read, Write};
 use std::path::Path;
+use std::sync::{Arc, RwLock};
 use std::{fs::File, io::BufReader};
 
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
+use rustls::pki_types::CertificateDer;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use webrtc_dtls::crypto::Certificate;
@@ -32,6 +35,44 @@ pub fn generate_fingerprint(cert: &[u8]) -> String {
 pub fn certificate_fingerprint(cert: &Certificate) -> String {
     let certificate = cert.certificate.first().expect("certificate missing");
     generate_fingerprint(certificate)
+}
+
+/// Certificate fingerprints of the peers we trust, mapped to a description.
+/// Incoming and outgoing connections share one instance, so a change applies to both.
+pub(crate) type AuthorizedKeys = Arc<RwLock<HashMap<String, String>>>;
+
+pub(crate) type VerifyPeerCertificateFn = Arc<
+    dyn (Fn(&[Vec<u8>], &[CertificateDer<'static>]) -> Result<(), webrtc_dtls::Error>)
+        + Send
+        + Sync,
+>;
+
+/// A poisoned lock counts as "not authorized".
+pub(crate) fn is_authorized(authorized_keys: &AuthorizedKeys, fingerprint: &str) -> bool {
+    authorized_keys
+        .read()
+        .is_ok_and(|keys| keys.contains_key(fingerprint))
+}
+
+/// DTLS handshake callback that only accepts peers with an authorized certificate.
+/// `on_rejected` receives the fingerprint of a certificate that is not authorized.
+///
+/// Certificates are self-signed, so there is no chain to check. webrtc-dtls verifies
+/// that the peer holds the private key of the first certificate before this runs.
+pub(crate) fn peer_verifier(
+    authorized_keys: AuthorizedKeys,
+    on_rejected: impl Fn(String) + Send + Sync + 'static,
+) -> VerifyPeerCertificateFn {
+    Arc::new(move |certs, _chains| {
+        let cert = certs.first().ok_or(webrtc_dtls::Error::ErrNoCertificates)?;
+        let fingerprint = generate_fingerprint(cert);
+        if is_authorized(&authorized_keys, &fingerprint) {
+            Ok(())
+        } else {
+            on_rejected(fingerprint);
+            Err(webrtc_dtls::Error::ErrVerifyDataMismatch)
+        }
+    })
 }
 
 /// load certificate from file

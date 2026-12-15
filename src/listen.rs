@@ -1,12 +1,11 @@
 use futures::{Stream, StreamExt};
 use lan_mouse_proto::{MAX_EVENT_SIZE, ProtoEvent};
 use local_channel::mpsc::{Receiver, Sender, channel};
-use rustls::pki_types::CertificateDer;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::VecDeque,
     net::SocketAddr,
     rc::Rc,
-    sync::{Arc, Mutex, RwLock},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use thiserror::Error;
@@ -22,7 +21,7 @@ use webrtc_dtls::{
 };
 use webrtc_util::{Conn, Error, conn::Listener};
 
-use crate::crypto;
+use crate::crypto::{self, AuthorizedKeys};
 
 #[derive(Error, Debug)]
 pub enum ListenerCreationError {
@@ -57,56 +56,40 @@ pub(crate) struct LanMouseListener {
     port_changed: Receiver<Result<u16, ListenerCreationError>>,
 }
 
-type VerifyPeerCertificateFn = Arc<
-    dyn (Fn(&[Vec<u8>], &[CertificateDer<'static>]) -> Result<(), webrtc_dtls::Error>)
-        + Send
-        + Sync,
->;
+/// DTLS configuration for incoming connections: clients must present an authorized certificate
+pub(crate) fn server_config(
+    cert: Certificate,
+    authorized_keys: AuthorizedKeys,
+    on_rejected: impl Fn(String) + Send + Sync + 'static,
+) -> Config {
+    Config {
+        certificates: vec![cert],
+        extended_master_secret: ExtendedMasterSecretType::Require,
+        client_auth: RequireAnyClientCert,
+        verify_peer_certificate: Some(crypto::peer_verifier(authorized_keys, on_rejected)),
+        ..Default::default()
+    }
+}
 
 impl LanMouseListener {
     pub(crate) async fn new(
         port: u16,
         cert: Certificate,
-        authorized_keys: Arc<RwLock<HashMap<String, String>>>,
+        authorized_keys: AuthorizedKeys,
     ) -> Result<Self, ListenerCreationError> {
         let (listen_tx, listen_rx) = channel();
         let (request_port_change, mut request_port_change_rx) = channel();
         let (port_changed_tx, port_changed) = channel();
         let connection_attempts: Arc<Mutex<VecDeque<String>>> = Default::default();
 
-        let authorized = authorized_keys.clone();
-        let verify_peer_certificate: Option<VerifyPeerCertificateFn> = {
+        let cfg = {
             let connection_attempts = connection_attempts.clone();
-            Some(Arc::new(
-                move |certs: &[Vec<u8>], _chains: &[CertificateDer<'static>]| {
-                    assert!(certs.len() == 1);
-                    let fingerprints = certs
-                        .iter()
-                        .map(|c| crypto::generate_fingerprint(c))
-                        .collect::<Vec<_>>();
-                    if authorized
-                        .read()
-                        .expect("lock")
-                        .contains_key(&fingerprints[0])
-                    {
-                        Ok(())
-                    } else {
-                        let fingerprint = fingerprints.into_iter().next().expect("fingerprint");
-                        connection_attempts
-                            .lock()
-                            .expect("lock")
-                            .push_back(fingerprint);
-                        Err(webrtc_dtls::Error::ErrVerifyDataMismatch)
-                    }
-                },
-            ))
-        };
-        let cfg = Config {
-            certificates: vec![cert.clone()],
-            extended_master_secret: ExtendedMasterSecretType::Require,
-            client_auth: RequireAnyClientCert,
-            verify_peer_certificate,
-            ..Default::default()
+            server_config(cert, authorized_keys, move |fingerprint| {
+                connection_attempts
+                    .lock()
+                    .expect("lock")
+                    .push_back(fingerprint);
+            })
         };
 
         let listen_addr = SocketAddr::new("0.0.0.0".parse().expect("invalid ip"), port);
