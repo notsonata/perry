@@ -24,6 +24,10 @@ mod macos;
 #[cfg(layer_shell)]
 mod layer_shell;
 
+/// event queue for the Windows hook thread (platform neutral so it is unit tested everywhere)
+#[cfg(any(windows, test))]
+mod coalesce;
+
 #[cfg(windows)]
 mod windows;
 

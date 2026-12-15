@@ -8,6 +8,9 @@ use input_event::{Event, KeyboardEvent};
 
 pub use self::error::{EmulationCreationError, EmulationError, InputEmulationError};
 
+#[cfg(any(windows, test))]
+mod held_input;
+
 #[cfg(windows)]
 mod windows;
 
