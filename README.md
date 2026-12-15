@@ -17,10 +17,12 @@ Perry is a fork of [Lan Mouse](https://github.com/feschber/lan-mouse), the open-
 | Menu bar app (macOS) and notification-area app (Windows) with a simple dropdown: status, peers, pairing, open config and logs, quit | In progress |
 | macOS app bundle with stable code signing, permission prompts, launch at login | In progress |
 | Windows packaging and launch at login | Planned |
-| Per-peer modifier remapping, e.g. Mac Cmd → Windows Ctrl | Planned |
-| Per-peer scroll inversion, vertical and horizontal separately | Planned |
+| Per-peer modifier remapping, e.g. Mac Cmd → Windows Ctrl | Works |
+| Per-peer scroll direction and speed, and pointer speed | Works |
+| Input over Wi-Fi that survives packet loss, and touchpad scrolling on Windows 11 24H2 or later | Being tested |
+| Input on Windows UAC prompts (optional helper) | Works |
 | Mac trackpad gestures as Windows shortcuts: back/forward, Task View, switching desktops, zoom | Planned, after a feasibility spike |
-| Text clipboard sync in both directions | Planned |
+| Text clipboard sync in both directions | Being tested |
 
 Settings live in a `config.toml` on each machine. Mappings are configured on the machine that receives the input, per sending peer, so each direction can behave differently.
 

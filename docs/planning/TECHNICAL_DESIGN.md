@@ -31,7 +31,8 @@ NEW clipboard (both OSes) ◀──────────Clipboard────
 | `gesture-capture` | new crate | macOS touch source feeding the recognizer; only active while capture is sending to a peer |
 | `gesture-actions` | new crate | Receiver side: maps `GestureEvent` → configured action and runs it via OS input APIs (Windows first) |
 | `input-emulation` (`transform.rs`) | new module | Receiver side: per-peer modifier remap and scroll inversion, applied before emulation |
-| `clipboard` | new crate | Watch the local clipboard, send on change, apply incoming, suppress loops |
+| `clipboard-sync` | new crate | Watch the local clipboard, send on change, apply incoming, suppress loops. Uses its own messages on the input connection, see [ADR 0004](../decisions/0004-clipboard-text.md) |
+| `input-stream` | new crate | Numbered, confirmed input over the lossy connection, see [ADR 0003](../decisions/0003-reliable-input-stream.md) |
 | `perry-tray` | new crate, bin `perry` | Menu bar / notification-area app: spawns or attaches to `lan-mouse daemon`, drives it over `lan-mouse-ipc`, handles pairing dialogs, logs, launch at login. See [ADR 0001](../decisions/0001-app-shell.md) |
 | `tools/gesture-recorder` | new bin (dev only) | Records touch-frame traces to JSON for test fixtures |
 | `tools/gesture-probe` | new bin (dev only, Phase 0) | Spike S1/S2 probe: logs event-tap and MultitouchSupport output; may grow into `gesture-recorder` |
@@ -51,7 +52,7 @@ enum ClipboardEvent {
 }
 ```
 
-Note: upstream's `input_event::Event` is `Copy` (`Pointer` | `Keyboard`). A `String`-carrying clipboard event breaks that, and a payload up to the 1 MB cap will not fit one DTLS datagram. Decide in Phase 3 whether clipboard is chunked over the existing DTLS connection (with reassembly and loss handling) or gets its own reliable channel. Upstream's open PR [#555](https://github.com/feschber/lan-mouse/pull/555) takes the second route (TLS over TCP, mutual fingerprint auth), and the maintainer accepts a separate TCP channel ([#508](https://github.com/feschber/lan-mouse/issues/508)); see [../reference/UPSTREAM_SURVEY.md](../reference/UPSTREAM_SURVEY.md).
+The `ClipboardEvent` sketched above was not used: clipboard text has its own messages next to the input ([ADR 0004](../decisions/0004-clipboard-text.md)).
 
 ### Key design rules
 

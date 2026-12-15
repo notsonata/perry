@@ -260,6 +260,13 @@ Names are `ctrl`, `shift`, `alt` and `meta` (Cmd or the Windows key); each cover
 
 **Tuning trackpad scrolling on Windows:** at `scroll_speed = 1.0` a Mac trackpad scrolls a Chromium browser on the PC as far as on the Mac. Other apps turn the same wheel amount into different distances, so pick the value that suits the apps you use most: change it, save, scroll, repeat. If a browser also feels slow to react, its own smooth scrolling is animating every small step; in Chromium browsers it can be turned off under `chrome://flags/#smooth-scrolling`.
 
+## Clipboard
+
+Text copied on one machine can be pasted on the other, in both directions, as long as the machines are connected and have approved each other. Images, files and texts over 1 MB are not shared, nor is what password managers mark as private. Design: [ADR 0004](../decisions/0004-clipboard-text.md).
+
+- **Switch:** "Share clipboard text" in Perry's menu, or `clipboard = false` at the top of `config.toml`. It is on by default, and switching it off on one machine stops both directions there.
+- **macOS permission:** macOS asks before Perry may read what other apps copied, possibly at every copy. Choose "Always Allow" for Perry under System Settings → Privacy & Security → Paste from Other Apps. If access is denied, text from the other machine still arrives, and the menu offers a way to the setting.
+
 ## Input helper for UAC prompts (Windows)
 
 Windows refuses input from normal apps on UAC prompts and in administrator windows. `perry-input-helper` is a small service that injects the mouse and key events Windows refused from Perry, and nothing else. It is optional; without it Perry works as before. Design and limits: [ADR 0002](../decisions/0002-windows-input-helper.md).

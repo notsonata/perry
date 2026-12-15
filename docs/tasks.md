@@ -148,8 +148,12 @@ Reported 2026-12-15. Recorded on both machines and compared event by event; numb
 
 Asked for 2026-12-15. Design: [ADR 0004](decisions/0004-clipboard-text.md).
 
-- **Files**: clipboard-sync/, src/{connect,listen,emulation,service,config}.rs, perry-tray/
-- **Status**: Active (being built)
+To check on the machines: copy and paste in both directions, also several lines (line breaks in Notepad) and a long text while typing; a password from a password manager does not arrive; the question of macOS names Perry, comes at most once per copy, and "Always Allow" stops it; with access denied the menu offers the setting and its link opens the right pane; switching off and on. On Windows check the writing first: `clipboard-win` opens the clipboard without a window, which Microsoft documents as a possible failure.
+
+Known and accepted: switching sharing off and on again within a moment can be missed while macOS shows its question; switching the receiving side off and on during a transfer loses that text.
+
+- **Files**: clipboard-sync/, src/clipboard.rs, src/{connect,listen,emulation,service,config}.rs, perry-tray/
+- **Status**: Active (built and reviewed on 2026-12-15, to be tested on both machines)
 
 ### [P1] Input stops while a UAC prompt is on the PC's screen
 
