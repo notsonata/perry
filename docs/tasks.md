@@ -135,21 +135,21 @@ Confirmed 2026-12-15 with Perry's own build on both machines (PC above the Mac):
 - **Context**: Baseline before any fork changes.
 - **Status**: Done (two-way control works; remaining PC checks are in the handoff list)
 
-### [P1] Input feels laggy on the PC
+### [P1] Dropped letters, bad pointer feel, sluggish scrolling (Mac controls PC)
 
-Reported 2026-12-15 (trackpad, scrolling, some keys; Mac controls PC). Measured from the Mac:
+Reported 2026-12-15. Recorded on both machines and compared event by event; numbers, causes and the design are in [ADR 0003](decisions/0003-reliable-input-stream.md). In short: the Mac's Wi-Fi loses 1 to 4% of the events and every loss was final; Windows scaled movement to 62.5%; apps trail 100 ms behind wheel events.
 
-- Capture is fine: about 65 pointer events/s while on the PC against 60/s locally, so the 50 ms local event suppression in `configure_cf_settings` does not drop movement.
-- The PC is on Ethernet. Pinging the router and the PC at the same moment (6 x 500, every 20 ms) gives the same numbers for both: median 3 ms, p95 17-23 ms, p99 27-34 ms, max 34-48 ms. Of 210 replies over 15 ms, 163 were slow on both at once. So the delay is the Mac's own Wi-Fi: 2.4 GHz, 20 MHz, strong signal (-44 dBm). Worse bursts (up to 196 ms) were seen earlier the same evening.
-- Voice priority (DSCP EF, `-k VO`) made no difference in an interleaved test, so it is not worth adding.
+- **Files**: input-stream/, src/{connect,capture,listen,emulation}.rs, input-emulation/
+- **Context**: Daily usability. Replaces the earlier entry about lag, which had blamed the network delay alone.
+- **To check on the PC**: typing over Wi-Fi loses nothing; pointer distance matches the Mac's; scrolling in a browser, Explorer and an old-style program; the first scroll after a start; scrolling in an admin window that came to the front without moving the pointer; no scrolling goes on by itself after an error.
+- **Status**: Active (built and reviewed on 2026-12-15, to be tested on both machines)
 
-An earlier version of this entry blamed the PC's link. That came from pinging the router and the PC one after the other.
+### [P1] Clipboard text in both directions
 
-Next: the Mac on 5 GHz or a cable, then measure again. If it still lags, look at the PC's side: time from receive to `SendInput`, small trackpad scroll steps (below one wheel notch), and Windows pointer acceleration on top of the Mac's.
+Asked for 2026-12-15. Design: [ADR 0004](decisions/0004-clipboard-text.md).
 
-- **Files**: none yet
-- **Context**: Daily usability.
-- **Status**: Active (waiting on the network change)
+- **Files**: clipboard-sync/, src/{connect,listen,emulation,service,config}.rs, perry-tray/
+- **Status**: Active (being built)
 
 ### [P1] Input stops while a UAC prompt is on the PC's screen
 
@@ -159,7 +159,7 @@ The menu item "Allow input on UAC prompts" (installs and removes the helper afte
 
 Also check on the PC that `dumpbin /loadconfig` on the built helper shows the dependent load flag `0800`.
 
-Reviewed 2026-12-15 by Codex and, for security, Fable. Fixed: the agent could not have started (handles cannot be inherited across sessions), `install` now waits for the agent, low-integrity programs could block the pipe, and the stated risk was too narrow. For A3: check the rights of an existing `C:\Program Files\Perry`, and consider access control on port 5252.
+Reviewed 2026-12-15 by Codex and, for security, Fable. Fixed: the agent could not have started (handles cannot be inherited across sessions), `install` now waits for the agent, low-integrity programs could block the pipe, and the stated risk was too narrow. For A3: install Perry under Program Files rather than `%LOCALAPPDATA%\Programs\Perry`, because the menu item runs the helper next to `perry.exe` as administrator and any program of the user could swap it there; check the rights of an existing `C:\Program Files\Perry`; and consider access control on port 5252.
 
 - **Files**: perry-input-helper/, input-emulation/src/windows.rs
 - **Context**: UAC prompts have to be answered with the PC's own mouse until then.
