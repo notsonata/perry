@@ -30,8 +30,12 @@ struct Machine {
     exchange: Exchange,
     authorized: Rc<RefCell<HashSet<String>>>,
     clipboard: String,
+    /// the clipboard holds what was written here, not something copied since
+    is_written: bool,
     /// texts that came from peers
     written: Vec<String>,
+    /// how often a peer's clearing emptied the clipboard
+    cleared: usize,
     /// datagrams sent, without announcements
     sent: usize,
 }
@@ -44,7 +48,9 @@ impl Machine {
             exchange: Exchange::new(true, move |peer| keys.borrow().contains(peer)),
             authorized,
             clipboard: String::new(),
+            is_written: false,
             written: vec![],
+            cleared: 0,
             sent: 0,
         }
     }
@@ -55,6 +61,9 @@ struct Link {
     ends: [(usize, ConnectionId); 2],
     /// the second end does not understand clipboard messages
     old: bool,
+    /// The second end announces what the previous build did: texts, but no clearings. It
+    /// would drop them.
+    previous: bool,
     up: bool,
 }
 
@@ -101,8 +110,13 @@ impl Network {
             (here, machine.exchange.opened(Self::name(there)))
         };
         let ends = [end(a, b), end(b, a)];
-        let (old, up) = (false, true);
-        self.links.push(Link { ends, old, up });
+        let (old, previous, up) = (false, false, true);
+        self.links.push(Link {
+            ends,
+            old,
+            previous,
+            up,
+        });
         self.links.len() - 1
     }
 
@@ -152,10 +166,14 @@ impl Network {
                 let links = self.links.iter().filter(|l| l.up).flat_map(|l| {
                     let ends = l.ends.iter().enumerate();
                     ends.filter(|(i, end)| end.0 == machine && !(l.old && *i == 1))
-                        .map(|(_, end)| end.1)
+                        .map(|(i, end)| (end.1, l.previous && i == 1))
                 });
-                for id in links.collect::<Vec<_>>() {
-                    self.send(machine, id, announcement.to_vec());
+                for (id, previous) in links.collect::<Vec<_>>() {
+                    let mut announcement = announcement.to_vec();
+                    if previous {
+                        announcement[2] &= 1;
+                    }
+                    self.send(machine, id, announcement);
                 }
             }
             let due = self.machines[machine].exchange.due(self.now, self.wall);
@@ -180,10 +198,20 @@ impl Network {
             match outcome {
                 Outcome::Write(text) => {
                     machine.clipboard = text.to_string();
+                    machine.is_written = true;
                     machine.written.push(text.to_string());
                     // the clipboard's change may be noticed
                     machine.exchange.copied(self.wall);
                     machine.exchange.read(Some(&text), self.wall);
+                }
+                Outcome::Clear(text) => {
+                    // The watcher only empties what it wrote and nobody copied since, even the
+                    // same text, which the exchange cannot tell from what was written. It
+                    // reports nothing.
+                    if machine.is_written && machine.clipboard == *text {
+                        machine.clipboard.clear();
+                        machine.cleared += 1;
+                    }
                 }
                 Outcome::Nothing => {}
                 Outcome::NotOurs => panic!("not recognized"),
@@ -203,8 +231,27 @@ impl Network {
     fn copy(&mut self, machine: usize, text: &str) {
         let machine = &mut self.machines[machine];
         machine.clipboard = text.to_owned();
+        machine.is_written = false;
         machine.exchange.copied(self.wall);
         machine.exchange.read(Some(text), self.wall);
+    }
+
+    /// the clipboard becomes empty
+    fn empty(&mut self, machine: usize) {
+        let machine = &mut self.machines[machine];
+        machine.clipboard.clear();
+        machine.is_written = false;
+        machine.exchange.copied(self.wall);
+        machine.exchange.emptied(self.wall);
+    }
+
+    /// something that is no text is copied
+    fn copy_image(&mut self, machine: usize) {
+        let machine = &mut self.machines[machine];
+        machine.clipboard = "image".to_owned();
+        machine.is_written = false;
+        machine.exchange.copied(self.wall);
+        machine.exchange.read(None, self.wall);
     }
 
     fn written(&self, machine: usize) -> &[String] {
@@ -543,4 +590,205 @@ fn garbage_is_harmless() {
     late.copy(0, "x");
     late.copy(0, "y");
     late.run(5 * SECOND);
+}
+
+#[test]
+fn an_emptied_clipboard_empties_the_peer_that_holds_the_text() {
+    for seed in 0..20 {
+        let mut network = pair(30, seed);
+        for from in [0, 1] {
+            let (to, text) = (1 - from, format!("secret {from}"));
+            network.copy(from, &text);
+            network.run(10 * SECOND);
+            assert_eq!(network.machines[to].clipboard, text, "seed {seed}");
+            network.empty(from);
+            network.run(20 * SECOND);
+            assert_eq!(network.machines[to].clipboard, "", "seed {seed}");
+            assert_eq!(network.machines[to].cleared, 1);
+        }
+        // nothing was sent back, and the next text is news again
+        assert_eq!(network.written(0).len() + network.written(1).len(), 2);
+        network.copy(0, "secret 0");
+        network.run(10 * SECOND);
+        assert_eq!(network.machines[1].clipboard, "secret 0");
+    }
+}
+
+#[test]
+fn what_is_not_empty_does_not_empty_anything() {
+    let mut network = pair(0, 1);
+    network.copy(0, "secret");
+    network.run(SECOND);
+    // an image, a text that is too long or private: the peer keeps the text
+    network.copy_image(0);
+    network.empty(0);
+    network.run(5 * SECOND);
+    assert_eq!(network.machines[1].clipboard, "secret");
+
+    network.copy(0, "secret");
+    network.run(SECOND);
+    let wall = network.wall;
+    network.machines[0].exchange.copied(wall);
+    network.machines[0].exchange.read(None, wall);
+    network.run(5 * SECOND);
+    assert_eq!(network.machines[1].clipboard, "secret");
+    assert_eq!(network.machines[1].cleared, 0);
+}
+
+#[test]
+fn what_the_user_copied_on_the_peer_is_never_emptied() {
+    // another text, the same text, and a copy that was not read yet
+    for copy in [Some("mine"), Some("secret"), None] {
+        let mut network = pair(0, 1);
+        network.copy(0, "secret");
+        network.run(SECOND);
+        network.empty(0);
+        match copy {
+            Some(text) => network.copy(1, text),
+            None => {
+                let wall = network.wall;
+                network.machines[1].exchange.copied(wall);
+            }
+        }
+        network.run(5 * SECOND);
+        assert_eq!(network.machines[1].cleared, 0, "{copy:?}");
+        if let Some(text) = copy {
+            assert_eq!(network.machines[1].clipboard, text);
+        }
+    }
+    // a text that two peers have sent is neither's to empty
+    let mut network = Network::new(3, 0, 1);
+    network.connect(0, 1);
+    network.connect(2, 1);
+    network.run(2 * SECOND);
+    network.copy(0, "secret");
+    network.run(SECOND);
+    network.copy(2, "secret");
+    network.run(SECOND);
+    network.empty(0);
+    network.run(5 * SECOND);
+    assert_eq!(network.machines[1].cleared, 0);
+    assert_eq!(network.machines[1].clipboard, "secret");
+    network.empty(2);
+    network.run(5 * SECOND);
+    assert_eq!(network.machines[1].cleared, 0);
+    assert_eq!(network.machines[1].clipboard, "secret");
+}
+
+#[test]
+fn a_received_text_that_is_emptied_here_is_not_reported_to_the_sender() {
+    let mut network = pair(0, 1);
+    network.copy(0, "secret");
+    network.run(SECOND);
+    let sent = network.machines[1].sent;
+    network.empty(1);
+    network.run(5 * SECOND);
+    assert_eq!(network.machines[1].sent, sent);
+    assert_eq!(network.machines[0].clipboard, "secret");
+    // and a clearing finds nothing to empty
+    network.empty(0);
+    network.run(5 * SECOND);
+    assert_eq!(network.machines[1].cleared, 0);
+    assert!(network.written(0).is_empty());
+}
+
+#[test]
+fn a_peer_that_was_away_is_emptied_when_it_returns_if_that_still_applies() {
+    let mut network = Network::new(2, 10, 5);
+    let link = network.connect(0, 1);
+    network.run(2 * SECOND);
+    network.copy(0, "secret");
+    network.run(10 * SECOND);
+    network.close(link);
+    network.empty(0);
+    network.run(5 * SECOND);
+    assert_eq!(network.machines[1].clipboard, "secret");
+    network.connect(1, 0);
+    network.run(20 * SECOND);
+    assert_eq!(network.machines[1].clipboard, "");
+
+    // something else was copied meanwhile: a text replaces it, an image does not
+    for text in [Some("newer"), None] {
+        let mut network = Network::new(2, 0, 1);
+        let link = network.connect(0, 1);
+        network.run(2 * SECOND);
+        network.copy(0, "secret");
+        network.run(SECOND);
+        network.close(link);
+        network.empty(0);
+        match text {
+            Some(text) => network.copy(0, text),
+            None => network.copy_image(0),
+        }
+        network.run(SECOND);
+        network.connect(0, 1);
+        network.run(5 * SECOND);
+        assert_eq!(network.machines[1].cleared, usize::from(text.is_none()));
+        assert_eq!(network.machines[1].clipboard == "newer", text.is_some());
+    }
+}
+
+#[test]
+fn only_the_peers_that_hold_the_text_are_asked() {
+    let mut network = Network::new(3, 0, 1);
+    network.connect(0, 1);
+    network.run(2 * SECOND);
+    network.copy(0, "secret");
+    network.run(SECOND);
+    network.empty(0);
+    network.connect(0, 2);
+    network.run(5 * SECOND);
+    assert_eq!(network.machines[1].cleared, 1);
+    assert_eq!(network.machines[2].cleared, 0);
+    assert!(network.written(2).is_empty());
+}
+
+#[test]
+fn a_peer_that_cannot_clear_gets_no_clearing() {
+    let mut network = Network::new(2, 0, 1);
+    let link = network.connect(0, 1);
+    network.links[link].previous = true;
+    network.run(2 * SECOND);
+    network.copy(0, "secret");
+    network.run(SECOND);
+    assert_eq!(network.machines[1].clipboard, "secret");
+    let sent = network.machines[0].sent;
+    network.empty(0);
+    network.run(30 * SECOND);
+    assert_eq!(network.machines[0].sent, sent);
+    assert_eq!(network.machines[1].clipboard, "secret");
+}
+
+#[test]
+fn switching_off_and_the_approval_end_a_clearing() {
+    let mut network = Network::new(2, 0, 1);
+    let link = network.connect(0, 1);
+    network.run(2 * SECOND);
+    network.copy(0, "secret");
+    network.run(SECOND);
+    network.close(link);
+    network.empty(0);
+    let wall = network.wall;
+    network.machines[0].exchange.set_enabled(false, wall);
+    network.machines[0].exchange.set_enabled(true, wall);
+    network.connect(0, 1);
+    network.run(5 * SECOND);
+    assert_eq!(network.machines[1].cleared, 0);
+
+    let mut network = Network::new(2, 0, 1);
+    let link = network.connect(0, 1);
+    network.run(2 * SECOND);
+    network.copy(0, "secret");
+    network.run(SECOND);
+    network.close(link);
+    network.empty(0);
+    network.machines[0].authorized.borrow_mut().clear();
+    network.run(SECOND);
+    network.machines[0]
+        .authorized
+        .borrow_mut()
+        .insert(Network::name(1));
+    network.connect(0, 1);
+    network.run(5 * SECOND);
+    assert_eq!(network.machines[1].cleared, 0);
 }

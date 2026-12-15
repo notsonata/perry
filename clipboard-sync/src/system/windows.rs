@@ -1,5 +1,5 @@
 use super::{Access, MAX_UNITS, ReadText, SystemClipboard, WriteError};
-use crate::text::with_crlf;
+use crate::text::{normalize, with_crlf};
 use clipboard_win::{Clipboard, formats::CF_UNICODETEXT, raw};
 
 /// attempts to open the clipboard, 5 ms apart; the caller tries again later
@@ -35,8 +35,11 @@ impl SystemClipboard for General {
         if is_private() {
             return ReadText::Private;
         }
+        if raw::count_formats() == Some(0) {
+            return ReadText::Empty;
+        }
         if !raw::is_format_avail(CF_UNICODETEXT) {
-            return ReadText::Nothing;
+            return ReadText::Other;
         }
         match raw::size(CF_UNICODETEXT) {
             Some(size) if size.get() / size_of::<u16>() > MAX_UNITS + 1 => {
@@ -47,7 +50,11 @@ impl SystemClipboard for General {
         }
         let mut text = vec![];
         match raw::get_string(&mut text) {
-            Ok(_) => String::from_utf8(text).map_or(ReadText::Refused, ReadText::Text),
+            Ok(_) => match String::from_utf8(text) {
+                Ok(text) if text.is_empty() => ReadText::Empty,
+                Ok(text) => ReadText::Text(text),
+                Err(_) => ReadText::Refused,
+            },
             Err(_) => ReadText::Refused,
         }
     }
@@ -66,6 +73,27 @@ impl SystemClipboard for General {
             }
         }
         Ok(())
+    }
+
+    fn clear_text(&mut self, text: &str, _: i64) -> Result<bool, WriteError> {
+        // Open, so that nothing can be swapped in between the check and `empty`. The mark
+        // tells what was written here from the same text that the user copied; a program
+        // that replaces the content removes it. The change count is no use: Windows may
+        // count a change for the text we wrote after the fact.
+        let _open = Clipboard::new_attempts(ATTEMPTS).map_err(|_| WriteError::Busy)?;
+        let written_here = raw::register_format(WRITTEN_HERE)
+            .is_some_and(|format| raw::is_format_avail(format.get()));
+        if !written_here || !raw::is_format_avail(CF_UNICODETEXT) {
+            return Ok(false);
+        }
+        let mut current = vec![];
+        let is_same = raw::get_string(&mut current).is_ok()
+            && String::from_utf8(current).is_ok_and(|current| normalize(&current) == text);
+        if !is_same {
+            return Ok(false);
+        }
+        raw::empty().map_err(|_| WriteError::Failed)?;
+        Ok(true)
     }
 }
 

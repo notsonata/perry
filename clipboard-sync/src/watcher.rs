@@ -28,10 +28,17 @@ pub enum Event {
         text: Option<String>,
         at: SystemTime,
     },
+    /// there is nothing in the clipboard: no content at all, or an empty text
+    Emptied { at: SystemTime },
     /// it was only a text written by [`Watcher::write`] that showed up as a change
     NotCopied,
     /// whether reading is allowed; first reported when watching begins
     Access(Access),
+}
+
+enum Request {
+    Write(Arc<str>),
+    Clear(Arc<str>),
 }
 
 #[derive(Default)]
@@ -39,7 +46,7 @@ struct Requests {
     enabled: bool,
     wanted: bool,
     /// only the latest is of interest
-    write: Option<Arc<str>>,
+    request: Option<Request>,
     closed: bool,
     /// something above is new
     changed: bool,
@@ -91,7 +98,13 @@ impl Watcher {
 
     /// Put a text into the clipboard, unless something else has been copied meanwhile.
     pub fn write(&self, text: Arc<str>) {
-        self.request(|r| r.write = Some(text));
+        self.request(|r| r.request = Some(Request::Write(text)));
+    }
+
+    /// Empty the clipboard if it still holds `text` as written by [`Self::write`], and
+    /// nothing has been copied since.
+    pub fn clear(&self, text: Arc<str>) {
+        self.request(|r| r.request = Some(Request::Clear(text)));
     }
 }
 
@@ -109,11 +122,11 @@ fn run<S: SystemClipboard>(
     let mut guard = lock(requests);
     while !guard.closed {
         guard.changed = false;
-        let (enabled, wanted, write) = (guard.enabled, guard.wanted, guard.write.take());
+        let (enabled, wanted, request) = (guard.enabled, guard.wanted, guard.request.take());
         // never held while the clipboard is used
         drop(guard);
         let pause = match enabled {
-            true => Some(monitor.step(wanted, write, Instant::now(), SystemTime::now(), &report)),
+            true => Some(monitor.step(wanted, request, Instant::now(), SystemTime::now(), &report)),
             false => {
                 monitor.stop();
                 None
@@ -146,6 +159,11 @@ struct Writing {
     attempts: u32,
 }
 
+struct Clearing {
+    text: Arc<str>,
+    attempts: u32,
+}
+
 /// what the thread does, one step at a time
 struct Monitor<S> {
     system: S,
@@ -153,9 +171,12 @@ struct Monitor<S> {
     count: Option<i64>,
     unread: Option<Unread>,
     write: Option<Writing>,
+    clear: Option<Clearing>,
     /// The text written last, as long as nothing else was read. Windows may count a
     /// change after the fact, when it adds formats derived from the text.
     written: Option<Arc<str>>,
+    /// the change counter right after that write
+    written_count: i64,
     access: Option<(Access, Instant)>,
 }
 
@@ -166,7 +187,9 @@ impl<S: SystemClipboard> Monitor<S> {
             count: None,
             unread: None,
             write: None,
+            clear: None,
             written: None,
+            written_count: 0,
             access: None,
         }
     }
@@ -176,6 +199,7 @@ impl<S: SystemClipboard> Monitor<S> {
         self.count = None;
         self.unread = None;
         self.write = None;
+        self.clear = None;
         self.written = None;
         self.access = None;
     }
@@ -184,7 +208,7 @@ impl<S: SystemClipboard> Monitor<S> {
     fn step(
         &mut self,
         wanted: bool,
-        write: Option<Arc<str>>,
+        request: Option<Request>,
         now: Instant,
         wall: SystemTime,
         report: &impl Fn(Event),
@@ -195,24 +219,38 @@ impl<S: SystemClipboard> Monitor<S> {
         {
             self.check_access(now, report);
         }
-        if let Some(text) = write {
-            self.write = Some(Writing { text, attempts: 0 });
+        // each replaces what the other would do
+        match request {
+            Some(Request::Write(text)) => {
+                self.clear = None;
+                self.write = Some(Writing { text, attempts: 0 });
+            }
+            Some(Request::Clear(text)) => {
+                self.write = None;
+                self.clear = Some(Clearing { text, attempts: 0 });
+            }
+            None => {}
         }
 
         let count = self.system.change_count();
         let before = self.count.replace(count);
         if before.is_some_and(|before| before != count) {
-            let is_echo = self.write.is_some() && self.is_written_text();
+            let pending = self.write.is_some() || self.clear.is_some();
+            let is_echo = pending && self.is_written_text();
             if is_echo {
                 self.unread = None;
             } else {
                 // the user was faster than the text from the peer
                 self.write = None;
+                self.clear = None;
                 self.changed(now, wall, report);
             }
         }
         if self.write.is_some() {
             return self.write_text();
+        }
+        if self.clear.is_some() {
+            return self.clear_text();
         }
         match &self.unread {
             Some(unread) if wanted && !self.is_denied() => {
@@ -267,7 +305,8 @@ impl<S: SystemClipboard> Monitor<S> {
                 self.written = Some(writing.text.clone());
                 // known to have been older than the text
                 self.unread = None;
-                self.count = Some(self.system.change_count());
+                self.written_count = self.system.change_count();
+                self.count = Some(self.written_count);
             }
             Err(WriteError::Busy) if writing.attempts < BUSY_ATTEMPTS => {
                 writing.attempts += 1;
@@ -279,6 +318,41 @@ impl<S: SystemClipboard> Monitor<S> {
             Err(WriteError::Failed) => log::warn!("cannot write to the clipboard"),
         }
         self.write = None;
+        POLL
+    }
+
+    fn clear_text(&mut self) -> Duration {
+        let Some(clearing) = &mut self.clear else {
+            return POLL;
+        };
+        let result = match &self.written {
+            Some(written) if *written == clearing.text => {
+                self.system.clear_text(written, self.written_count)
+            }
+            // not written here, or not any more
+            _ => Ok(false),
+        };
+        match result {
+            Ok(cleared) => {
+                if cleared {
+                    log::debug!("emptied the clipboard");
+                    self.written = None;
+                    self.unread = None;
+                    self.count = Some(self.system.change_count());
+                } else {
+                    log::debug!("not emptying the clipboard: it holds something else");
+                }
+            }
+            Err(WriteError::Busy) if clearing.attempts < BUSY_ATTEMPTS => {
+                clearing.attempts += 1;
+                return BUSY_PAUSE;
+            }
+            Err(WriteError::Busy) => {
+                log::warn!("cannot empty the clipboard: another program is using it")
+            }
+            Err(WriteError::Failed) => log::warn!("cannot empty the clipboard"),
+        }
+        self.clear = None;
         POLL
     }
 
@@ -304,7 +378,13 @@ impl<S: SystemClipboard> Monitor<S> {
                 return BUSY_PAUSE;
             }
             ReadText::Text(text) => Some(text),
-            ReadText::Nothing => None,
+            ReadText::Empty => {
+                self.unread = None;
+                self.written = None;
+                report(Event::Emptied { at });
+                return POLL;
+            }
+            ReadText::Other => None,
             ReadText::Private => {
                 log::debug!("not reading the clipboard: its content is marked as private");
                 None

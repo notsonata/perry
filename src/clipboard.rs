@@ -170,6 +170,7 @@ impl Clipboard {
         match event {
             Event::Copied { at } => exchange.copied(at),
             Event::Read { text, at } => exchange.read(text.as_deref(), at),
+            Event::Emptied { at } => exchange.emptied(at),
             Event::NotCopied => exchange.not_copied(),
             Event::Access(access) => {
                 log::info!("reading the clipboard: {access:?}");
@@ -209,6 +210,11 @@ impl ClipboardConnection {
                     watcher.write(text);
                 }
             }
+            Outcome::Clear(text) => {
+                if let Some(watcher) = &inner.watcher {
+                    watcher.clear(text);
+                }
+            }
         }
         inner.changed.notify_one();
         true
@@ -245,7 +251,10 @@ pub(crate) mod tests {
 
     /// in place of the clipboard of this computer, which tests must not touch
     #[derive(Clone, Default)]
-    pub(crate) struct Fake(Arc<Mutex<(i64, String, Option<Access>)>>);
+    pub(crate) struct Fake(Arc<Mutex<FakeState>>);
+
+    /// change count, text, access, and whether it is an image
+    type FakeState = (i64, String, Option<Access>, bool);
 
     impl Fake {
         fn copy(&self, text: &str) {
@@ -273,12 +282,26 @@ pub(crate) mod tests {
         }
 
         fn read_text(&mut self) -> ReadText {
-            ReadText::Text(self.text())
+            match self.text() {
+                // an image that was copied
+                _ if self.0.lock().unwrap().3 => ReadText::Other,
+                text if text.is_empty() => ReadText::Empty,
+                text => ReadText::Text(text),
+            }
         }
 
         fn write_text(&mut self, text: &str) -> Result<(), WriteError> {
             self.copy(text);
             Ok(())
+        }
+
+        fn clear_text(&mut self, text: &str, count: i64) -> Result<bool, WriteError> {
+            // as on macOS
+            if self.count() != count || self.text() != text {
+                return Ok(false);
+            }
+            self.copy("");
+            Ok(true)
         }
     }
 
@@ -331,6 +354,52 @@ pub(crate) mod tests {
             // neither comes back
             tokio::time::sleep(2 * NOTICED).await;
             assert_eq!((a.system.count(), b.system.count()), (2, 2));
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn an_emptied_clipboard_empties_the_other_one() {
+        local(async {
+            let (_local, _remote, a, b) = pair(30).await;
+            a.system.copy("secret");
+            until(async || b.system.text() == "secret").await;
+            a.system.copy("");
+            until(async || b.system.text().is_empty()).await;
+            b.system.copy("back");
+            until(async || a.system.text() == "back").await;
+            b.system.copy("");
+            until(async || a.system.text().is_empty()).await;
+
+            // neither comes back, and clearing is not copying
+            tokio::time::sleep(2 * NOTICED).await;
+            assert_eq!((a.system.count(), b.system.count()), (4, 4));
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn only_the_text_that_came_from_there_is_emptied() {
+        local(async {
+            let (_local, _remote, a, b) = pair(0).await;
+            // the user copies something on this side, another text or the same
+            for mine in ["mine", "secret"] {
+                a.system.copy("secret");
+                until(async || b.system.text() == "secret").await;
+                b.system.copy(mine);
+                tokio::time::sleep(NOTICED).await;
+                a.system.copy("");
+                tokio::time::sleep(2 * NOTICED).await;
+                assert_eq!(b.system.text(), mine);
+            }
+
+            // an image is not an empty clipboard: the text stays
+            a.system.copy("secret");
+            until(async || b.system.text() == "secret").await;
+            a.system.0.lock().unwrap().3 = true;
+            a.system.copy("");
+            tokio::time::sleep(2 * NOTICED).await;
+            assert_eq!(b.system.text(), "secret");
         })
         .await
     }

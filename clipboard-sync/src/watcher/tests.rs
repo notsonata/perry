@@ -7,6 +7,8 @@ struct State {
     count: i64,
     text: String,
     private: bool,
+    /// holds an image or the like
+    other: bool,
     access: Option<Access>,
     busy: bool,
     reads: u32,
@@ -43,6 +45,8 @@ impl SystemClipboard for Fake {
             (true, _) => ReadText::Busy,
             (_, true) => ReadText::Private,
             _ if state.access == Some(Access::Asks) => ReadText::Refused,
+            _ if state.other => ReadText::Other,
+            _ if state.text.is_empty() => ReadText::Empty,
             _ => ReadText::Text(state.text.clone()),
         }
     }
@@ -53,6 +57,20 @@ impl SystemClipboard for Fake {
         }
         self.copy(&text.replace('\n', "\r\n"));
         Ok(())
+    }
+
+    fn clear_text(&mut self, text: &str, count: i64) -> Result<bool, WriteError> {
+        let mut state = self.state();
+        if state.busy {
+            return Err(WriteError::Busy);
+        }
+        // as on macOS
+        if state.count != count || state.text.replace("\r\n", "\n") != text {
+            return Ok(false);
+        }
+        state.count += 1;
+        state.text.clear();
+        Ok(true)
     }
 }
 
@@ -83,18 +101,26 @@ impl Test {
     }
 
     fn step(&mut self, write: Option<&str>) {
+        self.request(write.map(|text| Request::Write(text.into())));
+    }
+
+    fn clear(&mut self, text: &str) {
+        self.request(Some(Request::Clear(text.into())));
+    }
+
+    fn request(&mut self, request: Option<Request>) {
         let report = |event| {
             self.events.borrow_mut().push(match event {
                 Event::Copied { .. } => "copied".to_owned(),
                 Event::Read { text, .. } => format!("read {text:?}"),
+                Event::Emptied { .. } => "emptied".to_owned(),
                 Event::NotCopied => "not copied".to_owned(),
                 Event::Access(access) => format!("{access:?}"),
             })
         };
-        let write = write.map(Arc::from);
         let pause = self
             .monitor
-            .step(self.wanted, write, self.now, self.wall, &report);
+            .step(self.wanted, request, self.now, self.wall, &report);
         self.now += pause;
         self.wall += pause;
     }
@@ -260,6 +286,97 @@ fn a_busy_clipboard_is_tried_again_but_not_forever() {
     assert_eq!(test.clipboard.state().text, "c");
 }
 
+#[test]
+fn an_empty_clipboard_is_told_from_one_with_something_else() {
+    let mut test = Test::new();
+    // a text that is empty, or nothing at all
+    test.clipboard.copy("");
+    test.run(WHILE);
+    assert_eq!(test.events(), ["copied", "emptied"]);
+    // what is not text, or not for others, is not empty
+    test.clipboard.copy("");
+    test.clipboard.state().other = true;
+    test.run(WHILE);
+    assert_eq!(test.events(), ["copied", "read None"]);
+    test.clipboard.copy("");
+    test.clipboard.state().private = true;
+    test.run(WHILE);
+    assert_eq!(test.events(), ["copied", "read None"]);
+    // and nothing is read when nobody wants it
+    test.clipboard.state().private = false;
+    test.clipboard.state().other = false;
+    test.wanted = false;
+    test.clipboard.copy("");
+    test.run(WHILE);
+    assert_eq!(test.events(), ["copied"]);
+    test.wanted = true;
+    test.run(WHILE);
+    assert_eq!(test.events(), ["emptied"]);
+}
+
+#[test]
+fn a_written_text_is_cleared_without_a_report() {
+    let mut test = Test::new();
+    test.step(Some("a\nb"));
+    test.clear("a\nb");
+    test.run(WHILE);
+    assert_eq!(test.clipboard.state().text, "");
+    assert!(test.events().is_empty());
+    assert_eq!(test.reads(), 0);
+    // not twice, and not what is there now
+    test.clipboard.copy("c");
+    test.run(WHILE);
+    test.events();
+    test.clear("a\nb");
+    test.run(WHILE);
+    assert_eq!(test.clipboard.state().text, "c");
+    assert!(test.events().is_empty());
+}
+
+#[test]
+fn something_copied_since_is_not_cleared() {
+    // another text, or the same one: it is the user's
+    for copied in ["other", "a"] {
+        let mut test = Test::new();
+        test.step(Some("a"));
+        test.run(WHILE);
+        test.clipboard.copy(copied);
+        test.clear("a");
+        test.run(WHILE);
+        assert_eq!(test.clipboard.state().text, copied);
+    }
+    // the same with a clipboard that nobody may read
+    let mut test = Test::new();
+    test.clipboard.state().access = Some(Access::Asks);
+    test.step(Some("a"));
+    test.clipboard.copy("a");
+    test.clear("a");
+    test.run(WHILE);
+    assert_eq!(test.clipboard.state().text, "a");
+
+    // nothing was written here, or it was something else
+    let mut test = Test::new();
+    test.clear("from before");
+    test.step(Some("a"));
+    test.clear("b");
+    test.run(WHILE);
+    assert_eq!(test.clipboard.state().text, "a");
+    assert_eq!(test.reads(), 0);
+}
+
+#[test]
+fn a_busy_clipboard_is_cleared_later() {
+    let mut test = Test::new();
+    test.step(Some("a"));
+    test.clipboard.state().busy = true;
+    test.clear("a");
+    test.run(Duration::from_secs(1));
+    test.clipboard.state().busy = false;
+    test.run(WHILE);
+    assert_eq!(test.clipboard.state().text, "");
+    assert!(test.events().is_empty());
+}
+
 /// the thread itself
 #[test]
 fn the_watcher_follows_its_switches_and_ends() {
@@ -285,6 +402,12 @@ fn the_watcher_follows_its_switches_and_ends() {
     watcher.write("c".into());
     let start = Instant::now();
     while clipboard.state().text != "c" {
+        assert!(start.elapsed() < TIMEOUT);
+        thread::sleep(Duration::from_millis(5));
+    }
+    watcher.clear("c".into());
+    let start = Instant::now();
+    while !clipboard.state().text.is_empty() {
         assert!(start.elapsed() < TIMEOUT);
         thread::sleep(Duration::from_millis(5));
     }

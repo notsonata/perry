@@ -32,6 +32,10 @@ impl SystemClipboard for General {
     fn write_text(&mut self, text: &str) -> Result<(), WriteError> {
         autoreleasepool(|_| write_text(&NSPasteboard::generalPasteboard(), text))
     }
+
+    fn clear_text(&mut self, _: &str, count: i64) -> Result<bool, WriteError> {
+        autoreleasepool(|_| Ok(clear(&NSPasteboard::generalPasteboard(), count)))
+    }
 }
 
 fn access(pasteboard: &NSPasteboard) -> Access {
@@ -54,6 +58,9 @@ fn read_text(pasteboard: &NSPasteboard) -> ReadText {
     // content is supposed to make the system ask. (AppKit's headers promise that only for
     // the detection methods.)
     let types = || pasteboard.types().unwrap_or_default();
+    if types().count() == 0 {
+        return ReadText::Empty;
+    }
     let is_private = || {
         let types = types();
         PRIVATE
@@ -66,7 +73,7 @@ fn read_text(pasteboard: &NSPasteboard) -> ReadText {
         return ReadText::Private;
     }
     if !types().containsObject(string_type) {
-        return ReadText::Nothing;
+        return ReadText::Other;
     }
     let Some(text) = pasteboard.stringForType(string_type) else {
         return ReadText::Refused;
@@ -78,7 +85,10 @@ fn read_text(pasteboard: &NSPasteboard) -> ReadText {
     if text.length() > MAX_UNITS {
         return ReadText::TooLong;
     }
-    ReadText::Text(text.to_string())
+    match text.length() {
+        0 => ReadText::Empty,
+        _ => ReadText::Text(text.to_string()),
+    }
 }
 
 fn write_text(pasteboard: &NSPasteboard, text: &str) -> Result<(), WriteError> {
@@ -90,6 +100,16 @@ fn write_text(pasteboard: &NSPasteboard, text: &str) -> Result<(), WriteError> {
         true => Ok(()),
         false => Err(WriteError::Failed),
     }
+}
+
+/// There is no lock: whoever changes the pasteboard between the check and `clearContents`
+/// wins. Whatever is written after our own write has another change count.
+fn clear(pasteboard: &NSPasteboard, count: i64) -> bool {
+    if pasteboard.changeCount() as i64 != count {
+        return false;
+    }
+    pasteboard.clearContents();
+    true
 }
 
 /// with a pasteboard of its own, never the user's clipboard
@@ -139,13 +159,39 @@ mod tests {
     #[test]
     fn other_content_is_no_text() {
         let pasteboard = Private::new();
-        assert!(matches!(read_text(&pasteboard.0), ReadText::Nothing));
+        assert!(matches!(read_text(&pasteboard.0), ReadText::Empty));
         pasteboard.0.clearContents();
         let image = NSString::from_str("public.png");
         pasteboard
             .0
             .setString_forType(&NSString::from_str("x"), &image);
-        assert!(matches!(read_text(&pasteboard.0), ReadText::Nothing));
+        assert!(matches!(read_text(&pasteboard.0), ReadText::Other));
+    }
+
+    #[test]
+    fn nothing_and_an_empty_text_are_empty() {
+        let pasteboard = Private::new();
+        write_text(&pasteboard.0, "a").unwrap();
+        pasteboard.0.clearContents();
+        assert!(matches!(read_text(&pasteboard.0), ReadText::Empty));
+        write_text(&pasteboard.0, "").unwrap();
+        assert!(matches!(read_text(&pasteboard.0), ReadText::Empty));
+    }
+
+    #[test]
+    fn only_what_was_written_is_cleared() {
+        let pasteboard = Private::new();
+        write_text(&pasteboard.0, "secret").unwrap();
+        let count = pasteboard.0.changeCount() as i64;
+        // copied by the user, the same text or another
+        for text in ["secret", "other"] {
+            write_text(&pasteboard.0, text).unwrap();
+            assert!(!clear(&pasteboard.0, count));
+            assert!(matches!(read_text(&pasteboard.0), ReadText::Text(t) if t == text));
+        }
+        let count = pasteboard.0.changeCount() as i64;
+        assert!(clear(&pasteboard.0, count));
+        assert!(matches!(read_text(&pasteboard.0), ReadText::Empty));
     }
 
     #[test]

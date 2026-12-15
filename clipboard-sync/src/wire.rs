@@ -7,6 +7,8 @@ const ANNOUNCEMENT: u8 = 0xFA;
 
 const VERSION: u8 = 1;
 const FLAG_WELCOME: u8 = 1;
+/// understands a chunk of 0 bytes as "empty the clipboard"; the previous build ignores it
+const FLAG_CLEAR: u8 = 2;
 
 /// longest text that is sent or accepted, in bytes
 pub const MAX_TEXT_SIZE: usize = 1 << 20;
@@ -21,12 +23,17 @@ pub const MAX_DATAGRAM_SIZE: usize = CHUNK_HEADER_SIZE + CHUNK_SIZE;
 pub type Announcement = [u8; 3];
 
 pub(crate) fn announcement(welcome: bool) -> Announcement {
-    [ANNOUNCEMENT, VERSION, u8::from(welcome)]
+    let flags = if welcome {
+        FLAG_WELCOME | FLAG_CLEAR
+    } else {
+        0
+    };
+    [ANNOUNCEMENT, VERSION, flags]
 }
 
-/// number of chunks of a text of `total` bytes
+/// number of chunks of a text of `total` bytes; the empty text, which clears, has one
 pub(crate) fn chunk_count(total: usize) -> usize {
-    total.div_ceil(CHUNK_SIZE)
+    total.div_ceil(CHUNK_SIZE).max(1)
 }
 
 #[derive(Clone, Copy)]
@@ -36,6 +43,8 @@ pub(crate) enum Message<'a> {
     Acknowledgement(Acknowledgement),
     Announcement {
         welcome: bool,
+        /// empty chunks are understood
+        clear: bool,
     },
     /// of a type of this crate, but not valid
     Invalid,
@@ -52,6 +61,7 @@ impl<'a> Message<'a> {
                 // newer versions are announced only by peers that still understand this one
                 [version, flags, ..] if version >= VERSION => Some(Self::Announcement {
                     welcome: flags & FLAG_WELCOME != 0,
+                    clear: flags & FLAG_CLEAR != 0,
                 }),
                 _ => None,
             },
@@ -65,7 +75,7 @@ impl<'a> Message<'a> {
 #[cfg_attr(test, derive(Debug, PartialEq))]
 pub(crate) struct Chunk<'a> {
     pub(crate) transfer: u32,
-    /// size of the whole text, at most [`MAX_TEXT_SIZE`]
+    /// size of the whole text, at most [`MAX_TEXT_SIZE`]; 0 asks to empty the clipboard
     pub(crate) total: usize,
     /// milliseconds since the text was copied
     pub(crate) age: u32,
@@ -92,7 +102,9 @@ impl<'a> Chunk<'a> {
         let (age, data) = u32(data)?;
         let (index, data) = data.split_first_chunk()?;
         let (total, index) = (total as usize, usize::from(u16::from_be_bytes(*index)));
-        if !(1..=MAX_TEXT_SIZE).contains(&total) || index >= chunk_count(total) {
+        // The previous build only accepts 1.., so it drops what clears: no answer, and the
+        // connection goes on.
+        if total > MAX_TEXT_SIZE || index >= chunk_count(total) {
             return None;
         }
         let size = (total - index * CHUNK_SIZE).min(CHUNK_SIZE);
@@ -172,9 +184,39 @@ mod tests {
         for welcome in [false, true] {
             assert_eq!(
                 Message::decode(&announcement(welcome)),
-                Some(Message::Announcement { welcome })
+                Some(Message::Announcement {
+                    welcome,
+                    clear: welcome
+                })
             );
         }
+        // what the previous build announces
+        assert_eq!(
+            Message::decode(&[ANNOUNCEMENT, VERSION, FLAG_WELCOME]),
+            Some(Message::Announcement {
+                welcome: true,
+                clear: false
+            })
+        );
+    }
+
+    #[test]
+    fn a_clearing_is_an_empty_chunk_that_the_previous_build_drops() {
+        let clearing = Chunk {
+            transfer: 9,
+            total: 0,
+            age: 5,
+            index: 0,
+            data: &[],
+        };
+        let encoded = clearing.encode();
+        assert_eq!(Message::decode(&encoded), Some(Message::Chunk(clearing)));
+        assert_eq!(chunk_count(0), 1);
+        // The previous build's rule was `(1..=MAX_TEXT_SIZE).contains(&total)`, and it
+        // answered chunks that failed it with nothing.
+        let total = u32::from_be_bytes(encoded[5..9].try_into().unwrap()) as usize;
+        assert!(!(1..=MAX_TEXT_SIZE).contains(&total));
+        assert!(encoded.len() <= MAX_DATAGRAM_SIZE);
     }
 
     #[test]
@@ -190,7 +232,8 @@ mod tests {
             .encode()
         };
         for (total, index, size) in [
-            (0, 0, 0),
+            (0, 1, 0),
+            (0, 0, 1),
             (MAX_TEXT_SIZE + 1, 0, CHUNK_SIZE),
             (u32::MAX as usize, 0, CHUNK_SIZE),
             (10, 1, 10),

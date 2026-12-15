@@ -15,7 +15,7 @@
 //! ```text
 //! chunk           0xF8, transfer u32, total u32, age u32, index u16, data
 //! acknowledgement 0xF9, transfer u32, next u16, mask u32
-//! announcement    0xFA, version u8, flags u8       (flags bit 0: texts are welcome)
+//! announcement    0xFA, version u8, flags u8       (bit 0: texts are welcome, bit 1: clearings)
 //! ```
 //!
 //! A text is UTF-8 with LF line endings and `total` bytes long. Chunk `index` holds the
@@ -24,6 +24,12 @@
 //! copy wins, without comparing clocks. A transfer with a higher number replaces the one
 //! before. In an acknowledgement, all chunks before `next` have arrived, and bit `i` of
 //! `mask` stands for chunk `next` + 1 + `i`.
+//!
+//! A chunk with `total` 0 and no data is a clearing: the clipboard of this computer became
+//! empty, and the peer is asked to empty its own if it still holds the text that came from
+//! here. `age` says how long ago that was. It is sent and acknowledged like a text of one
+//! chunk, and only to peers that announced bit 1: the previous build drops chunks of 0
+//! bytes as invalid, without ending the connection.
 
 mod exchange;
 mod receiver;

@@ -22,4 +22,8 @@ impl SystemClipboard for Unsupported {
     fn write_text(&mut self, _: &str) -> Result<(), WriteError> {
         match *self {}
     }
+
+    fn clear_text(&mut self, _: &str, _: i64) -> Result<bool, WriteError> {
+        match *self {}
+    }
 }

@@ -24,6 +24,9 @@ pub enum Outcome {
     Nothing,
     /// put this text into the clipboard
     Write(Arc<str>),
+    /// Empty the clipboard if it still holds this text, which was written here, and
+    /// nothing was copied since.
+    Clear(Arc<str>),
 }
 
 struct Connection {
@@ -36,6 +39,10 @@ struct Connection {
     acknowledge: bool,
     /// the text whose transfer over this connection failed
     failed: Option<Arc<str>>,
+    /// the peer understands clearings
+    clear: bool,
+    /// the clearing over this connection failed
+    clear_failed: bool,
 }
 
 impl Connection {
@@ -52,6 +59,8 @@ struct Contents {
     text: Option<Arc<str>>,
     /// when it was copied on this computer; `None` if it was received or is not known
     copied: Option<SystemTime>,
+    /// the peer it was received from and written here by us, which may clear it again
+    from: Option<String>,
 }
 
 struct Transfer {
@@ -79,6 +88,13 @@ pub struct Exchange {
     /// the text each peer received or sent since the last copy on this computer, by
     /// fingerprint
     exchanged: HashMap<String, Arc<str>>,
+    /// The text each peer received from here since the last copy on this computer, and
+    /// may still hold. By fingerprint.
+    delivered: HashMap<String, Arc<str>>,
+    /// Peers to ask to empty their clipboards, because ours was emptied at this time after
+    /// it held what they received. Until they have confirmed, or something else was copied
+    /// here or there.
+    clears: HashMap<String, SystemTime>,
     /// by fingerprint
     transfers: HashMap<String, Transfer>,
     last_transfer: u32,
@@ -96,6 +112,8 @@ impl Exchange {
             unread: None,
             switched_on: None,
             exchanged: Default::default(),
+            delivered: Default::default(),
+            clears: Default::default(),
             transfers: Default::default(),
             last_transfer: 0,
         }
@@ -115,11 +133,14 @@ impl Exchange {
         self.clipboard = Default::default();
         self.unread = None;
         self.exchanged.clear();
+        self.delivered.clear();
+        self.clears.clear();
         self.transfers.clear();
         for connection in self.connections.values_mut() {
             connection.receiver = Default::default();
             connection.acknowledge = false;
             connection.failed = None;
+            connection.clear_failed = false;
         }
     }
 
@@ -137,6 +158,8 @@ impl Exchange {
             receiver: Default::default(),
             acknowledge: false,
             failed: None,
+            clear: false,
+            clear_failed: false,
         };
         self.connections.insert(self.last_connection, connection);
         self.last_connection
@@ -198,10 +221,42 @@ impl Exchange {
         // Also if it is the same text again: a peer may have something else by now that was
         // not sent here, like an image. One that still has it does not write it again.
         self.exchanged.clear();
+        self.delivered.clear();
         self.transfers.clear();
+        if text.is_some() {
+            // it replaces what the peers hold; anything else leaves that as it is
+            self.clears.clear();
+        }
         self.clipboard = Contents {
             text: text.map(Arc::from),
             copied: Some(at),
+            from: None,
+        };
+    }
+
+    /// The clipboard of this computer was emptied at `at`: no content at all, or an empty
+    /// text.
+    pub fn emptied(&mut self, at: SystemTime) {
+        if !self.enabled {
+            return;
+        }
+        self.unread = None;
+        // Only a text copied here is taken back. One that came from a peer and is emptied
+        // here, say by a clipboard cleaner, has nothing to do with the peer any more.
+        if self.clipboard.copied.is_some() && self.clipboard.text.is_some() {
+            // those in the middle of a transfer may have it already
+            let holders = self.delivered.keys().chain(self.transfers.keys());
+            for peer in holders.collect::<Vec<_>>() {
+                self.clears.insert(peer.clone(), at);
+            }
+        }
+        self.exchanged.clear();
+        self.delivered.clear();
+        self.transfers.clear();
+        self.clipboard = Contents {
+            text: None,
+            copied: Some(at),
+            from: None,
         };
     }
 
@@ -222,11 +277,12 @@ impl Exchange {
             return Outcome::Nothing;
         }
         match message {
-            Message::Announcement { welcome } => {
+            Message::Announcement { welcome, clear } => {
                 if welcome && connection.welcome.is_none() {
                     log::info!("connection {id}: the peer takes part in sharing the clipboard");
                 }
                 connection.welcome = welcome.then_some(now);
+                connection.clear = clear;
             }
             Message::Acknowledgement(ack) => {
                 if let Some(transfer) = self.transfers.get_mut(&connection.peer) {
@@ -248,28 +304,57 @@ impl Exchange {
     }
 
     fn complete(&mut self, id: ConnectionId, peer: String, received: Received) -> Outcome {
+        // whatever it is, the peer has copied something since it received our text
+        self.delivered.remove(&peer);
+        self.clears.remove(&peer);
+        if received.text.is_empty() {
+            return self.cleared_by(id, peer);
+        }
         let text: Arc<str> = normalize(&received.text).into();
         if text.is_empty() {
             return Outcome::Nothing;
         }
         log::debug!("connection {id}: received a text of {} bytes", text.len());
-        self.exchanged.insert(peer, text.clone());
+        self.exchanged.insert(peer.clone(), text.clone());
         let copied_here = self.unread.or(self.clipboard.copied).max(self.switched_on);
         if copied_here.is_some_and(|here| here > received.copied) {
             log::debug!("not using it: something was copied here since, or sharing was off");
             return Outcome::Nothing;
         }
         let is_known = self.unread.is_none() && self.clipboard.text.as_ref() == Some(&text);
+        // What was there before, say copied here, belongs to whoever put it there and is not
+        // ours to clear. Nor is what two peers have sent.
+        let from = match is_known {
+            true => self.clipboard.from.take().filter(|from| *from == peer),
+            false => Some(peer),
+        };
         self.unread = None;
         self.transfers.clear();
+        self.delivered.clear();
         self.clipboard = Contents {
             text: Some(text.clone()),
             copied: None,
+            from,
         };
         match is_known {
             true => Outcome::Nothing,
             false => Outcome::Write(text),
         }
+    }
+
+    /// The peer's clipboard was emptied at `at`.
+    fn cleared_by(&mut self, id: ConnectionId, peer: String) -> Outcome {
+        // Only what we wrote here for this peer. Anything copied here since, noticed or not,
+        // is the user's and wins, whenever it was copied and whatever it says: a copy
+        // replaces `from`, and an unread change may be one.
+        let ours = self.unread.is_none() && self.clipboard.from.as_ref() == Some(&peer);
+        let Some(text) = self.clipboard.text.clone().filter(|_| ours) else {
+            log::debug!("connection {id}: not emptying: it is not what the peer sent");
+            return Outcome::Nothing;
+        };
+        log::debug!("connection {id}: the peer emptied its clipboard");
+        self.clipboard = Contents::default();
+        Outcome::Clear(text)
     }
 
     /// The datagrams to send now.
@@ -286,6 +371,7 @@ impl Exchange {
         }
         self.finish_transfers(now);
         self.start_transfers(now);
+        self.start_clears(now);
         for transfer in self.transfers.values_mut() {
             for datagram in transfer.sender.datagrams(now, wall) {
                 due.push((transfer.connection, datagram));
@@ -295,6 +381,7 @@ impl Exchange {
     }
 
     fn finish_transfers(&mut self, now: Instant) {
+        self.clears.retain(|peer, _| (self.is_authorized)(peer));
         let connections = &mut self.connections;
         self.transfers
             .retain(|peer, Transfer { connection, sender }| {
@@ -308,14 +395,23 @@ impl Exchange {
                 if state.welcome.is_none() {
                     return false;
                 }
+                let is_clear = sender.text().is_empty();
                 if sender.is_finished() {
                     log::debug!("connection {connection}: the text has arrived");
-                    self.exchanged.insert(peer.clone(), sender.text().clone());
+                    if is_clear {
+                        self.clears.remove(peer);
+                    } else {
+                        self.exchanged.insert(peer.clone(), sender.text().clone());
+                        self.delivered.insert(peer.clone(), sender.text().clone());
+                    }
                     return false;
                 }
                 if sender.has_failed(now) {
                     log::debug!("connection {connection}: the peer does not confirm the text");
-                    state.failed = Some(sender.text().clone());
+                    match is_clear {
+                        true => state.clear_failed = true,
+                        false => state.failed = Some(sender.text().clone()),
+                    }
                     return false;
                 }
                 true
@@ -331,6 +427,7 @@ impl Exchange {
         let Contents {
             text: Some(text),
             copied: Some(copied),
+            ..
         } = &self.clipboard
         else {
             return;
@@ -351,6 +448,34 @@ impl Exchange {
             self.last_transfer = self.last_transfer.wrapping_add(1);
             log::debug!("connection {connection}: sending {} bytes", text.len());
             let sender = Sender::new(self.last_transfer, text.clone(), *copied, now);
+            let transfer = Transfer { connection, sender };
+            self.transfers.insert(peer, transfer);
+        }
+    }
+
+    /// ask the peers that hold what was in the clipboard to empty theirs
+    fn start_clears(&mut self, now: Instant) {
+        // what is about to be read may replace the text they hold
+        if self.unread.is_some() {
+            return;
+        }
+        let mut connections = BTreeMap::new();
+        for (id, connection) in self.recipients(now) {
+            let peer = &connection.peer;
+            if connection.clear
+                && !connection.clear_failed
+                && self.clears.contains_key(peer)
+                && !self.transfers.contains_key(peer)
+            {
+                // the newest one is left
+                connections.insert(peer.clone(), id);
+            }
+        }
+        for (peer, connection) in connections {
+            self.last_transfer = self.last_transfer.wrapping_add(1);
+            log::debug!("connection {connection}: asking to empty the clipboard");
+            let at = self.clears[&peer];
+            let sender = Sender::new(self.last_transfer, Arc::from(""), at, now);
             let transfer = Transfer { connection, sender };
             self.transfers.insert(peer, transfer);
         }

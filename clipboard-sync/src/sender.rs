@@ -41,7 +41,8 @@ pub(crate) struct Sender {
 }
 
 impl Sender {
-    /// `text` was copied at `copied` and must not be empty
+    /// `text` was copied at `copied`. The empty text is a clearing: the clipboard was emptied
+    /// at `copied`.
     pub(crate) fn new(transfer: u32, text: Arc<str>, copied: SystemTime, now: Instant) -> Self {
         Self {
             transfer,

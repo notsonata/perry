@@ -26,8 +26,10 @@ pub enum Access {
 /// deliberately without `Debug`, like everything that carries clipboard content
 pub enum ReadText {
     Text(String),
-    /// empty, or something else than text
-    Nothing,
+    /// no content at all, or an empty text
+    Empty,
+    /// something else than text, like an image or files
+    Other,
     /// marked as not for others
     Private,
     /// far beyond [`crate::MAX_TEXT_SIZE`]
@@ -53,6 +55,11 @@ pub trait SystemClipboard: Send + 'static {
     fn read_text(&mut self) -> ReadText;
     /// `text` has LF line endings
     fn write_text(&mut self, text: &str) -> Result<(), WriteError>;
+    /// Empties the clipboard if it still holds exactly `text` (LF line endings) as written
+    /// by [`Self::write_text`], and returns whether it did. Never empties anything else,
+    /// also not the same text that the user copied: `count` is [`Self::change_count`] right
+    /// after the write, for systems that cannot do better than to notice other changes.
+    fn clear_text(&mut self, text: &str, count: i64) -> Result<bool, WriteError>;
 }
 
 /// The clipboard of this computer, `None` on systems that are not supported.
