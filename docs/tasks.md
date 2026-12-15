@@ -129,9 +129,47 @@ A no-console child in a Job Object, the Run key, an icon resource and a zip. The
 
 Local clone of `feschber/lan-mouse` at `69958c6` (remote `upstream`). Public fork https://github.com/notsonata/perry created by the user on 2026-12-07 and added as `origin` and kept up to date. Still needed: a build and run on Windows, and confirmation that PC mouse → Mac and Mac trackpad → PC both work unmodified. Both machines must run the same build (upstream #559).
 
+Confirmed 2026-12-15 with Perry's own build on both machines (PC above the Mac): paired through the menu approvals on both sides, then control crossed in both directions repeatedly, with no warnings in the Mac's log once connected. Still to check from the handoff list: remap, lost releases, admin windows.
+
 - **Files**: repository root
 - **Context**: Baseline before any fork changes.
-- **Status**: Active (waiting on user: Windows machine)
+- **Status**: Done (two-way control works; remaining PC checks are in the handoff list)
+
+### [P1] Input feels laggy on the PC
+
+Reported 2026-12-15 (trackpad, scrolling, some keys; Mac controls PC). Measured from the Mac:
+
+- Capture is fine: about 65 pointer events/s while on the PC against 60/s locally, so the 50 ms local event suppression in `configure_cf_settings` does not drop movement.
+- The PC is on Ethernet. Pinging the router and the PC at the same moment (6 x 500, every 20 ms) gives the same numbers for both: median 3 ms, p95 17-23 ms, p99 27-34 ms, max 34-48 ms. Of 210 replies over 15 ms, 163 were slow on both at once. So the delay is the Mac's own Wi-Fi: 2.4 GHz, 20 MHz, strong signal (-44 dBm). Worse bursts (up to 196 ms) were seen earlier the same evening.
+- Voice priority (DSCP EF, `-k VO`) made no difference in an interleaved test, so it is not worth adding.
+
+An earlier version of this entry blamed the PC's link. That came from pinging the router and the PC one after the other.
+
+Next: the Mac on 5 GHz or a cable, then measure again. If it still lags, look at the PC's side: time from receive to `SendInput`, small trackpad scroll steps (below one wheel notch), and Windows pointer acceleration on top of the Mac's.
+
+- **Files**: none yet
+- **Context**: Daily usability.
+- **Status**: Active (waiting on the network change)
+
+### [P1] Input stops while a UAC prompt is on the PC's screen
+
+Reported 2026-12-15. Windows shows the prompt on the secure desktop and refuses `SendInput` from a normal process. Fix: the optional service `perry-input-helper`, see [ADR 0002](decisions/0002-windows-input-helper.md), which also has the PC checklist. Written and compile-checked for Windows on the Mac; not linked or run on Windows yet.
+
+Also check on the PC that `dumpbin /loadconfig` on the built helper shows the dependent load flag `0800`.
+
+Reviewed 2026-12-15 by Codex and, for security, Fable. Fixed: the agent could not have started (handles cannot be inherited across sessions), `install` now waits for the agent, low-integrity programs could block the pipe, and the stated risk was too narrow. For A3: check the rights of an existing `C:\Program Files\Perry`, and consider access control on port 5252.
+
+- **Files**: perry-input-helper/, input-emulation/src/windows.rs
+- **Context**: UAC prompts have to be answered with the PC's own mouse until then.
+- **Status**: Active (waiting for the test on the PC)
+
+### [P2] Follow-up: edge flapping while the other machine is unreachable or unapproved
+
+While no connection exists, pushing against the edge enters and leaves the client on every mouse move (135 times in the first pairing), so the log fills up and the menu bar icon flickers between idle and active. Report `Controlling` only after the peer acknowledged, and wait briefly before retrying the edge.
+
+- **Files**: src/capture.rs, src/service.rs
+- **Context**: Seen in the Mac's log during the first pairing. Cosmetic; it stops once connected.
+- **Status**: Active (not scheduled)
 
 ### [P0] 0.2 GTK-free build on macOS and Windows
 
