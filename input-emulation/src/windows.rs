@@ -5,10 +5,12 @@ use input_event::{
 };
 
 use async_trait::async_trait;
+use perry_input_helper::protocol::InputEvent;
 use std::ops::BitOrAssign;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 use tokio::task::AbortHandle;
+use windows::Win32::Foundation::GetLastError;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE,
     MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
@@ -220,12 +222,43 @@ impl Drop for WindowsEmulation {
 /// `SendInput` returns the number of events inserted; 0 means it was blocked (UIPI while an
 /// elevated window has focus, or the secure desktop). This must never be retried in a loop:
 /// it would freeze the daemon for as long as the refusal lasts, including the key releases.
+///
+/// A blocked event gets one bounded attempt through `perry-input-helper`, if that is installed
+/// (see `docs/decisions/0002-windows-input-helper.md`).
 fn send_input(input: INPUT) -> Outcome {
-    // SAFETY: `input` is a fully initialized `INPUT` and `cbSize` is its size.
-    if unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) } == 0 {
-        Outcome::Refused
-    } else {
+    let direct = || {
+        // SAFETY: `input` is a fully initialized `INPUT` and `cbSize` is its size.
+        match unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) } {
+            // SAFETY: reads the calling thread's last error, no arguments.
+            0 => Err(unsafe { GetLastError() }.0),
+            _ => Ok(()),
+        }
+    };
+    if perry_input_helper::send(&helper_event(&input), direct) {
         Outcome::Sent
+    } else {
+        Outcome::Refused
+    }
+}
+
+/// `input` (mouse or keyboard, nothing else is created here) for the helper.
+fn helper_event(input: &INPUT) -> InputEvent {
+    if input.r#type == INPUT_MOUSE {
+        // SAFETY: `type` says that `mi` is the active field.
+        let mi = unsafe { input.Anonymous.mi };
+        InputEvent::Mouse {
+            dx: mi.dx,
+            dy: mi.dy,
+            data: mi.mouseData,
+            flags: mi.dwFlags.0,
+        }
+    } else {
+        // SAFETY: the only other type is INPUT_KEYBOARD, where `ki` is the active field.
+        let ki = unsafe { input.Anonymous.ki };
+        InputEvent::Key {
+            scan: ki.wScan,
+            flags: ki.dwFlags.0,
+        }
     }
 }
 

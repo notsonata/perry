@@ -254,6 +254,25 @@ remap = { meta = "ctrl" }                   # replaces default for that sender
 Names are `ctrl`, `shift`, `alt` and `meta` (Cmd or the Windows key); each covers the left and right key. Without
 `[incoming]`, nothing changes. Saving the file applies it at once and releases any keys being held.
 
+## Input helper for UAC prompts (Windows)
+
+**Not yet run on Windows.** Windows refuses input from normal apps on UAC prompts and in administrator windows. `perry-input-helper` is a small service that injects the mouse and key events Windows refused from Perry, and nothing else. It is optional; without it Perry works as before. Design and limits: [ADR 0002](../decisions/0002-windows-input-helper.md).
+
+**Security:** with the helper installed, the paired Mac and any program that can control Perry or runs under your Windows account can answer UAC prompts, and so get administrator rights. They cannot type a password they do not know. Don't install it on a PC you share with people you don't trust; the ADR has the details.
+
+```powershell
+cargo build --release -p perry-input-helper
+.\target\release\perry-input-helper.exe install     # elevated PowerShell; also updates an installed copy
+.\target\release\perry-input-helper.exe status      # no elevation needed
+.\target\release\perry-input-helper.exe uninstall   # elevated PowerShell; removes the service and the files
+```
+
+- `install` copies the program to `C:\Program Files\Perry`, registers the service `PerryInputHelper` and waits until it answers. Rebuild and restart the daemon too: it has to be a build that knows the helper.
+- Quit Perry before `status`. Only one program can use the helper at a time, so `status` cannot check it while Perry is connected.
+- Perry's log says `input now goes through the input helper` when it is used.
+- `PERRY_INPUT_HELPER` in the daemon's environment: `fallback` (default, only for refused events), `always` or `off`.
+- While a prompt is up, the pointer cannot cross back to the other machine. Answer the prompt, or press the release shortcut on the machine you are typing on.
+
 ## Walkthrough: Mac ⇄ Windows pair without GTK
 
 Layout: the PC sits to the **right** of the Mac. Placeholders: Mac `macbook.local` / `192.168.1.10`,
@@ -373,4 +392,4 @@ AGENTS.md mentions TCP for connection requests, but the current code uses UDP/DT
 - Handshake failures: compare the fingerprints (lowercase, colons) and check that UDP 4242 is open on the **receiving** side.
 - Log says the peer presented an unapproved certificate: approve it in the Perry menu, or run `lan-mouse cli authorize-key <name> <fingerprint>`.
 - Known Windows caveat (README): with no physical mouse attached, the cursor is invisible on the PC.
-- Elevated windows, UAC prompts and the login screen on Windows don't accept emulated input unless lan-mouse runs elevated.
+- UAC prompts and administrator windows on Windows don't accept emulated input without the input helper (see "Input helper for UAC prompts" above). The lock and login screens never do.

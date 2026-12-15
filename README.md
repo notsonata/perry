@@ -50,7 +50,7 @@ scripts/macos/build-app.sh --install       # builds, signs and installs /Applica
 ### Known issues
 
 - **Windows:** the pointer is invisible while another machine is controlling the PC if no physical mouse is connected to it (a Lan Mouse limitation).
-- **Windows:** input cannot reach elevated windows (for example UAC prompts) unless Perry itself runs elevated.
+- **Windows:** UAC prompts and administrator windows accept input from the other machine only with the optional [input helper](docs/reference/BUILD.md#input-helper-for-uac-prompts-windows) installed. The lock screen never does.
 - **macOS:** permissions belong to the signed app. Rebuild with the same signing identity, or macOS will ask again.
 
 ## Project docs
