@@ -140,6 +140,10 @@ impl Service {
             self.activate_client(handle);
         }
 
+        // Created once: a fresh `ctrl_c()` per iteration has no listener while
+        // a branch is being handled, so a SIGINT arriving then would be lost.
+        let ctrl_c = signal::ctrl_c();
+        tokio::pin!(ctrl_c);
         loop {
             tokio::select! {
                 request = self.frontend_listener.next() => self.handle_frontend_request(request),
@@ -148,7 +152,7 @@ impl Service {
                 event = self.capture.event() => self.handle_capture_event(event),
                 event = self.resolver.event() => self.handle_resolver_event(event),
                 _ = self.config.changed() => self.handle_config_change(),
-                r = signal::ctrl_c() => break r.expect("failed to wait for CTRL+C"),
+                r = &mut ctrl_c => break r.expect("failed to wait for CTRL+C"),
             }
         }
 
