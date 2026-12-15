@@ -13,13 +13,16 @@ use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 use tokio::task::AbortHandle;
 use windows::Win32::UI::WindowsAndMessaging::{
-    SYSTEM_PARAMETERS_INFO_ACTION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    GetForegroundWindow, SYSTEM_PARAMETERS_INFO_ACTION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    SystemParametersInfoW,
 };
 
 use crate::EmulationHandle;
 use crate::playout::Distance;
 use crate::timer::Timer;
-use crate::touch_scroll::{InjectError, Surface, TouchScroll, Unavailable, Wake};
+use crate::touch_scroll::{
+    InjectError, InjectFailure, Looked, Surface, TouchScroll, Unavailable, Wake, inject_in_order,
+};
 use crate::touchpad::{Frame, Settings, SettingsWatcher};
 use crate::windows::Wheel;
 
@@ -35,7 +38,6 @@ const TOUCH_LOST: u32 = 87;
 /// (documented for `InjectTouchInput`, which wants 0.1 ms in between)
 const TOO_SOON: u32 = 21;
 const TOO_SOON_PAUSE: Duration = Duration::from_micros(120);
-const TOO_SOON_ATTEMPTS: u32 = 5;
 
 #[cfg(target_pointer_width = "64")]
 mod native {
@@ -283,6 +285,9 @@ struct Native {
     retry_after: Option<Instant>,
     /// "the touchpad is used" was logged
     announced: bool,
+    /// whether input is diverted for the window that was in front when it was asked
+    looked: Looked<isize>,
+    /// the wheel, and the probe whether input is diverted
     wheel: Wheel,
 }
 
@@ -294,27 +299,34 @@ fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
 }
 
 impl Surface for Native {
-    fn ready(&mut self, now: Instant) -> Option<bool> {
-        let settings = self.settings.get(now);
+    fn ready(&mut self, now: Instant, touching: bool) -> Option<bool> {
         // Off if the user turned scrolling with the touchpad off, or if a window that takes no
-        // direct input came to the front. It would ignore the touch without an error.
-        let usable = settings.pan_enabled && !perry_input_helper::diverted();
-        (usable && self.ensure_device(now)).then_some(settings.reversed)
+        // direct input is in front. It would ignore the touch without an error.
+        if !self.is_usable(now) || self.diverted(now, touching) {
+            return None;
+        }
+        self.ensure_device(now)
+            .then(|| self.settings.get(now).reversed)
     }
 
-    fn inject(&mut self, frames: &[Frame]) -> Result<(), InjectError> {
-        self.inject_all(frames).map_err(|code| {
-            log::debug!("touchpad injection failed with error {code}");
-            match code {
+    fn inject(&mut self, frames: &[Frame]) -> Result<(), InjectFailure> {
+        self.inject_all(frames).map_err(|(accepted, code)| {
+            log::debug!("touchpad injection failed with error {code} after {accepted} frames");
+            let error = match code {
                 TOUCH_LOST => InjectError::TouchLost,
                 _ => InjectError::Failed,
-            }
+            };
+            InjectFailure { error, accepted }
         })
     }
 
-    /// The contacts go with the device; a new one is created later.
-    fn give_up(&mut self, now: Instant) {
+    /// The contacts go with the device; a new one is created at the next use.
+    fn discard_device(&mut self) {
         self.device = None;
+    }
+
+    fn give_up(&mut self, now: Instant) {
+        self.discard_device();
         self.retry_after = Some(now + INJECT_RETRY);
     }
 
@@ -325,11 +337,29 @@ impl Surface for Native {
 }
 
 impl Native {
-    /// whether a step would go to the touchpad now, as far as that is known
+    /// whether a step could go to the touchpad now, as far as that is known without asking
+    /// Windows
     fn is_usable(&mut self, now: Instant) -> bool {
         !self.missing
             && self.retry_after.is_none_or(|after| now >= after)
             && self.settings.get(now).pan_enabled
+    }
+
+    /// Whether input does not reach the window in front the normal way (an elevated window,
+    /// a UAC prompt). Windows ignores the touchpad there without an error, so it is asked with
+    /// a movement by nothing, which `SendInput` refuses. That may take 50 ms (the input helper),
+    /// so the answer is kept while the same window is in front, and is not asked again during
+    /// a touch unless the window in front changes.
+    fn diverted(&mut self, now: Instant, touching: bool) -> bool {
+        // SAFETY: no arguments. Only the handle is compared, nothing is asked of the window.
+        let window = unsafe { GetForegroundWindow() }.0 as isize;
+        if let Some(answer) = self.looked.recall(window, now, touching) {
+            return answer;
+        }
+        self.wheel.probe();
+        let answer = perry_input_helper::diverted();
+        self.looked.remember(window, now, answer);
+        answer
     }
 
     fn ensure_device(&mut self, now: Instant) -> bool {
@@ -368,26 +398,23 @@ impl Native {
         }
     }
 
-    /// inject the frames in order, up to the first error
-    fn inject_all(&self, frames: &[Frame]) -> Result<(), u32> {
+    /// Inject the frames in order, up to the first error: how many were accepted, and the error.
+    fn inject_all(&self, frames: &[Frame]) -> Result<(), (usize, u32)> {
         let Some(device) = &self.device else {
-            return Err(0);
+            return Err((0, 0));
         };
-        frames.iter().try_for_each(|frame| {
-            for _ in 1..TOO_SOON_ATTEMPTS {
-                match device.inject(frame) {
-                    Err(TOO_SOON) => {
-                        // too short for a timer, and less than a millisecond in total
-                        let start = Instant::now();
-                        while start.elapsed() < TOO_SOON_PAUSE {
-                            std::hint::spin_loop();
-                        }
-                    }
-                    result => return result,
+        inject_in_order(
+            frames,
+            |frame| device.inject(frame),
+            TOO_SOON,
+            // too short for a timer
+            || {
+                let start = Instant::now();
+                while start.elapsed() < TOO_SOON_PAUSE {
+                    std::hint::spin_loop();
                 }
-            }
-            device.inject(frame)
-        })
+            },
+        )
     }
 }
 
@@ -430,6 +457,7 @@ impl Touchpad {
                 missing: false,
                 retry_after: None,
                 announced: false,
+                looked: Looked::new(),
                 wheel,
             }))),
             task: None,
@@ -457,12 +485,6 @@ impl Touchpad {
             self.ensure_task();
         }
         result
-    }
-
-    /// whether the next step would start a touch
-    pub(crate) fn would_start(&self, now: Instant) -> bool {
-        let mut shared = lock(&self.shared);
-        !shared.is_touching() && shared.surface.is_usable(now)
     }
 
     /// Scroll what has arrived but is not played out yet, before something that comes after it.

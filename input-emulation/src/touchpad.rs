@@ -66,7 +66,7 @@ const MAX_CHUNK_PIXELS: f64 = 20_000.;
 const MAX_CALL_PIXELS: f64 = 100_000.;
 
 /// One frame of the two contacts, in the form it is injected.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Frame {
     /// x and y of both contacts in 1/100 mm, always inside the device
     pub(crate) contacts: [(i32, i32); 2],
@@ -74,6 +74,10 @@ pub(crate) struct Frame {
     pub(crate) touching: bool,
     /// the timestamp in ms, which is what Windows takes the speed from
     pub(crate) time: u32,
+    /// the pixels (right, down) that Windows scrolls with this frame: only the frames of a step
+    /// have them, not the touch down, the jump and the lift. What is left if the injection
+    /// stops before this frame.
+    pub(crate) scrolls: [f64; 2],
 }
 
 struct Touch {
@@ -161,7 +165,10 @@ impl Planner {
         touch.pos[0] += motion[0];
         touch.pos[1] += motion[1];
         touch.time = touch.time.saturating_add(ms as u32);
-        out.push(frame(true, touch.pos, touch.time));
+        out.push(Frame {
+            scrolls: [px, py],
+            ..frame(true, touch.pos, touch.time)
+        });
     }
 
     /// Touch down in the middle and the jump that uses up the swallowed distance.
@@ -269,6 +276,7 @@ fn frame(touching: bool, pos: [f64; 2], time: u32) -> Frame {
         ],
         touching,
         time,
+        scrolls: [0.; 2],
     }
 }
 
@@ -459,8 +467,12 @@ pub(crate) mod tests {
                 contacts: [(centre - 1000, centre), (centre + 1000, centre)],
                 touching: true,
                 time: 1,
+                scrolls: [0.; 2],
             }
         );
+        // only the step itself scrolls
+        assert_eq!(frames[2].scrolls, [0., 10.]);
+        assert!(frames[..2].iter().all(|f| f.scrolls == [0.; 2]));
         // scrolling down: the contacts go up (smaller y), on both axes in the same sense
         assert_eq!(frames[1].time, 201);
         assert_eq!(frames[1].contacts[0], (centre - 1000 - 200, centre - 200));
@@ -655,6 +667,32 @@ pub(crate) mod tests {
         let steps = vec![(0., -1000.); 400];
         let ([_, y], _) = run(&steps, true);
         assert_close(y, -400_000.);
+    }
+
+    #[test]
+    fn the_frames_say_what_they_scroll() {
+        let mut planner = Planner::default();
+        let (mut asked, mut planned) = ([0.; 2], [0.; 2]);
+        // small, long and chunked steps, also over the edge, in both directions
+        for (dx, dy) in [
+            (0., 0.1),
+            (3., -2.),
+            (0., 50_000.),
+            (-30_000., 0.),
+            (0.2, 0.),
+            (7., 9.),
+        ] {
+            for f in planner.scroll(start(), dx, dy, false) {
+                planned[0] += f.scrolls[0];
+                planned[1] += f.scrolls[1];
+            }
+            asked[0] += dx;
+            asked[1] += dy;
+        }
+        // what is not in a frame yet is kept for the next step
+        for i in 0..2 {
+            assert!((asked[i] - planner.pending[i] - planned[i]).abs() < 1e-6);
+        }
     }
 
     #[test]

@@ -13,13 +13,14 @@ use std::time::{Duration, Instant};
 use tokio::task::AbortHandle;
 use windows::Win32::Foundation::GetLastError;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, INPUT_0, KEYEVENTF_EXTENDEDKEY, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP,
+    SendInput, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE,
     MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
     MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
     MOUSEEVENTF_WHEEL, MOUSEINPUT,
-};
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT_0, KEYEVENTF_EXTENDEDKEY, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, SendInput,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     SPI_GETMOUSE, SPI_GETMOUSESPEED, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
@@ -64,6 +65,12 @@ impl Wheel {
             // a refused step is gone, only releases are tried again
             lock(&self.injector).submit(handle, Action::Scroll { axis, value });
         }
+    }
+
+    /// Ask `SendInput` whether input is accepted now, by a movement by nothing. What it said is
+    /// in `perry_input_helper::diverted`. No handle holds anything because of it.
+    pub(crate) fn probe(&self) {
+        lock(&self.injector).submit(EmulationHandle::default(), Action::Motion { dx: 0, dy: 0 });
     }
 
     fn carry(&self) -> MutexGuard<'_, HashMap<EmulationHandle, Carry>> {
@@ -227,10 +234,10 @@ impl Emulation for WindowsEmulation {
 
 impl WindowsEmulation {
     /// Try to scroll `value` pixels along `axis` as a touchpad. `false` means that the wheel is
-    /// to be used for this step: a modifier is held (the wheel zooms and scrolls sideways with
-    /// them), Windows refuses direct input or it goes through the helper (an elevated window or
-    /// a UAC prompt has focus, a synthetic touchpad cannot go through the helper), or the
-    /// touchpad is not available, see `windows_touchpad`.
+    /// to be used for this step: a modifier is held, from Perry or on this PC's own keyboard (the
+    /// wheel zooms and scrolls sideways with them), Windows refuses direct input or it goes
+    /// through the helper (an elevated window or a UAC prompt has focus, a synthetic touchpad
+    /// cannot go through the helper), or the touchpad is not available, see `windows_touchpad`.
     fn scroll_by_touchpad(
         &mut self,
         handle: EmulationHandle,
@@ -243,20 +250,12 @@ impl WindowsEmulation {
             1 => [value, 0.],
             _ => return false,
         };
-        if lock(&self.injector).any_key_held(&Modifier::all_keys()) {
+        if lock(&self.injector).any_key_held(&Modifier::all_keys()) || modifier_down_on_this_pc() {
             return false;
         }
-        // Windows ignores the touchpad in an elevated window without an error, while it refuses
-        // `SendInput`. So ask with a movement by nothing before each touch: the window may have
-        // come to the front since the last real input.
-        let now = Instant::now();
-        if self.touchpad.would_start(now) {
-            self.submit(handle, Action::Motion { dx: 0, dy: 0 });
-        }
-        if perry_input_helper::diverted() {
-            return false;
-        }
-        self.touchpad.scroll(handle, now, time, distance).is_ok()
+        self.touchpad
+            .scroll(handle, Instant::now(), time, distance)
+            .is_ok()
     }
 
     fn spawn_repeat_task(&mut self, handle: EmulationHandle, key: u32) {
@@ -307,6 +306,15 @@ impl Drop for WindowsEmulation {
         self.kill_repeat_task();
         self.kill_retry_task();
     }
+}
+
+/// Is Ctrl, Shift, Alt or Windows down on this PC, whoever pressed it? Perry's own presses are
+/// in the injector, but the PC's keyboard is not.
+fn modifier_down_on_this_pc() -> bool {
+    [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN]
+        .into_iter()
+        // SAFETY: reads the state of a key, no pointers.
+        .any(|key| unsafe { GetAsyncKeyState(i32::from(key.0)) } < 0)
 }
 
 /// The pointer speed (1 to 20) and "Enhance pointer precision" of this PC.

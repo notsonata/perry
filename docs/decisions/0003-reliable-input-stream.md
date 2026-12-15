@@ -65,7 +65,7 @@ Added on 2026-12-16. The Mac captures a scroll event every 8 to 17 ms (95%: 20 m
 - **First step:** starts at once and is spread over the time until the delay is reached. A single step is done after about 50 ms.
 - **Without times** (older sender): what is left is spread over 36 ms with each event.
 - **Order:** a click, a key press (so also a modifier, after which the wheel is used), the end of a visit and another sender's scrolling first scroll the rest at once. Pointer movement does not wait. Turning around needs nothing, because the path is followed in order.
-- **Failures:** if the touch is lost, a new one goes on. If the touchpad cannot be used any more, the rest goes by the wheel. Nothing is ever dropped.
+- **Failures:** the injection tells how many frames of a step Windows took, and only what is missing is sent again. If the touch is lost, the device is destroyed (so no old contact stays down) and a new touch goes on with that. A lift that failed destroys the device as well. If the touchpad cannot be used any more, what is missing goes by the wheel. Nothing is ever dropped or scrolled twice.
 - **Timer:** tokio's timer follows the system tick on Windows, 15.6 ms, and nothing in Perry raises it. The standard library's `sleep` uses a high-resolution waitable timer, so a thread that only sleeps wakes the task for each step. The injection stays on the thread it was measured on. Without scrolling the thread waits and uses no CPU.
 - The timestamps in the frames are still computed from the distance as above, not from the 8 ms.
 
@@ -82,7 +82,9 @@ Simulated with gaps and loss like the measured ones, steady scrolling, 20 runs o
 
 ### When the wheel is used
 
-Wheel events stay for older Windows, for mouse wheels, while a modifier is held (zoom and horizontal scrolling by key), for windows that refuse input from normal programs, if the user has turned touchpad scrolling off, and with `touchpad_scroll = false` under `[incoming]`. Old-style programs get wheel messages from Windows and scroll about 1.8 times as far.
+Wheel events stay for older Windows, for mouse wheels, while a modifier is held (zoom and horizontal scrolling by key; Perry's own key presses count, and so do Ctrl, Shift, Alt and Windows on the PC's own keyboard), for windows that refuse input from normal programs, if the user has turned touchpad scrolling off, and with `touchpad_scroll = false` under `[incoming]`.
+
+Whether the window in front refuses input is probed (a movement by nothing) when a touch starts, and the answer is kept while the same window is in front, for one second at most, so that scrolling in such a window does not pay the helper's round trip for every event. During a touch only a change of the window in front is looked at; then the touch ends at once and the rest goes by the wheel. Old-style programs get wheel messages from Windows and scroll about 1.8 times as far.
 
 ## Later
 

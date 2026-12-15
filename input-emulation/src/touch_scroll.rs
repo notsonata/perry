@@ -6,11 +6,12 @@
 //!
 //! * at once before a click, a key press and the end of a visit, and before another sender
 //!   scrolls: these must find the page where the sender saw it,
-//! * by the wheel if the touchpad can no longer be used.
+//! * by the wheel if the touchpad can no longer be used. What the touchpad took of a step
+//!   before an error is not scrolled again.
 //!
 //! The Windows calls are behind [`Surface`], so this is tested on any platform.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use input_event::{Event, KeyboardEvent, PointerEvent};
 
@@ -29,14 +30,27 @@ pub(crate) enum InjectError {
     Failed,
 }
 
+/// An injection that stopped at an error.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct InjectFailure {
+    pub(crate) error: InjectError,
+    /// how many frames Windows took before it
+    pub(crate) accepted: usize,
+}
+
 /// Where the scrolling goes.
 pub(crate) trait Surface {
     /// Whether a touch can scroll now, and if so, whether the user reversed its direction.
-    /// Creates what is needed for that.
-    fn ready(&mut self, now: Instant) -> Option<bool>;
+    /// Creates what is needed for that. `touching` is whether a touch is running, which Windows
+    /// may ignore silently from now on, for instance when a window that takes no direct input
+    /// comes to the front.
+    fn ready(&mut self, now: Instant, touching: bool) -> Option<bool>;
     /// Inject the frames in order, up to the first error.
-    fn inject(&mut self, frames: &[Frame]) -> Result<(), InjectError>;
-    /// The touchpad does not work. Contacts may still be down for Windows: take them away.
+    fn inject(&mut self, frames: &[Frame]) -> Result<(), InjectFailure>;
+    /// After an error: contacts may still be down for Windows. Take them away, by destroying the
+    /// device; the next `ready` makes a new one.
+    fn discard_device(&mut self);
+    /// The touchpad does not work: also [`Self::discard_device`], and no touch for a while.
     fn give_up(&mut self, now: Instant);
     /// scroll with wheel events instead
     fn wheel(&mut self, handle: EmulationHandle, distance: Distance);
@@ -96,7 +110,11 @@ impl<S: Surface> TouchScroll<S> {
         if self.owner.is_some_and(|owner| owner != handle) {
             self.lift(now);
         }
-        if self.surface.ready(now).is_none() {
+        if self
+            .surface
+            .ready(now, self.planner.is_touching())
+            .is_none()
+        {
             self.lift(now);
             return Err(Unavailable);
         }
@@ -157,6 +175,7 @@ impl<S: Surface> TouchScroll<S> {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn is_touching(&self) -> bool {
         self.planner.is_touching()
     }
@@ -165,32 +184,120 @@ impl<S: Surface> TouchScroll<S> {
         let Some(owner) = self.owner.filter(|_| step != [0.; 2]) else {
             return;
         };
-        // asked again for every step: it may have been turned off since the last event
-        if let Some(reversed) = self.surface.ready(now) {
-            // the second attempt is for a touch that Windows lost: a new one, once
-            for attempt in 0..2 {
-                let frames = self.planner.scroll(now, step[0], step[1], reversed);
-                let Err(error) = self.surface.inject(&frames) else {
-                    return;
-                };
-                self.planner.reset();
-                if error != InjectError::TouchLost || attempt == 1 {
-                    self.surface.give_up(now);
-                    break;
+        // what the touchpad has not taken yet
+        let mut missing = step;
+        // the second attempt is for a touch that Windows lost: a new one, once
+        for attempt in 0..2 {
+            // asked again for every step: it may have been turned off since the last event, or
+            // a window that ignores the touch may have come to the front
+            let Some(reversed) = self.surface.ready(now, self.planner.is_touching()) else {
+                if self.planner.is_touching() {
+                    // it is not wanted any more, and its end is not to wait for the idle time
+                    let rest = self.playout.flush();
+                    missing = [missing[0] + rest[0], missing[1] + rest[1]];
+                    self.playout = Playout::default();
+                    let frames = self.planner.lift();
+                    self.end(now, &frames);
                 }
+                break;
+            };
+            let frames = self.planner.scroll(now, missing[0], missing[1], reversed);
+            let Err(failure) = self.surface.inject(&frames) else {
+                return;
+            };
+            // the frames Windows took have scrolled
+            missing = frames
+                .get(failure.accepted..)
+                .unwrap_or_default()
+                .iter()
+                .fold([0.; 2], |sum, f| {
+                    [sum[0] + f.scrolls[0], sum[1] + f.scrolls[1]]
+                });
+            self.planner.reset();
+            if failure.error == InjectError::TouchLost && attempt == 0 {
+                // no contact stays down when the new touch starts
+                self.surface.discard_device();
+            } else {
+                self.surface.give_up(now);
+                break;
             }
         }
         let rest = self.playout.flush();
         self.surface
-            .wheel(owner, [step[0] + rest[0], step[1] + rest[1]]);
+            .wheel(owner, [missing[0] + rest[0], missing[1] + rest[1]]);
     }
 
     fn end(&mut self, now: Instant, frames: &[Frame]) {
         self.owner = None;
-        if !frames.is_empty() && self.surface.inject(frames) == Err(InjectError::Failed) {
-            self.surface.give_up(now);
+        if frames.is_empty() {
+            return;
+        }
+        if let Err(failure) = self.surface.inject(frames) {
+            // a lift that failed may have left contacts down, whichever the error
+            match failure.error {
+                InjectError::Failed => self.surface.give_up(now),
+                InjectError::TouchLost => self.surface.discard_device(),
+            }
         }
     }
+}
+
+/// How long the answer about the window in front holds if it stays in front, unless a touch
+/// is running.
+pub(crate) const LOOK_VALID: Duration = Duration::from_secs(1);
+
+/// What was found out about the window in front, `W` being how it is told apart: whether input
+/// from Perry does not reach it the usual way. Finding out takes a probe, which the input
+/// helper may need up to 50 ms for, so it is not done for every scroll event while it is no.
+pub(crate) struct Looked<W> {
+    last: Option<(W, Instant, bool)>,
+}
+
+impl<W: Copy + PartialEq> Looked<W> {
+    pub(crate) const fn new() -> Self {
+        Self { last: None }
+    }
+
+    /// The answer if it holds for `window` at `now`: for [`LOOK_VALID`], and for as long as the
+    /// window stays in front while `touching`. A probe during a touch would only disturb it.
+    pub(crate) fn recall(&self, window: W, now: Instant, touching: bool) -> Option<bool> {
+        let (seen, at, answer) = self.last?;
+        let fresh = now.saturating_duration_since(at) < LOOK_VALID;
+        (seen == window && (fresh || touching)).then_some(answer)
+    }
+
+    pub(crate) fn remember(&mut self, window: W, now: Instant, answer: bool) {
+        self.last = Some((window, now, answer));
+    }
+}
+
+/// How often one call may wait for Windows: about a millisecond at worst, which is all this can
+/// hold up the thread for.
+pub(crate) const MAX_PAUSES: u32 = 8;
+
+/// Inject the frames in order. `Err` is how many were accepted before the first error, and the
+/// error. `too_soon` is the error that says that a frame has to wait a moment (`pause`) and be
+/// sent again, at most [`MAX_PAUSES`] times in all.
+pub(crate) fn inject_in_order(
+    frames: &[Frame],
+    mut send: impl FnMut(&Frame) -> Result<(), u32>,
+    too_soon: u32,
+    mut pause: impl FnMut(),
+) -> Result<(), (usize, u32)> {
+    let mut pauses = 0;
+    for (accepted, frame) in frames.iter().enumerate() {
+        loop {
+            match send(frame) {
+                Ok(()) => break,
+                Err(code) if code == too_soon && pauses < MAX_PAUSES => {
+                    pauses += 1;
+                    pause();
+                }
+                Err(code) => return Err((accepted, code)),
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -208,23 +315,31 @@ mod tests {
     struct Fake {
         unusable: bool,
         windows: Windows,
-        /// errors of the next injections
-        errors: Vec<InjectError>,
+        /// errors of the next injections, and how many frames each takes before it (at most
+        /// all but the last)
+        errors: Vec<(InjectError, usize)>,
         injections: usize,
         lifts: usize,
         given_up: bool,
+        /// the device was destroyed, which ends the contacts
+        discarded: usize,
         wheel: Vec<(EmulationHandle, Distance)>,
     }
 
     impl Surface for Fake {
-        fn ready(&mut self, _: Instant) -> Option<bool> {
+        fn ready(&mut self, _: Instant, _: bool) -> Option<bool> {
             (!self.unusable && !self.given_up).then_some(false)
         }
 
-        fn inject(&mut self, frames: &[Frame]) -> Result<(), InjectError> {
-            if let Some(error) = self.errors.pop() {
-                self.windows.lose_touch();
-                return Err(error);
+        fn inject(&mut self, frames: &[Frame]) -> Result<(), InjectFailure> {
+            if let Some((error, accepted)) = self.errors.pop() {
+                let accepted = accepted.min(frames.len().saturating_sub(1));
+                self.windows.feed(&frames[..accepted], false);
+                self.lifts += frames[..accepted].iter().filter(|f| !f.touching).count();
+                if error == InjectError::TouchLost {
+                    self.windows.lose_touch();
+                }
+                return Err(InjectFailure { error, accepted });
             }
             self.windows.feed(frames, false);
             self.injections += usize::from(!frames.is_empty());
@@ -232,8 +347,14 @@ mod tests {
             Ok(())
         }
 
+        fn discard_device(&mut self) {
+            self.discarded += 1;
+            self.windows.lose_touch();
+        }
+
         fn give_up(&mut self, _: Instant) {
             self.given_up = true;
+            self.discard_device();
         }
 
         fn wheel(&mut self, handle: EmulationHandle, distance: Distance) {
@@ -424,17 +545,20 @@ mod tests {
     fn a_lost_touch_is_replaced() {
         let (mut s, start) = scroller();
         let now = s.steady(start, 20);
-        s.surface.errors = vec![InjectError::TouchLost];
+        s.surface.errors = vec![(InjectError::TouchLost, 0)];
         s.run(now + Duration::from_secs(1));
         assert_close(s.scrolled(), 160.);
+        // Windows has no contact of the old touch left when the new one starts: the model
+        // would not take the new touch otherwise
+        assert_eq!(s.surface.discarded, 1);
         assert!(s.surface.wheel.is_empty() && !s.surface.given_up);
     }
 
     #[test]
     fn when_the_injection_fails_the_rest_goes_by_the_wheel() {
         for errors in [
-            vec![InjectError::Failed],
-            vec![InjectError::TouchLost, InjectError::TouchLost],
+            vec![(InjectError::Failed, 0)],
+            vec![(InjectError::TouchLost, 0), (InjectError::TouchLost, 0)],
         ] {
             let (mut s, start) = scroller();
             let now = s.steady(start, 20);
@@ -448,6 +572,138 @@ mod tests {
             assert_close(before + y, 160.);
             assert_eq!(s.next_wake(), None);
             assert_eq!(s.scroll(1, now, 2000, [0., 1.]), Err(Unavailable));
+        }
+    }
+
+    /// A long step is many frames, some of which Windows took before the error: those are not
+    /// scrolled again, neither by the new touch nor by the wheel.
+    #[test]
+    fn what_windows_took_before_an_error_is_not_scrolled_again() {
+        for error in [InjectError::Failed, InjectError::TouchLost] {
+            // 50,000 pixels are three frames, and the touch has to start again in the middle
+            for accepted in 0..12 {
+                let (mut s, now) = scroller();
+                s.scroll(1, now, 0, [0., 1.]).unwrap();
+                s.surface.errors = vec![(error, accepted)];
+                s.deliver(now + MS * 20, [0., 50_000.]);
+                s.run(now + Duration::from_secs(2));
+                let by_wheel: f64 = s.surface.wheel.iter().map(|(_, [x, y])| x + y).sum();
+                let total = s.scrolled() + by_wheel;
+                assert!(
+                    (total - 50_001.).abs() <= 5.,
+                    "{error:?} after {accepted} frames: {total}"
+                );
+                assert_eq!(s.surface.given_up, error == InjectError::Failed);
+                assert_eq!(s.surface.discarded, 1);
+                assert_eq!(s.next_wake(), None);
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_lift_leaves_no_contact() {
+        for (error, given_up) in [(InjectError::Failed, true), (InjectError::TouchLost, false)] {
+            let (mut s, start) = scroller();
+            let now = s.steady(start, 20);
+            // everything is played out, the touch waits for its end
+            s.run(now + MS * 100);
+            assert!(s.is_touching());
+            s.surface.errors = vec![(error, 0)];
+            s.run(now + Duration::from_secs(1));
+            assert!(!s.is_touching());
+            assert_eq!(s.surface.discarded, 1, "{error:?}");
+            assert_eq!(s.surface.given_up, given_up);
+            assert_close(s.scrolled(), 160.);
+            assert!(s.surface.wheel.is_empty());
+        }
+    }
+
+    /// An elevated window that came to the front: Windows would ignore the frames.
+    #[test]
+    fn a_touch_that_cannot_go_on_ends_at_once() {
+        let (mut s, start) = scroller();
+        let now = s.steady(start, 20);
+        let before = s.scrolled();
+        let frames = s.surface.windows.frames;
+        s.surface.unusable = true;
+        s.advance(now + TICK);
+        assert!(!s.is_touching());
+        assert_eq!(s.surface.lifts, 1);
+        assert_eq!(s.next_wake(), None);
+        // the rest goes by the wheel, and nothing is injected apart from the lift
+        let [(1, [_, y])] = s.surface.wheel[..] else {
+            panic!("{:?}", s.surface.wheel)
+        };
+        assert_close(before + y, 160.);
+        assert_eq!(s.surface.windows.frames, frames + 2);
+        // later events do not start a touch
+        assert_eq!(s.scroll(1, now + TICK, 1200, [0., 8.]), Err(Unavailable));
+        assert_eq!(s.surface.windows.frames, frames + 2);
+        // and when the window is gone again, a new touch starts
+        s.surface.unusable = false;
+        s.scroll(1, now + MS * 500, 1300, [0., 8.]).unwrap();
+        assert!(s.is_touching());
+    }
+
+    #[test]
+    fn the_answer_about_the_window_in_front_holds() {
+        let now = Instant::now();
+        let mut looked = Looked::new();
+        assert_eq!(looked.recall(1, now, false), None);
+        looked.remember(1, now, true);
+        assert_eq!(looked.recall(1, now + LOOK_VALID / 2, false), Some(true));
+        // another window, or too old
+        assert_eq!(looked.recall(2, now, false), None);
+        assert_eq!(looked.recall(2, now, true), None);
+        assert_eq!(looked.recall(1, now + LOOK_VALID, false), None);
+        // during a touch only the window counts
+        assert_eq!(looked.recall(1, now + LOOK_VALID * 60, true), Some(true));
+        looked.remember(2, now + LOOK_VALID * 60, false);
+        assert_eq!(looked.recall(2, now + LOOK_VALID * 61, false), None);
+        assert_eq!(looked.recall(1, now + LOOK_VALID * 60, false), None);
+    }
+
+    #[test]
+    fn frames_that_come_too_soon_wait_a_little_and_only_so_often() {
+        const SOON: u32 = 21;
+        let frames = [frame(), frame(), frame()];
+        // the second frame needs one pause
+        let (mut calls, mut pauses) = (0, 0);
+        let result = inject_in_order(
+            &frames,
+            |_| {
+                calls += 1;
+                if calls == 2 { Err(SOON) } else { Ok(()) }
+            },
+            SOON,
+            || pauses += 1,
+        );
+        assert_eq!((result, calls, pauses), (Ok(()), 4, 1));
+        // always too soon: bounded, and the progress is told
+        let (mut calls, mut pauses) = (0, 0);
+        let result = inject_in_order(
+            &frames,
+            |_| {
+                calls += 1;
+                if calls == 1 { Ok(()) } else { Err(SOON) }
+            },
+            SOON,
+            || pauses += 1,
+        );
+        assert_eq!(result, Err((1, SOON)));
+        assert_eq!(pauses, MAX_PAUSES);
+        assert_eq!(calls, 2 + MAX_PAUSES);
+        // other errors stop at once
+        let result = inject_in_order(&frames, |_| Err(87), SOON, || panic!());
+        assert_eq!(result, Err((0, 87)));
+    }
+
+    fn frame() -> Frame {
+        Frame {
+            contacts: [(0, 0); 2],
+            touching: true,
+            time: 1,
+            scrolls: [0.; 2],
         }
     }
 
