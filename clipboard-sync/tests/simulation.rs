@@ -41,6 +41,31 @@ struct Machine {
 }
 
 impl Machine {
+    /// what the daemon does with what the exchange decided
+    fn carry_out(&mut self, outcome: Outcome, wall: SystemTime) {
+        match outcome {
+            Outcome::Write(text) => {
+                self.clipboard = text.to_string();
+                self.is_written = true;
+                self.written.push(text.to_string());
+                // the clipboard's change may be noticed
+                self.exchange.copied(wall);
+                self.exchange.read(Some(&text), wall);
+            }
+            Outcome::Clear(text) => {
+                // The watcher only empties what it wrote and nobody copied since, even the
+                // same text, which the exchange cannot tell from what was written. It
+                // reports nothing.
+                if self.is_written && self.clipboard == *text {
+                    self.clipboard.clear();
+                    self.cleared += 1;
+                }
+            }
+            Outcome::Nothing => {}
+            Outcome::NotOurs => panic!("not recognized"),
+        }
+    }
+
     fn new() -> Self {
         let authorized = Rc::new(RefCell::new(HashSet::new()));
         let keys = authorized.clone();
@@ -195,27 +220,7 @@ impl Network {
             let outcome = machine
                 .exchange
                 .received(id, &datagram, self.now, self.wall);
-            match outcome {
-                Outcome::Write(text) => {
-                    machine.clipboard = text.to_string();
-                    machine.is_written = true;
-                    machine.written.push(text.to_string());
-                    // the clipboard's change may be noticed
-                    machine.exchange.copied(self.wall);
-                    machine.exchange.read(Some(&text), self.wall);
-                }
-                Outcome::Clear(text) => {
-                    // The watcher only empties what it wrote and nobody copied since, even the
-                    // same text, which the exchange cannot tell from what was written. It
-                    // reports nothing.
-                    if machine.is_written && machine.clipboard == *text {
-                        machine.clipboard.clear();
-                        machine.cleared += 1;
-                    }
-                }
-                Outcome::Nothing => {}
-                Outcome::NotOurs => panic!("not recognized"),
-            }
+            machine.carry_out(outcome, self.wall);
         }
         self.now += MS;
         self.wall += MS;
@@ -790,5 +795,87 @@ fn switching_off_and_the_approval_end_a_clearing() {
         .insert(Network::name(1));
     network.connect(0, 1);
     network.run(5 * SECOND);
+    assert_eq!(network.machines[1].cleared, 0);
+}
+
+#[test]
+fn a_peer_that_got_the_text_but_was_not_heard_from_is_emptied_too() {
+    let mut network = Network::new(2, 0, 1);
+    let link = network.connect(0, 1);
+    network.run(2 * SECOND);
+    network.copy(0, "secret");
+    // the text has arrived, its acknowledgement is on the way
+    while network.machines[1].clipboard != "secret" {
+        network.step();
+    }
+    network.close(link);
+    network.empty(0);
+    network.connect(0, 1);
+    network.run(5 * SECOND);
+    assert_eq!(network.machines[1].clipboard, "");
+    assert_eq!(network.machines[1].cleared, 1);
+
+    // one that never received it is not asked
+    let mut network = Network::new(2, 0, 1);
+    let link = network.connect(0, 1);
+    network.run(2 * SECOND);
+    network.close(link);
+    network.copy(0, "secret");
+    network.run(SECOND);
+    network.empty(0);
+    network.connect(0, 1);
+    network.run(5 * SECOND);
+    assert_eq!(network.machines[1].cleared, 0);
+    assert!(network.written(1).is_empty());
+}
+
+/// The clipboard's change was counted after our write, so it is unread when the clearing
+/// arrives, and is only then found to be our own text.
+#[test]
+fn a_clearing_that_arrives_during_an_unread_change_waits_for_it() {
+    // what the clipboard holds in the end, whether we wrote it, whether it was read as a
+    // copy of the user
+    for (text, is_written, is_read) in [
+        ("secret", true, false),
+        // the same text, which the watcher tells from ours
+        ("secret", false, false),
+        ("mine", false, true),
+    ] {
+        let mut network = pair(0, 1);
+        network.copy(0, "secret");
+        network.run(SECOND);
+        assert_eq!(network.machines[1].clipboard, "secret");
+        let wall = network.wall;
+        network.machines[1].exchange.copied(wall);
+        network.empty(0);
+        network.run(5 * SECOND);
+        // acknowledged, but not carried out yet
+        assert_eq!(network.machines[1].clipboard, "secret");
+        let machine = &mut network.machines[1];
+        machine.clipboard = text.to_owned();
+        machine.is_written = is_written;
+        if is_read {
+            machine.exchange.read(Some(text), wall);
+        }
+        let outcome = machine.exchange.not_copied();
+        machine.carry_out(outcome, wall);
+        assert_eq!(machine.cleared, usize::from(is_written), "{text} {is_read}");
+        assert_eq!(machine.clipboard.is_empty(), is_written);
+        // and it is not repeated
+        network.run(5 * SECOND);
+        assert_eq!(network.machines[1].cleared, usize::from(is_written));
+    }
+
+    // a text from another peer, or an empty clipboard here, ends the wait as well
+    let mut network = pair(0, 1);
+    network.copy(0, "secret");
+    network.run(SECOND);
+    let wall = network.wall;
+    network.machines[1].exchange.copied(wall);
+    network.empty(0);
+    network.run(5 * SECOND);
+    network.machines[1].exchange.emptied(wall);
+    let outcome = network.machines[1].exchange.not_copied();
+    network.machines[1].carry_out(outcome, wall);
     assert_eq!(network.machines[1].cleared, 0);
 }

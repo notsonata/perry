@@ -53,12 +53,13 @@ pub trait SystemClipboard: Send + 'static {
     fn change_count(&mut self) -> i64;
     fn access(&mut self) -> Access;
     fn read_text(&mut self) -> ReadText;
-    /// `text` has LF line endings
-    fn write_text(&mut self, text: &str) -> Result<(), WriteError>;
+    /// `text` has LF line endings. Returns [`Self::change_count`] as the write left it:
+    /// what comes after is somebody else's change.
+    fn write_text(&mut self, text: &str) -> Result<i64, WriteError>;
     /// Empties the clipboard if it still holds exactly `text` (LF line endings) as written
     /// by [`Self::write_text`], and returns whether it did. Never empties anything else,
-    /// also not the same text that the user copied: `count` is [`Self::change_count`] right
-    /// after the write, for systems that cannot do better than to notice other changes.
+    /// also not the same text that the user copied: `count` is what [`Self::write_text`]
+    /// returned, for systems that cannot do better than to notice other changes.
     fn clear_text(&mut self, text: &str, count: i64) -> Result<bool, WriteError>;
 }
 

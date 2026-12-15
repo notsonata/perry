@@ -297,7 +297,8 @@ async fn ei_event_handler(
             | DeviceCapability::Touch
             | DeviceCapability::Scroll
             | DeviceCapability::Button;
-        log::debug!("{event:?}");
+        // events may carry modifier states: nothing above `trace`
+        log::trace!("{event:?}");
         match event {
             EiEvent::Disconnected(e) => {
                 log::debug!("ei disconnected: {e:?}");
@@ -353,7 +354,7 @@ async fn ei_event_handler(
                 e.device().device().start_emulating(0, 0);
             }
             EiEvent::KeyboardModifiers(e) => {
-                log::debug!("modifiers: {e:?}");
+                log::trace!("modifiers: {e:?}");
             }
             // only for receiver context
             // EiEvent::Frame(_) => { },

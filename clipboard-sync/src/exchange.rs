@@ -88,13 +88,17 @@ pub struct Exchange {
     /// the text each peer received or sent since the last copy on this computer, by
     /// fingerprint
     exchanged: HashMap<String, Arc<str>>,
-    /// The text each peer received from here since the last copy on this computer, and
-    /// may still hold. By fingerprint.
+    /// The text each peer may hold since the last copy on this computer: it received it
+    /// from here, or a transfer to it started, which may have arrived without anyone
+    /// noticing. By fingerprint.
     delivered: HashMap<String, Arc<str>>,
     /// Peers to ask to empty their clipboards, because ours was emptied at this time after
     /// it held what they received. Until they have confirmed, or something else was copied
     /// here or there.
     clears: HashMap<String, SystemTime>,
+    /// The peer (fingerprint) that asked to empty the clipboard while a change was unread.
+    /// If that turns out to be our own text noticed late, the request applies.
+    clear_pending: Option<String>,
     /// by fingerprint
     transfers: HashMap<String, Transfer>,
     last_transfer: u32,
@@ -114,6 +118,7 @@ impl Exchange {
             exchanged: Default::default(),
             delivered: Default::default(),
             clears: Default::default(),
+            clear_pending: None,
             transfers: Default::default(),
             last_transfer: 0,
         }
@@ -135,6 +140,7 @@ impl Exchange {
         self.exchanged.clear();
         self.delivered.clear();
         self.clears.clear();
+        self.clear_pending = None;
         self.transfers.clear();
         for connection in self.connections.values_mut() {
             connection.receiver = Default::default();
@@ -193,9 +199,14 @@ impl Exchange {
         }
     }
 
-    /// The change reported last was not made by the user.
-    pub fn not_copied(&mut self) {
+    /// The change reported last was not made by the user. A peer's clearing that was kept
+    /// meanwhile is carried out now.
+    pub fn not_copied(&mut self) -> Outcome {
         self.unread = None;
+        match self.clear_pending.take() {
+            Some(peer) if (self.is_authorized)(&peer) => self.clear_for(&peer),
+            _ => Outcome::Nothing,
+        }
     }
 
     /// What was copied on this computer at `at`; `None` if it is not to be sent.
@@ -204,6 +215,7 @@ impl Exchange {
             return;
         }
         self.unread = None;
+        self.clear_pending = None;
         let text = text.map(normalize).filter(|text| {
             if text.len() > MAX_TEXT_SIZE {
                 log::info!(
@@ -241,12 +253,12 @@ impl Exchange {
             return;
         }
         self.unread = None;
+        self.clear_pending = None;
         // Only a text copied here is taken back. One that came from a peer and is emptied
         // here, say by a clipboard cleaner, has nothing to do with the peer any more.
         if self.clipboard.copied.is_some() && self.clipboard.text.is_some() {
-            // those in the middle of a transfer may have it already
-            let holders = self.delivered.keys().chain(self.transfers.keys());
-            for peer in holders.collect::<Vec<_>>() {
+            // includes those in the middle of a transfer, who may have it already
+            for peer in self.delivered.keys() {
                 self.clears.insert(peer.clone(), at);
             }
         }
@@ -307,6 +319,9 @@ impl Exchange {
         // whatever it is, the peer has copied something since it received our text
         self.delivered.remove(&peer);
         self.clears.remove(&peer);
+        if self.clear_pending.as_ref() == Some(&peer) {
+            self.clear_pending = None;
+        }
         if received.text.is_empty() {
             return self.cleared_by(id, peer);
         }
@@ -329,6 +344,7 @@ impl Exchange {
             false => Some(peer),
         };
         self.unread = None;
+        self.clear_pending = None;
         self.transfers.clear();
         self.delivered.clear();
         self.clipboard = Contents {
@@ -342,17 +358,27 @@ impl Exchange {
         }
     }
 
-    /// The peer's clipboard was emptied at `at`.
+    /// The peer's clipboard was emptied.
     fn cleared_by(&mut self, id: ConnectionId, peer: String) -> Outcome {
-        // Only what we wrote here for this peer. Anything copied here since, noticed or not,
-        // is the user's and wins, whenever it was copied and whatever it says: a copy
-        // replaces `from`, and an unread change may be one.
-        let ours = self.unread.is_none() && self.clipboard.from.as_ref() == Some(&peer);
+        // An unread change may be a copy of the user, which wins, or our own text noticed
+        // late: that is known after it was read.
+        if self.unread.is_some() {
+            log::debug!("connection {id}: the peer emptied its clipboard, waiting for a change");
+            self.clear_pending = (self.clipboard.from.as_ref() == Some(&peer)).then_some(peer);
+            return Outcome::Nothing;
+        }
+        log::debug!("connection {id}: the peer emptied its clipboard");
+        self.clear_for(&peer)
+    }
+
+    /// Only what we wrote here for this peer. Anything copied here since is the user's and
+    /// wins, whenever it was copied and whatever it says: a copy replaces `from`.
+    fn clear_for(&mut self, peer: &str) -> Outcome {
+        let ours = self.unread.is_none() && self.clipboard.from.as_deref() == Some(peer);
         let Some(text) = self.clipboard.text.clone().filter(|_| ours) else {
-            log::debug!("connection {id}: not emptying: it is not what the peer sent");
+            log::debug!("not emptying: it is not what the peer sent");
             return Outcome::Nothing;
         };
-        log::debug!("connection {id}: the peer emptied its clipboard");
         self.clipboard = Contents::default();
         Outcome::Clear(text)
     }
@@ -382,6 +408,7 @@ impl Exchange {
 
     fn finish_transfers(&mut self, now: Instant) {
         self.clears.retain(|peer, _| (self.is_authorized)(peer));
+        self.delivered.retain(|peer, _| (self.is_authorized)(peer));
         let connections = &mut self.connections;
         self.transfers
             .retain(|peer, Transfer { connection, sender }| {
@@ -402,7 +429,6 @@ impl Exchange {
                         self.clears.remove(peer);
                     } else {
                         self.exchanged.insert(peer.clone(), sender.text().clone());
-                        self.delivered.insert(peer.clone(), sender.text().clone());
                     }
                     return false;
                 }
@@ -449,6 +475,8 @@ impl Exchange {
             log::debug!("connection {connection}: sending {} bytes", text.len());
             let sender = Sender::new(self.last_transfer, text.clone(), *copied, now);
             let transfer = Transfer { connection, sender };
+            // from now on, whether or not it is confirmed
+            self.delivered.insert(peer.clone(), text.clone());
             self.transfers.insert(peer, transfer);
         }
     }

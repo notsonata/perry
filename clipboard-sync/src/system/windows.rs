@@ -1,6 +1,6 @@
 use super::{Access, MAX_UNITS, ReadText, SystemClipboard, WriteError};
 use crate::text::{normalize, with_crlf};
-use clipboard_win::{Clipboard, formats::CF_UNICODETEXT, raw};
+use clipboard_win::{Clipboard, formats::CF_UNICODETEXT, options::NoClear, raw};
 
 /// attempts to open the clipboard, 5 ms apart; the caller tries again later
 const ATTEMPTS: usize = 5;
@@ -19,8 +19,7 @@ pub(super) fn system() -> Option<General> {
 
 impl SystemClipboard for General {
     fn change_count(&mut self) -> i64 {
-        // none without access to the window station; then nothing ever changes
-        raw::seq_num().map_or(0, |count| count.get().into())
+        sequence_number()
     }
 
     fn access(&mut self) -> Access {
@@ -35,7 +34,9 @@ impl SystemClipboard for General {
         if is_private() {
             return ReadText::Private;
         }
-        if raw::count_formats() == Some(0) {
+        // `None` is also what an empty clipboard returns when the thread's last error is
+        // not 0, which `count_formats` does not reset
+        if raw::count_formats().is_none_or(|count| count == 0) {
             return ReadText::Empty;
         }
         if !raw::is_format_avail(CF_UNICODETEXT) {
@@ -59,20 +60,24 @@ impl SystemClipboard for General {
         }
     }
 
-    fn write_text(&mut self, text: &str) -> Result<(), WriteError> {
+    fn write_text(&mut self, text: &str) -> Result<i64, WriteError> {
         let text = with_crlf(text);
         let _open = Clipboard::new_attempts(ATTEMPTS).map_err(|_| WriteError::Busy)?;
-        raw::set_string(&text).map_err(|_| WriteError::Failed)?;
-        for name in KEEP_OUT.into_iter().chain([WRITTEN_HERE]) {
-            let marked = raw::register_format(name)
-                .is_some_and(|format| raw::set_without_clear(format.get(), &[0; 4]).is_ok());
-            if !marked {
-                // better no text than one that ends up where it should not
-                let _ = raw::empty();
-                return Err(WriteError::Failed);
-            }
+        // A text never exists without its marks, which a program that comes between the
+        // calls would otherwise copy from: empty, mark, then the text. Better no text
+        // than one that ends up where it should not.
+        raw::empty().map_err(|_| WriteError::Failed)?;
+        let marked = KEEP_OUT.into_iter().chain([WRITTEN_HERE]).all(|name| {
+            raw::register_format(name)
+                .is_some_and(|format| raw::set_without_clear(format.get(), &[0; 4]).is_ok())
+        });
+        if !marked || raw::set_string_with(&text, NoClear).is_err() {
+            let _ = raw::empty();
+            return Err(WriteError::Failed);
         }
-        Ok(())
+        // The count is not used to tell our text from another here: the mark does. Windows
+        // may count a change after the fact, which is noticed as one that is not a copy.
+        Ok(sequence_number())
     }
 
     fn clear_text(&mut self, text: &str, _: i64) -> Result<bool, WriteError> {
@@ -95,6 +100,11 @@ impl SystemClipboard for General {
         raw::empty().map_err(|_| WriteError::Failed)?;
         Ok(true)
     }
+}
+
+fn sequence_number() -> i64 {
+    // none without access to the window station; then nothing ever changes
+    raw::seq_num().map_or(0, |count| count.get().into())
 }
 
 /// The clipboard has to be open. The formats are documented under "Cloud Clipboard and

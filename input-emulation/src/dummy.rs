@@ -10,6 +10,7 @@ pub(crate) struct DummyEmulation;
 
 impl DummyEmulation {
     pub(crate) fn new() -> Self {
+        log::warn!("the dummy backend does not carry out input from the other device");
         Self {}
     }
 }
@@ -21,7 +22,8 @@ impl Emulation for DummyEmulation {
         event: Event,
         client_handle: EmulationHandle,
     ) -> Result<(), EmulationError> {
-        log::info!("received event: ({client_handle}) {event}");
+        // what is typed must not end up in the log, passwords included
+        let _ = (event, client_handle);
         Ok(())
     }
     async fn create(&mut self, _: EmulationHandle) {}

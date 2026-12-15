@@ -29,7 +29,7 @@ impl SystemClipboard for General {
         autoreleasepool(|_| read_text(&NSPasteboard::generalPasteboard()))
     }
 
-    fn write_text(&mut self, text: &str) -> Result<(), WriteError> {
+    fn write_text(&mut self, text: &str) -> Result<i64, WriteError> {
         autoreleasepool(|_| write_text(&NSPasteboard::generalPasteboard(), text))
     }
 
@@ -91,13 +91,16 @@ fn read_text(pasteboard: &NSPasteboard) -> ReadText {
     }
 }
 
-fn write_text(pasteboard: &NSPasteboard, text: &str) -> Result<(), WriteError> {
-    // only for this Mac: Universal Clipboard would pass it on to other devices
-    pasteboard.prepareForNewContentsWithOptions(NSPasteboardContentsOptions::CurrentHostOnly);
+fn write_text(pasteboard: &NSPasteboard, text: &str) -> Result<i64, WriteError> {
+    // Only for this Mac: Universal Clipboard would pass it on to other devices. Returns
+    // the change count of this write, which `setString:forType:` leaves alone; reading it
+    // afterwards could return the count of a copy made in between.
+    let count =
+        pasteboard.prepareForNewContentsWithOptions(NSPasteboardContentsOptions::CurrentHostOnly);
     // SAFETY: a constant exported by AppKit
     let string_type = unsafe { NSPasteboardTypeString };
     match pasteboard.setString_forType(&NSString::from_str(text), string_type) {
-        true => Ok(()),
+        true => Ok(count as i64),
         false => Err(WriteError::Failed),
     }
 }
@@ -145,6 +148,19 @@ mod tests {
     }
 
     #[test]
+    fn a_write_returns_its_own_change_count() {
+        let pasteboard = Private::new();
+        for text in ["a", "b", ""] {
+            let count = write_text(&pasteboard.0, text).unwrap();
+            assert_eq!(count, pasteboard.0.changeCount() as i64);
+        }
+        // a copy after the write has another count, so it is not taken for ours
+        let count = write_text(&pasteboard.0, "secret").unwrap();
+        write_text(&pasteboard.0, "secret").unwrap();
+        assert!(!clear(&pasteboard.0, count));
+    }
+
+    #[test]
     fn private_content_is_not_read() {
         for mark in PRIVATE {
             let pasteboard = Private::new();
@@ -181,8 +197,7 @@ mod tests {
     #[test]
     fn only_what_was_written_is_cleared() {
         let pasteboard = Private::new();
-        write_text(&pasteboard.0, "secret").unwrap();
-        let count = pasteboard.0.changeCount() as i64;
+        let count = write_text(&pasteboard.0, "secret").unwrap();
         // copied by the user, the same text or another
         for text in ["secret", "other"] {
             write_text(&pasteboard.0, text).unwrap();

@@ -12,6 +12,8 @@ struct State {
     access: Option<Access>,
     busy: bool,
     reads: u32,
+    /// what the user copies right after the next write
+    copied_after_write: Option<String>,
 }
 
 #[derive(Clone, Default)]
@@ -51,12 +53,17 @@ impl SystemClipboard for Fake {
         }
     }
 
-    fn write_text(&mut self, text: &str) -> Result<(), WriteError> {
+    fn write_text(&mut self, text: &str) -> Result<i64, WriteError> {
         if self.state().busy {
             return Err(WriteError::Busy);
         }
         self.copy(&text.replace('\n', "\r\n"));
-        Ok(())
+        let count = self.state().count;
+        let copied = self.state().copied_after_write.take();
+        if let Some(copied) = copied {
+            self.copy(&copied);
+        }
+        Ok(count)
     }
 
     fn clear_text(&mut self, text: &str, count: i64) -> Result<bool, WriteError> {
@@ -331,6 +338,19 @@ fn a_written_text_is_cleared_without_a_report() {
     test.run(WHILE);
     assert_eq!(test.clipboard.state().text, "c");
     assert!(test.events().is_empty());
+}
+
+#[test]
+fn a_copy_right_after_a_write_is_not_taken_for_ours() {
+    let mut test = Test::new();
+    test.clipboard.state().copied_after_write = Some("mine".into());
+    test.step(Some("a"));
+    test.run(WHILE);
+    assert_eq!(test.events(), ["copied", "read Some(\"mine\")"]);
+    // so what was written is not cleared either
+    test.clear("a");
+    test.run(WHILE);
+    assert_eq!(test.clipboard.state().text, "mine");
 }
 
 #[test]

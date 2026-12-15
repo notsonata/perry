@@ -175,7 +175,7 @@ struct Monitor<S> {
     /// The text written last, as long as nothing else was read. Windows may count a
     /// change after the fact, when it adds formats derived from the text.
     written: Option<Arc<str>>,
-    /// the change counter right after that write
+    /// the change counter as that write left it
     written_count: i64,
     access: Option<(Access, Instant)>,
 }
@@ -300,13 +300,14 @@ impl<S: SystemClipboard> Monitor<S> {
             return POLL;
         };
         match self.system.write_text(&writing.text) {
-            Ok(()) => {
+            Ok(count) => {
                 log::debug!("wrote {} bytes to the clipboard", writing.text.len());
                 self.written = Some(writing.text.clone());
                 // known to have been older than the text
                 self.unread = None;
-                self.written_count = self.system.change_count();
-                self.count = Some(self.written_count);
+                // not read again: a copy made since would be taken for ours
+                self.written_count = count;
+                self.count = Some(count);
             }
             Err(WriteError::Busy) if writing.attempts < BUSY_ATTEMPTS => {
                 writing.attempts += 1;

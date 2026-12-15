@@ -37,6 +37,19 @@ struct Inner {
     status_changed: Notify,
 }
 
+impl Inner {
+    fn carry_out(&self, outcome: Outcome) {
+        let Some(watcher) = &self.watcher else {
+            return;
+        };
+        match outcome {
+            Outcome::NotOurs | Outcome::Nothing => {}
+            Outcome::Write(text) => watcher.write(text),
+            Outcome::Clear(text) => watcher.clear(text),
+        }
+    }
+}
+
 impl Clipboard {
     /// `system` is usually [`clipboard_sync::system`]
     pub(crate) fn new(
@@ -171,7 +184,7 @@ impl Clipboard {
             Event::Copied { at } => exchange.copied(at),
             Event::Read { text, at } => exchange.read(text.as_deref(), at),
             Event::Emptied { at } => exchange.emptied(at),
-            Event::NotCopied => exchange.not_copied(),
+            Event::NotCopied => self.0.carry_out(exchange.not_copied()),
             Event::Access(access) => {
                 log::info!("reading the clipboard: {access:?}");
                 if access == Access::Asks {
@@ -202,20 +215,10 @@ impl ClipboardConnection {
             let mut exchange = inner.exchange.borrow_mut();
             exchange.received(self.id, datagram, now, wall)
         };
-        match outcome {
-            Outcome::NotOurs => return false,
-            Outcome::Nothing => {}
-            Outcome::Write(text) => {
-                if let Some(watcher) = &inner.watcher {
-                    watcher.write(text);
-                }
-            }
-            Outcome::Clear(text) => {
-                if let Some(watcher) = &inner.watcher {
-                    watcher.clear(text);
-                }
-            }
+        if matches!(outcome, Outcome::NotOurs) {
+            return false;
         }
+        inner.carry_out(outcome);
         inner.changed.notify_one();
         true
     }
@@ -290,9 +293,9 @@ pub(crate) mod tests {
             }
         }
 
-        fn write_text(&mut self, text: &str) -> Result<(), WriteError> {
+        fn write_text(&mut self, text: &str) -> Result<i64, WriteError> {
             self.copy(text);
-            Ok(())
+            Ok(self.count())
         }
 
         fn clear_text(&mut self, text: &str, count: i64) -> Result<bool, WriteError> {
