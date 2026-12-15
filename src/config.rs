@@ -1,8 +1,8 @@
 use crate::capture_test::TestCaptureArgs;
 use crate::emulation_test::TestEmulationArgs;
 use clap::{Parser, Subcommand, ValueEnum};
-use notify::event::ModifyKind;
-use notify::{EventKind, RecommendedWatcher, Watcher};
+use notify::event::{ModifyKind, RenameMode};
+use notify::{Event, EventKind, RecommendedWatcher, Watcher};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::env::{self, VarError};
@@ -11,6 +11,7 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use std::{collections::HashSet, io};
 use thiserror::Error;
 use toml;
@@ -398,7 +399,15 @@ pub struct Config {
     watcher: notify::RecommendedWatcher,
     // channel for filesystem events
     watch_rx: tokio::sync::mpsc::Receiver<Result<notify::Event, notify::Error>>,
+    /// When a change to the config file was seen, the time at which it is read.
+    /// Kept here (not in `changed`) so that dropping the `changed` future in a
+    /// `select!` does not lose a pending reload.
+    reload_at: Option<tokio::time::Instant>,
 }
+
+/// A save is often several events (temp file, write, rename, metadata); the
+/// file is read once this long after the last of them.
+const RELOAD_DEBOUNCE: Duration = Duration::from_millis(200);
 
 pub struct ConfigClient {
     pub ips: HashSet<IpAddr>,
@@ -477,8 +486,10 @@ const DEFAULT_RELEASE_KEYS: [scancode::Linux; 4] =
 
 impl Config {
     pub fn new() -> Result<Self, ConfigError> {
-        let args = Args::parse();
+        Self::from_args(Args::parse())
+    }
 
+    fn from_args(args: Args) -> Result<Self, ConfigError> {
         // --config <file> overrules default location
         let config_path = args
             .config
@@ -506,6 +517,13 @@ impl Config {
             Err(e) => {
                 log::warn!("{config_path:?}: {e}");
                 log::warn!("Continuing without config file ...");
+                // the next `write_back` replaces the file with what is left in
+                // memory, so a typo would otherwise cost the whole config
+                let backup = config_path.with_extension("toml.bak");
+                match fs::copy(&config_path, &backup) {
+                    Ok(_) => log::warn!("kept a copy of the invalid config in {backup:?}"),
+                    Err(e) => log::warn!("could not back up the invalid config: {e}"),
+                }
                 None
             }
             Ok(c) => Some(c),
@@ -533,6 +551,7 @@ impl Config {
             config_toml,
             watcher,
             watch_rx,
+            reload_at: None,
         };
         config.watch()?;
         Ok(config)
@@ -549,21 +568,82 @@ impl Config {
         Ok(())
     }
 
+    /// Resolves once the config file was changed on disk (and differs from what
+    /// is loaded). Cancel safe.
+    ///
+    /// Editors save in place or by writing a temp file and renaming it over the
+    /// config, so create, data and rename events all count. A save is read once,
+    /// after things have been quiet for [`RELOAD_DEBOUNCE`]. A file that is
+    /// missing, empty or not valid yet keeps the current config.
     pub async fn changed(&mut self) -> Result<(), notify::Error> {
         loop {
-            let event = self.watch_rx.recv().await.expect("channel closed");
-            let event = event.expect("filesystem event");
-            if event.paths.contains(&self.config_path)
-                && matches!(
-                    event.kind,
-                    EventKind::Create(_)
-                        | EventKind::Modify(ModifyKind::Data(_))
-                        | EventKind::Remove(_)
-                )
-                && self.read_from_disk()?
-            {
-                return Ok(());
+            let event = match self.reload_at {
+                Some(at) => tokio::select! {
+                    event = self.watch_rx.recv() => event,
+                    _ = tokio::time::sleep_until(at) => {
+                        self.reload_at = None;
+                        match self.read_settled() {
+                            Ok(true) => return Ok(()),
+                            Ok(false) => {}
+                            Err(e) => log::warn!(
+                                "could not reload {:?}, keeping the current config: {e}",
+                                self.config_path
+                            ),
+                        }
+                        continue;
+                    }
+                },
+                None => self.watch_rx.recv().await,
+            };
+            match event.expect("channel closed") {
+                Ok(event) if self.is_config_event(&event) => {
+                    self.reload_at = Some(tokio::time::Instant::now() + RELOAD_DEBOUNCE);
+                }
+                Ok(_) => {}
+                Err(e) => log::warn!("config watcher: {e}"),
             }
+        }
+    }
+
+    /// [`Self::read_from_disk`], except that a file that is empty (caught
+    /// mid-write) is left alone. Reads once: the file can change in between.
+    fn read_settled(&mut self) -> Result<bool, io::Error> {
+        let config = fs::read_to_string(&self.config_path)?;
+        if config.trim().is_empty() {
+            log::debug!(
+                "{:?} is empty, keeping the current config",
+                self.config_path
+            );
+            return Ok(false);
+        }
+        Ok(self.load(&config))
+    }
+
+    /// does the event (possibly) change the config file
+    fn is_config_event(&self, event: &Event) -> bool {
+        // the file as it is reported by the OS (FSEvents resolves symlinks)
+        let is_config = |path: &Path| {
+            path == self.config_path
+                || path.file_name() == self.config_path.file_name()
+                    && path.parent().is_some_and(|dir| {
+                        fs::canonicalize(&self.config_dir).is_ok_and(|d| d == dir)
+                    })
+        };
+        match event.kind {
+            EventKind::Create(_)
+            | EventKind::Remove(_)
+            | EventKind::Modify(ModifyKind::Any | ModifyKind::Data(_)) => {
+                event.paths.iter().any(|p| is_config(p))
+            }
+            // only a rename that puts a file at the config path: `To`/`Both`
+            // (destination last), `Any` (e.g. FSEvents, one event per path)
+            EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => {
+                event.paths.last().is_some_and(|p| is_config(p))
+            }
+            EventKind::Modify(ModifyKind::Name(RenameMode::To | RenameMode::Any)) => {
+                event.paths.iter().any(|p| is_config(p))
+            }
+            _ => false,
         }
     }
 
@@ -664,14 +744,20 @@ impl Config {
     }
 
     pub fn read_from_disk(&mut self) -> Result<bool, io::Error> {
+        let config = fs::read_to_string(&self.config_path)?;
+        Ok(self.load(&config))
+    }
+
+    /// Replace the loaded config with `config`, unless it is invalid. Returns
+    /// whether anything changed.
+    fn load(&mut self, config: &str) -> bool {
         log::info!("reading config from {:?}", self.config_path);
 
-        let current_config = fs::read_to_string(&self.config_path)?;
-        let current_config = match current_config.parse::<DocumentMut>() {
+        let current_config = match config.parse::<DocumentMut>() {
             Ok(c) => c,
             Err(e) => {
                 log::warn!("{:?} {e}", self.config_path());
-                return Ok(false);
+                return false;
             }
         };
         let mut changed = false;
@@ -690,7 +776,7 @@ impl Config {
         } else {
             log::info!("config unchanged");
         }
-        Ok(changed)
+        changed
     }
 
     pub fn write_back(&mut self) -> Result<(), io::Error> {
@@ -728,6 +814,129 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// temp directory removed on drop
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let dir = env::temp_dir().join(format!("perry-config-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            // FSEvents reports resolved paths
+            Self(fs::canonicalize(dir).unwrap())
+        }
+
+        fn path(&self, name: &str) -> PathBuf {
+            self.0.join(name)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// a config watching `<dir>/config.toml`, which starts out as `port = 1000`
+    fn watched_config(dir: &TempDir) -> Config {
+        fs::write(dir.path("config.toml"), "port = 1000\n").unwrap();
+        let args = Args::parse_from([
+            "perry-test",
+            "--config",
+            dir.path("config.toml").to_str().unwrap(),
+            "--cert-path",
+            dir.path("cert.pem").to_str().unwrap(),
+        ]);
+        let config = Config::from_args(args).unwrap();
+        assert_eq!(config.port(), 1000);
+        config
+    }
+
+    const SEEN: Duration = Duration::from_secs(10);
+    const QUIET: Duration = Duration::from_millis(900);
+
+    async fn assert_reloaded(config: &mut Config, port: u16) {
+        tokio::time::timeout(SEEN, config.changed())
+            .await
+            .expect("change not noticed")
+            .unwrap();
+        assert_eq!(config.port(), port);
+    }
+
+    async fn assert_quiet(config: &mut Config) {
+        assert!(
+            tokio::time::timeout(QUIET, config.changed()).await.is_err(),
+            "unexpected reload"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_in_place_write_is_reloaded() {
+        let dir = TempDir::new("in-place");
+        let mut config = watched_config(&dir);
+        fs::write(dir.path("config.toml"), "port = 2000\n").unwrap();
+        assert_reloaded(&mut config, 2000).await;
+    }
+
+    #[tokio::test]
+    async fn an_atomic_rename_over_the_config_is_reloaded() {
+        let dir = TempDir::new("rename");
+        let mut config = watched_config(&dir);
+        fs::write(dir.path("config.toml.tmp"), "port = 3000\n").unwrap();
+        fs::rename(dir.path("config.toml.tmp"), dir.path("config.toml")).unwrap();
+        assert_reloaded(&mut config, 3000).await;
+        // and again, the way an editor keeps saving
+        fs::write(dir.path(".config.toml.swp"), "port = 3001\n").unwrap();
+        fs::rename(dir.path(".config.toml.swp"), dir.path("config.toml")).unwrap();
+        assert_reloaded(&mut config, 3001).await;
+    }
+
+    #[tokio::test]
+    async fn one_save_is_one_reload() {
+        let dir = TempDir::new("burst");
+        let mut config = watched_config(&dir);
+        for port in [4001, 4002, 4003] {
+            fs::write(dir.path("config.toml"), format!("port = {port}\n")).unwrap();
+        }
+        // the first reload already has the final content ...
+        assert_reloaded(&mut config, 4003).await;
+        // ... and nothing is left over
+        assert_quiet(&mut config).await;
+    }
+
+    #[tokio::test]
+    async fn a_missing_or_half_written_file_keeps_the_current_config() {
+        let dir = TempDir::new("half");
+        let mut config = watched_config(&dir);
+
+        fs::remove_file(dir.path("config.toml")).unwrap();
+        assert_quiet(&mut config).await;
+        assert_eq!(config.port(), 1000);
+
+        fs::write(dir.path("config.toml"), "").unwrap();
+        assert_quiet(&mut config).await;
+        assert_eq!(config.port(), 1000);
+
+        fs::write(dir.path("config.toml"), "port = 50").unwrap();
+        fs::write(dir.path("config.toml"), "port = [").unwrap();
+        assert_quiet(&mut config).await;
+        assert_eq!(config.port(), 1000);
+
+        // the file coming back is picked up
+        fs::write(dir.path("config.toml"), "port = 5000\n").unwrap();
+        assert_reloaded(&mut config, 5000).await;
+    }
+
+    #[tokio::test]
+    async fn the_daemons_own_write_back_is_not_a_change() {
+        let dir = TempDir::new("write-back");
+        let mut config = watched_config(&dir);
+        config.set_authorized_keys(HashMap::from([(FP_A.to_string(), "peer".to_string())]));
+        config.write_back().unwrap();
+        assert_quiet(&mut config).await;
+        assert_eq!(config.authorized_fingerprints().len(), 1);
+    }
 
     const FP_A: &str = "aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99";
     const FP_B: &str = "01:02:03:04:05:06:07:08:09:0a:0b:0c:0d:0e:0f:10:11:12:13:14:15:16:17:18:19:1a:1b:1c:1d:1e:1f:20";

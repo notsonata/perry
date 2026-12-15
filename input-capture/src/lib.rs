@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use futures_core::Stream;
 
-use input_event::{Event, KeyboardEvent, scancode};
+use input_event::{Event, KeyboardEvent, PointerEvent, scancode};
 
 pub use error::{CaptureCreationError, CaptureError, InputCaptureError};
 
@@ -125,6 +125,8 @@ pub struct InputCapture {
     capture: Box<dyn Capture>,
     /// keys pressed by active capture
     pressed_keys: HashSet<scancode::Linux>,
+    /// mouse buttons pressed by active capture
+    pressed_buttons: HashSet<u32>,
     /// map from position to ids
     position_map: HashMap<Position, Vec<CaptureHandle>>,
     /// map from id to position
@@ -172,6 +174,7 @@ impl InputCapture {
     /// release mouse
     pub async fn release(&mut self) -> Result<(), CaptureError> {
         self.pressed_keys.clear();
+        self.pressed_buttons.clear();
         self.capture.release().await
     }
 
@@ -188,6 +191,13 @@ impl InputCapture {
         std::mem::take(&mut self.pressed_keys)
     }
 
+    /// Drain and return every mouse button the capture has forwarded as
+    /// down-but-not-up, like [`Self::take_pressed_keys`]: a drag that is
+    /// still held when capture is released would otherwise stay held on the peer.
+    pub fn take_pressed_buttons(&mut self) -> HashSet<u32> {
+        std::mem::take(&mut self.pressed_buttons)
+    }
+
     /// destroy the input capture
     pub async fn terminate(&mut self) -> Result<(), CaptureError> {
         self.capture.terminate().await
@@ -202,6 +212,7 @@ impl InputCapture {
             pending: Default::default(),
             position_map: Default::default(),
             pressed_keys: HashSet::new(),
+            pressed_buttons: HashSet::new(),
         })
     }
 
@@ -250,6 +261,14 @@ impl Stream for InputCapture {
         // handle key presses
         if let CaptureEvent::Input(Event::Keyboard(KeyboardEvent::Key { key, state, .. })) = event {
             self.update_pressed_keys(key, state);
+        }
+        if let CaptureEvent::Input(Event::Pointer(PointerEvent::Button { button, state, .. })) =
+            event
+        {
+            match state {
+                0 => self.pressed_buttons.remove(&button),
+                _ => self.pressed_buttons.insert(button),
+            };
         }
 
         let len = self
@@ -352,4 +371,87 @@ async fn create(
         }
     }
     Err(CaptureCreationError::NoAvailableBackend)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures::StreamExt;
+    use input_event::{BTN_LEFT, BTN_RIGHT, PointerEvent};
+    use std::pin::Pin;
+    use std::task::Context;
+
+    /// backend that replays a fixed list of events
+    struct Replay(VecDeque<CaptureEvent>);
+
+    impl Stream for Replay {
+        type Item = Result<(Position, CaptureEvent), CaptureError>;
+        fn poll_next(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Poll::Ready(self.0.pop_front().map(|e| Ok((Position::Left, e))))
+        }
+    }
+
+    #[async_trait]
+    impl Capture for Replay {
+        async fn create(&mut self, _: Position) -> Result<(), CaptureError> {
+            Ok(())
+        }
+        async fn destroy(&mut self, _: Position) -> Result<(), CaptureError> {
+            Ok(())
+        }
+        async fn release(&mut self) -> Result<(), CaptureError> {
+            Ok(())
+        }
+        async fn terminate(&mut self) -> Result<(), CaptureError> {
+            Ok(())
+        }
+    }
+
+    fn button(button: u32, state: u32) -> CaptureEvent {
+        CaptureEvent::Input(Event::Pointer(PointerEvent::Button {
+            time: 0,
+            button,
+            state,
+        }))
+    }
+
+    #[tokio::test]
+    async fn buttons_held_when_capture_is_released_can_be_taken() {
+        let events = [
+            button(BTN_LEFT, 1),
+            button(BTN_RIGHT, 1),
+            button(BTN_RIGHT, 0),
+        ];
+        let mut capture = InputCapture {
+            capture: Box::new(Replay(events.into())),
+            pressed_keys: HashSet::new(),
+            pressed_buttons: HashSet::new(),
+            position_map: HashMap::new(),
+            id_map: HashMap::new(),
+            pending: VecDeque::new(),
+        };
+        capture.create(0, Position::Left).await.unwrap();
+        for _ in 0..3 {
+            capture.next().await.unwrap().unwrap();
+        }
+        // the right button went up again, the left one is a drag in progress
+        assert_eq!(capture.take_pressed_buttons(), HashSet::from([BTN_LEFT]));
+        assert!(capture.take_pressed_buttons().is_empty());
+    }
+
+    #[tokio::test]
+    async fn release_forgets_pressed_buttons() {
+        let mut capture = InputCapture {
+            capture: Box::new(Replay([button(BTN_LEFT, 1)].into())),
+            pressed_keys: HashSet::new(),
+            pressed_buttons: HashSet::new(),
+            position_map: HashMap::new(),
+            id_map: HashMap::new(),
+            pending: VecDeque::new(),
+        };
+        capture.create(0, Position::Left).await.unwrap();
+        capture.next().await.unwrap().unwrap();
+        capture.release().await.unwrap();
+        assert!(capture.take_pressed_buttons().is_empty());
+    }
 }

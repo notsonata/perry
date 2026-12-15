@@ -8,7 +8,7 @@ use futures::StreamExt;
 use input_capture::{
     CaptureError, CaptureEvent, CaptureHandle, InputCapture, InputCaptureError, Position,
 };
-use input_event::{Event, KeyboardEvent, scancode};
+use input_event::{Event, KeyboardEvent, PointerEvent, scancode};
 use lan_mouse_proto::ProtoEvent;
 use local_channel::mpsc::{Receiver, Sender, channel};
 use tokio::task::{JoinHandle, spawn_local};
@@ -80,7 +80,7 @@ impl Capture {
         let (event_tx, event_rx) = channel();
         let cancellation_token = CancellationToken::new();
         let capture_task = CaptureTask {
-            active_client: None,
+            session: Session::default(),
             backend,
             cancellation_token: cancellation_token.clone(),
             captures: Default::default(),
@@ -88,7 +88,6 @@ impl Capture {
             event_tx,
             request_rx,
             release_bind: Rc::new(RefCell::new(release_bind)),
-            state: Default::default(),
         };
         let task = spawn_local(capture_task.run());
         Self {
@@ -164,7 +163,8 @@ macro_rules! debounce {
 }
 
 struct CaptureTask {
-    active_client: Option<CaptureHandle>,
+    /// the capture session in progress, if any
+    session: Session,
     backend: Option<input_capture::Backend>,
     cancellation_token: CancellationToken,
     captures: Vec<(CaptureHandle, Position, CaptureType)>,
@@ -172,7 +172,6 @@ struct CaptureTask {
     event_tx: Sender<ICaptureEvent>,
     release_bind: Rc<RefCell<Vec<scancode::Linux>>>,
     request_rx: Receiver<CaptureRequest>,
-    state: State,
 }
 
 impl CaptureTask {
@@ -198,12 +197,12 @@ impl CaptureTask {
             .1
     }
 
-    fn get_type(&self, handle: CaptureHandle) -> CaptureType {
+    /// `None` if the capture is gone (destroyed while its events were queued)
+    fn find_type(&self, handle: CaptureHandle) -> Option<CaptureType> {
         self.captures
             .iter()
             .find(|(h, ..)| *h == handle)
-            .expect("no such capture")
-            .2
+            .map(|c| c.2)
     }
 
     async fn run(mut self) {
@@ -278,7 +277,7 @@ impl CaptureTask {
                     None => return Ok(()),
                 },
                 (handle, event) = self.conn.recv() => {
-                    if let Some(active) = self.active_client {
+                    if let Some(active) = self.session.active {
                         if handle != active {
                             // we only care about events coming from the client we are currently connected to
                             // only `Ack` and `Leave` are relevant
@@ -289,8 +288,12 @@ impl CaptureTask {
                     match event {
                         // connection acknowlegded => set state to Sending
                         ProtoEvent::Ack(_) => {
-                            log::info!("client {handle} acknowledged the connection!");
-                            self.state = State::Sending;
+                            if self.session.ack(handle) {
+                                log::info!("client {handle} acknowledged the connection!");
+                            } else {
+                                // the capture it belonged to has ended
+                                log::debug!("ignoring acknowledgement from {handle}: no capture session");
+                            }
                         }
                         // client disconnected
                         ProtoEvent::Leave(_) => {
@@ -315,7 +318,7 @@ impl CaptureTask {
                         // pressed-key state to the peer; without this,
                         // `cli deactivate` (or a hostname change
                         // re-creating the client) would skip leave_hook.
-                        if self.active_client == Some(h) {
+                        if self.session.active == Some(h) {
                             self.release_capture(capture).await?;
                         }
                         self.remove_capture(h);
@@ -350,8 +353,17 @@ impl CaptureTask {
                 .expect("channel closed");
         }
 
+        // The capture may have been destroyed while its events were queued.
+        let Some(capture_type) = self.find_type(handle) else {
+            log::debug!("discarding event of destroyed capture {handle}");
+            if event == CaptureEvent::Begin {
+                capture.release().await?;
+            }
+            return Ok(());
+        };
+
         // enter only capture (for incoming connections)
-        if self.get_type(handle) == CaptureType::EnterOnly {
+        if capture_type == CaptureType::EnterOnly {
             // if there is no active outgoing connection at the current capture,
             // we release the capture
             if !self.is_default_capture_at(self.get_pos(handle)) {
@@ -363,9 +375,7 @@ impl CaptureTask {
         }
 
         // activated a new client
-        if event == CaptureEvent::Begin && Some(handle) != self.active_client {
-            self.state = State::WaitingForAck;
-            self.active_client.replace(handle);
+        if event == CaptureEvent::Begin && self.session.begin(handle) {
             self.event_tx
                 .send(ICaptureEvent::ClientEntered(handle))
                 .expect("channel closed");
@@ -373,13 +383,11 @@ impl CaptureTask {
 
         let opposite_pos = to_proto_pos(self.get_pos(handle).opposite());
 
-        let event = match event {
-            CaptureEvent::Begin => ProtoEvent::Enter(opposite_pos),
-            CaptureEvent::Input(e) => match self.state {
-                // connection not acknowledged, repeat `Enter` event
-                State::WaitingForAck => ProtoEvent::Enter(opposite_pos),
-                State::Sending => ProtoEvent::Input(e),
-            },
+        // Events still queued from a capture that has ended (released locally, left
+        // by the peer, ...) must not reach the peer after its Leave.
+        let Some(event) = self.session.outgoing(event, opposite_pos) else {
+            log::trace!("({handle}): discarding event of an ended capture session");
+            return Ok(());
         };
 
         if let Err(e) = self.conn.send(event, handle).await {
@@ -396,7 +404,7 @@ impl CaptureTask {
 
     async fn release_capture(&mut self, capture: &mut InputCapture) -> Result<(), CaptureError> {
         // If we have an active client, notify them we're leaving
-        if let Some(handle) = self.active_client.take() {
+        if let Some(handle) = self.session.end() {
             // Surface the leave to the service layer so it can fire
             // the per-client leave_hook. Sent before the network
             // teardown below so we never race against the peer
@@ -422,6 +430,19 @@ impl CaptureTask {
                 }));
                 if let Err(e) = self.conn.send(key_up, handle).await {
                     log::warn!("failed to send key-up to client {handle}: {e}");
+                }
+            }
+            // Same for mouse buttons: a drag that is still held when the
+            // capture ends would otherwise stay pressed on the peer, whose
+            // matching up event is swallowed locally.
+            for button in capture.take_pressed_buttons() {
+                let button_up = ProtoEvent::Input(Event::Pointer(PointerEvent::Button {
+                    time: 0,
+                    button,
+                    state: 0,
+                }));
+                if let Err(e) = self.conn.send(button_up, handle).await {
+                    log::warn!("failed to send button-up to client {handle}: {e}");
                 }
             }
             // Reset the modifier mask too. The peer's input-emulation
@@ -450,6 +471,60 @@ impl CaptureTask {
 
 thread_local! {
     static PREV_LOG: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// The capture session in progress: the client being controlled, and whether it has
+/// acknowledged the connection yet.
+#[derive(Debug, Default)]
+struct Session {
+    active: Option<CaptureHandle>,
+    state: State,
+}
+
+impl Session {
+    /// A capture began on `handle`. Returns whether this activates a new client.
+    fn begin(&mut self, handle: CaptureHandle) -> bool {
+        if self.active == Some(handle) {
+            return false;
+        }
+        self.state = State::WaitingForAck;
+        self.active = Some(handle);
+        true
+    }
+
+    /// The capture ended. Returns the client that was active.
+    fn end(&mut self) -> Option<CaptureHandle> {
+        self.state = State::WaitingForAck;
+        self.active.take()
+    }
+
+    /// The client acknowledged the connection. Only counts for the current session.
+    fn ack(&mut self, from: CaptureHandle) -> bool {
+        if self.active != Some(from) {
+            return false;
+        }
+        self.state = State::Sending;
+        true
+    }
+
+    /// What to send to the client for an event of the capture stream, if anything.
+    /// Input is only forwarded during a session; what is still queued from an ended
+    /// one is dropped. The first events of the next session start with its `Begin`.
+    fn outgoing(
+        &self,
+        event: CaptureEvent,
+        opposite_pos: lan_mouse_proto::Position,
+    ) -> Option<ProtoEvent> {
+        match event {
+            CaptureEvent::Begin => Some(ProtoEvent::Enter(opposite_pos)),
+            CaptureEvent::Input(_) if self.active.is_none() => None,
+            CaptureEvent::Input(e) => Some(match self.state {
+                // connection not acknowledged, repeat `Enter` event
+                State::WaitingForAck => ProtoEvent::Enter(opposite_pos),
+                State::Sending => ProtoEvent::Input(e),
+            }),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -495,5 +570,137 @@ impl<T> Drop for DropGuard<T> {
         self.tx
             .send(self.on_drop.take().expect("item"))
             .expect("channel closed");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use input_event::{BTN_LEFT, PointerEvent};
+    use lan_mouse_proto::Position as ProtoPosition;
+
+    const POS: ProtoPosition = ProtoPosition::Left;
+
+    fn motion() -> CaptureEvent {
+        CaptureEvent::Input(Event::Pointer(PointerEvent::Motion {
+            time: 0,
+            dx: 1.0,
+            dy: 0.0,
+        }))
+    }
+
+    fn click(state: u32) -> CaptureEvent {
+        CaptureEvent::Input(Event::Pointer(PointerEvent::Button {
+            time: 0,
+            button: BTN_LEFT,
+            state,
+        }))
+    }
+
+    fn event_of(event: CaptureEvent) -> Event {
+        match event {
+            CaptureEvent::Input(e) => e,
+            CaptureEvent::Begin => unreachable!(),
+        }
+    }
+
+    /// the input event that is forwarded, if what is sent is input
+    fn forwarded(sent: Option<ProtoEvent>) -> Option<Event> {
+        match sent {
+            Some(ProtoEvent::Input(e)) => Some(e),
+            _ => None,
+        }
+    }
+
+    /// a session that is acknowledged and sending
+    fn sending(handle: CaptureHandle) -> Session {
+        let mut s = Session::default();
+        assert!(s.begin(handle));
+        assert!(s.ack(handle));
+        s
+    }
+
+    #[test]
+    fn input_is_forwarded_once_acknowledged() {
+        let mut s = Session::default();
+        assert!(s.begin(1));
+        assert!(matches!(
+            s.outgoing(CaptureEvent::Begin, POS),
+            Some(ProtoEvent::Enter(_))
+        ));
+        // not yet acknowledged: the Enter is repeated
+        assert!(matches!(
+            s.outgoing(motion(), POS),
+            Some(ProtoEvent::Enter(_))
+        ));
+        assert!(s.ack(1));
+        assert_eq!(
+            forwarded(s.outgoing(motion(), POS)),
+            Some(event_of(motion()))
+        );
+    }
+
+    #[test]
+    fn queued_input_of_an_ended_session_is_discarded() {
+        // button down was forwarded, then control went back; its up and more motion
+        // were already queued
+        let mut s = sending(1);
+        assert_eq!(
+            forwarded(s.outgoing(click(1), POS)),
+            Some(event_of(click(1)))
+        );
+        assert_eq!(s.end(), Some(1));
+        assert!(s.outgoing(click(0), POS).is_none());
+        assert!(s.outgoing(motion(), POS).is_none());
+    }
+
+    #[test]
+    fn the_first_events_of_the_next_session_are_kept() {
+        let mut s = sending(1);
+        s.end();
+        // stale events, then the next session starts
+        assert!(s.outgoing(motion(), POS).is_none());
+        assert!(s.begin(1));
+        assert!(matches!(
+            s.outgoing(CaptureEvent::Begin, POS),
+            Some(ProtoEvent::Enter(_))
+        ));
+        // input right behind Begin, before the Ack: Enter is repeated, not lost
+        assert!(matches!(
+            s.outgoing(motion(), POS),
+            Some(ProtoEvent::Enter(_))
+        ));
+        assert!(s.ack(1));
+        assert_eq!(
+            forwarded(s.outgoing(click(1), POS)),
+            Some(event_of(click(1)))
+        );
+    }
+
+    #[test]
+    fn an_acknowledgement_of_an_ended_session_does_not_start_the_next_one() {
+        let mut s = sending(1);
+        s.end();
+        // late Ack for the ended session
+        assert!(!s.ack(1));
+        assert!(s.begin(1));
+        // the new session still waits for its own Ack
+        assert!(matches!(
+            s.outgoing(motion(), POS),
+            Some(ProtoEvent::Enter(_))
+        ));
+        // an Ack from another client is not ours either
+        assert!(!s.ack(2));
+    }
+
+    #[test]
+    fn switching_clients_waits_for_the_new_ack() {
+        let mut s = sending(1);
+        assert!(s.begin(2));
+        assert!(matches!(
+            s.outgoing(motion(), POS),
+            Some(ProtoEvent::Enter(_))
+        ));
+        assert!(!s.begin(2), "same client again is not a new activation");
     }
 }

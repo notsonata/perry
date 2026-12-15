@@ -12,8 +12,22 @@
 //! input and on [`Injector::release_all`], and reports a refusal episode once instead of
 //! once per event. It talks to the OS through a sink function so the logic is unit tested
 //! on any platform.
+//!
+//! Windows has one global input state, but the daemon serves several handles (peer
+//! sessions). Every held input remembers the handle that pressed it, so cleaning up one
+//! handle never releases what another one holds. Refused releases are also retried on a
+//! timer ([`retry_pending_releases`]), because nothing else may send input for a while
+//! (control went back to the sender).
 
-use std::collections::HashSet;
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use crate::EmulationHandle;
+
+/// how often refused releases are retried while any is pending
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) const RETRY_INTERVAL: Duration = Duration::from_millis(250);
 
 /// What the OS did with one event.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -75,8 +89,8 @@ impl RefusalEpisode {
 
 pub(crate) struct Injector<S: Fn(Action) -> Outcome> {
     sink: S,
-    /// keys and buttons pressed and not yet released
-    down: HashSet<Held>,
+    /// keys and buttons pressed and not yet released, and the handle that pressed them
+    down: HashMap<Held, EmulationHandle>,
     /// subset of `down` whose release was refused, oldest first
     pending: Vec<Held>,
     episode: RefusalEpisode,
@@ -86,18 +100,18 @@ impl<S: Fn(Action) -> Outcome> Injector<S> {
     pub(crate) fn new(sink: S) -> Self {
         Self {
             sink,
-            down: HashSet::new(),
+            down: HashMap::new(),
             pending: Vec::new(),
             episode: RefusalEpisode::default(),
         }
     }
 
-    /// Submit one event with a single attempt. Never loops.
-    pub(crate) fn submit(&mut self, action: Action) -> Outcome {
+    /// Submit one event on behalf of `handle` with a single attempt. Never loops.
+    pub(crate) fn submit(&mut self, handle: EmulationHandle, action: Action) -> Outcome {
         // a release the OS refused earlier goes first, once input is accepted again
         self.retry_pending();
         let outcome = (self.sink)(action);
-        self.record(action, outcome);
+        self.record(handle, action, outcome);
         outcome
     }
 
@@ -105,48 +119,67 @@ impl<S: Fn(Action) -> Outcome> Injector<S> {
     /// `false` if the key is no longer held or the OS refused (a refusal must stop the
     /// repeat task rather than make it spin).
     pub(crate) fn repeat_key(&mut self, key: u32) -> bool {
-        if !self.down.contains(&Held::Key(key)) {
+        let Some(&handle) = self.down.get(&Held::Key(key)) else {
             return false;
-        }
+        };
         let action = Action::Key { key, down: true };
         let outcome = (self.sink)(action);
-        self.record(action, outcome);
+        self.record(handle, action, outcome);
         outcome == Outcome::Sent
     }
 
-    /// Release everything still held, retrying refused releases. Used on destroy and
-    /// terminate. Returns how many inputs could not be released.
+    /// Release everything `handle` still holds (refused releases first, oldest first),
+    /// leaving what other handles hold alone. Used on destroy. Returns how many of its
+    /// inputs could not be released; those stay pending.
+    pub(crate) fn release_handle(&mut self, handle: EmulationHandle) -> usize {
+        self.release_where(|owner| owner == handle)
+    }
+
+    /// Release everything still held by any handle. Used on terminate. Returns how many
+    /// inputs could not be released.
     pub(crate) fn release_all(&mut self) -> usize {
-        let mut held: Vec<Held> = self.down.iter().copied().collect();
+        self.release_where(|_| true)
+    }
+
+    fn release_where(&mut self, select: impl Fn(EmulationHandle) -> bool) -> usize {
+        let mut held: Vec<(Held, EmulationHandle)> = self
+            .down
+            .iter()
+            .filter(|(_, &owner)| select(owner))
+            .map(|(&h, &owner)| (h, owner))
+            .collect();
         // deterministic order: refused releases first (oldest first), then the rest
-        held.sort_by_key(|h| {
+        held.sort_by_key(|(h, _)| {
             self.pending
                 .iter()
                 .position(|p| p == h)
                 .unwrap_or(usize::MAX)
         });
-        for h in held {
+        for (h, owner) in held {
             let action = h.release();
             let outcome = (self.sink)(action);
-            self.record(action, outcome);
+            self.record(owner, action, outcome);
         }
-        let stuck = self.down.len();
+        let stuck = self.down.values().filter(|&&owner| select(owner)).count();
         if stuck > 0 {
             log::warn!("{stuck} key(s)/button(s) could not be released and may be stuck");
         }
         stuck
     }
 
-    #[cfg(test)]
-    fn is_down(&self, key: u32) -> bool {
-        self.down.contains(&Held::Key(key))
+    /// is a release the OS refused still waiting to be retried
+    pub(crate) fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
     }
 
-    fn retry_pending(&mut self) {
+    /// Retry the releases the OS refused, oldest first, stopping at the first refusal
+    /// (one syscall while still blocked).
+    pub(crate) fn retry_pending(&mut self) {
         while let Some(&h) = self.pending.first() {
+            let owner = self.down.get(&h).copied().unwrap_or_default();
             let action = h.release();
             let outcome = (self.sink)(action);
-            self.record(action, outcome);
+            self.record(owner, action, outcome);
             if outcome == Outcome::Refused {
                 // still blocked: do not spend one syscall per pending input
                 return;
@@ -159,7 +192,12 @@ impl<S: Fn(Action) -> Outcome> Injector<S> {
         }
     }
 
-    fn record(&mut self, action: Action, outcome: Outcome) {
+    #[cfg(test)]
+    fn is_down(&self, key: u32) -> bool {
+        self.down.contains_key(&Held::Key(key))
+    }
+
+    fn record(&mut self, handle: EmulationHandle, action: Action, outcome: Outcome) {
         match outcome {
             Outcome::Sent => {
                 if self.episode.accepted() {
@@ -183,7 +221,7 @@ impl<S: Fn(Action) -> Outcome> Injector<S> {
         };
         match (down, outcome) {
             (true, Outcome::Sent) => {
-                self.down.insert(held);
+                self.down.insert(held, handle);
                 self.pending.retain(|p| *p != held);
             }
             // a refused press never reached the OS, nothing to remember
@@ -196,11 +234,28 @@ impl<S: Fn(Action) -> Outcome> Injector<S> {
                 // remember so the release is retried; a refused release of something we
                 // never pressed (the key was already down locally) is still retried
                 // harmlessly, a key-up for a key that is up does nothing
-                self.down.insert(held);
+                self.down.entry(held).or_insert(handle);
                 if !self.pending.contains(&held) {
                     self.pending.push(held);
                 }
             }
+        }
+    }
+}
+
+/// Retry refused releases every `interval` until none is pending. Meant to run as a
+/// task for as long as something is pending, also after the handle that pressed the
+/// input is gone. The lock is never held across an `await`.
+pub(crate) async fn retry_pending_releases<S: Fn(Action) -> Outcome>(
+    injector: &Mutex<Injector<S>>,
+    interval: Duration,
+) {
+    loop {
+        tokio::time::sleep(interval).await;
+        let mut injector = injector.lock().unwrap_or_else(|e| e.into_inner());
+        injector.retry_pending();
+        if !injector.has_pending() {
+            return;
         }
     }
 }
@@ -237,6 +292,7 @@ mod tests {
         (os, inj)
     }
 
+    const H: EmulationHandle = 0;
     const A: u32 = 30;
     const B: u32 = 48;
     const LEFT: u32 = 0x110;
@@ -248,14 +304,14 @@ mod tests {
     #[test]
     fn refused_release_is_retried_before_the_next_input() {
         let (os, mut inj) = setup();
-        assert_eq!(inj.submit(key(A, true)), Outcome::Sent);
+        assert_eq!(inj.submit(H, key(A, true)), Outcome::Sent);
         os.blocked.set(true);
-        assert_eq!(inj.submit(key(A, false)), Outcome::Refused);
+        assert_eq!(inj.submit(H, key(A, false)), Outcome::Refused);
         assert!(inj.is_down(A), "refused release must stay remembered");
 
         os.blocked.set(false);
         os.sent.borrow_mut().clear();
-        inj.submit(Action::Motion { dx: 1, dy: 1 });
+        inj.submit(H, Action::Motion { dx: 1, dy: 1 });
         assert_eq!(
             *os.sent.borrow(),
             vec![key(A, false), Action::Motion { dx: 1, dy: 1 }],
@@ -267,18 +323,24 @@ mod tests {
     #[test]
     fn refused_button_release_is_retried_too() {
         let (os, mut inj) = setup();
-        inj.submit(Action::Button {
-            button: LEFT,
-            down: true,
-        });
+        inj.submit(
+            H,
+            Action::Button {
+                button: LEFT,
+                down: true,
+            },
+        );
         os.blocked.set(true);
-        inj.submit(Action::Button {
-            button: LEFT,
-            down: false,
-        });
+        inj.submit(
+            H,
+            Action::Button {
+                button: LEFT,
+                down: false,
+            },
+        );
         os.blocked.set(false);
         os.sent.borrow_mut().clear();
-        inj.submit(key(B, true));
+        inj.submit(H, key(B, true));
         assert_eq!(
             os.sent.borrow()[0],
             Action::Button {
@@ -291,10 +353,10 @@ mod tests {
     #[test]
     fn release_all_retries_refused_and_releases_the_rest() {
         let (os, mut inj) = setup();
-        inj.submit(key(A, true));
-        inj.submit(key(B, true));
+        inj.submit(H, key(A, true));
+        inj.submit(H, key(B, true));
         os.blocked.set(true);
-        inj.submit(key(A, false));
+        inj.submit(H, key(A, false));
         os.blocked.set(false);
         os.sent.borrow_mut().clear();
         assert_eq!(inj.release_all(), 0);
@@ -307,7 +369,7 @@ mod tests {
     #[test]
     fn release_all_reports_what_stays_stuck_while_blocked() {
         let (os, mut inj) = setup();
-        inj.submit(key(A, true));
+        inj.submit(H, key(A, true));
         os.blocked.set(true);
         assert_eq!(inj.release_all(), 1);
         // and a later attempt still works
@@ -319,7 +381,7 @@ mod tests {
     fn refused_press_is_not_remembered_as_held() {
         let (os, mut inj) = setup();
         os.blocked.set(true);
-        assert_eq!(inj.submit(key(A, true)), Outcome::Refused);
+        assert_eq!(inj.submit(H, key(A, true)), Outcome::Refused);
         os.blocked.set(false);
         os.sent.borrow_mut().clear();
         assert_eq!(inj.release_all(), 0);
@@ -329,14 +391,14 @@ mod tests {
     #[test]
     fn blocked_input_is_one_attempt_per_event_and_pending_costs_one_call() {
         let (os, mut inj) = setup();
-        inj.submit(key(A, true));
-        inj.submit(key(B, true));
+        inj.submit(H, key(A, true));
+        inj.submit(H, key(B, true));
         os.blocked.set(true);
-        inj.submit(key(A, false));
-        inj.submit(key(B, false));
+        inj.submit(H, key(A, false));
+        inj.submit(H, key(B, false));
         os.calls.set(0);
         for _ in 0..100 {
-            inj.submit(Action::Motion { dx: 1, dy: 0 });
+            inj.submit(H, Action::Motion { dx: 1, dy: 0 });
         }
         // 1 retry (stops at first refusal) + 1 for the motion itself, per event
         assert_eq!(os.calls.get(), 200);
@@ -357,33 +419,33 @@ mod tests {
     fn repeat_stops_when_refused_or_released() {
         let (os, mut inj) = setup();
         assert!(!inj.repeat_key(A), "not held");
-        inj.submit(key(A, true));
+        inj.submit(H, key(A, true));
         assert!(inj.repeat_key(A));
         os.blocked.set(true);
         assert!(!inj.repeat_key(A), "refusal stops the repeat task");
         assert!(inj.is_down(A), "repeat refusal does not forget the key");
         os.blocked.set(false);
-        inj.submit(key(A, false));
+        inj.submit(H, key(A, false));
         assert!(!inj.repeat_key(A));
     }
 
     #[test]
     fn unmapped_input_is_ignored() {
         let mut inj = Injector::new(|_| Outcome::Unmapped);
-        assert_eq!(inj.submit(key(9999, true)), Outcome::Unmapped);
+        assert_eq!(inj.submit(H, key(9999, true)), Outcome::Unmapped);
         assert_eq!(inj.release_all(), 0);
     }
 
     #[test]
     fn duplicate_refused_releases_are_queued_once() {
         let (os, mut inj) = setup();
-        inj.submit(key(A, true));
+        inj.submit(H, key(A, true));
         os.blocked.set(true);
-        inj.submit(key(A, false));
-        inj.submit(key(A, false));
+        inj.submit(H, key(A, false));
+        inj.submit(H, key(A, false));
         os.blocked.set(false);
         os.sent.borrow_mut().clear();
-        inj.submit(Action::Motion { dx: 0, dy: 0 });
+        inj.submit(H, Action::Motion { dx: 0, dy: 0 });
         let ups = os
             .sent
             .borrow()
@@ -391,5 +453,104 @@ mod tests {
             .filter(|a| **a == key(A, false))
             .count();
         assert_eq!(ups, 1);
+    }
+
+    #[test]
+    fn releasing_one_handle_leaves_what_another_holds() {
+        let (os, mut inj) = setup();
+        inj.submit(1, key(A, true));
+        inj.submit(2, key(B, true));
+        inj.submit(
+            2,
+            Action::Button {
+                button: LEFT,
+                down: true,
+            },
+        );
+        os.sent.borrow_mut().clear();
+
+        assert_eq!(inj.release_handle(1), 0);
+        assert_eq!(*os.sent.borrow(), vec![key(A, false)]);
+        assert!(!inj.is_down(A));
+        assert!(inj.is_down(B), "the other handle's key is still down");
+
+        // and the other handle's inputs are released with that handle
+        os.sent.borrow_mut().clear();
+        assert_eq!(inj.release_handle(2), 0);
+        assert_eq!(os.sent.borrow().len(), 2);
+        assert!(!inj.is_down(B));
+    }
+
+    #[test]
+    fn a_key_pressed_again_by_another_handle_belongs_to_it() {
+        // reconnect: the new session presses the key the old one still holds
+        let (os, mut inj) = setup();
+        inj.submit(1, key(A, true));
+        inj.submit(2, key(A, true));
+        os.sent.borrow_mut().clear();
+        assert_eq!(inj.release_handle(1), 0);
+        assert!(os.sent.borrow().is_empty());
+        assert!(inj.is_down(A));
+        assert_eq!(inj.release_handle(2), 0);
+        assert_eq!(*os.sent.borrow(), vec![key(A, false)]);
+    }
+
+    #[test]
+    fn a_refused_release_of_a_destroyed_handle_stays_pending_and_only_that() {
+        let (os, mut inj) = setup();
+        inj.submit(1, key(A, true));
+        inj.submit(2, key(B, true));
+        os.blocked.set(true);
+        assert_eq!(inj.release_handle(1), 1);
+        assert!(inj.has_pending());
+        os.blocked.set(false);
+        os.sent.borrow_mut().clear();
+        inj.retry_pending();
+        assert_eq!(*os.sent.borrow(), vec![key(A, false)]);
+        assert!(!inj.has_pending());
+        assert!(inj.is_down(B));
+    }
+
+    #[tokio::test]
+    async fn refused_releases_are_retried_on_a_timer_without_further_input() {
+        let (os, inj) = setup();
+        let inj = Mutex::new(inj);
+        inj.lock().unwrap().submit(H, key(A, true));
+        os.blocked.set(true);
+        // the handle is destroyed while the OS refuses the release
+        assert_eq!(inj.lock().unwrap().release_handle(H), 1);
+        os.calls.set(0);
+
+        let interval = Duration::from_millis(10);
+        let task = retry_pending_releases(&inj, interval);
+        tokio::pin!(task);
+        // still blocked: keeps going, one attempt per tick, nothing else
+        assert!(
+            tokio::time::timeout(Duration::from_millis(105), task.as_mut())
+                .await
+                .is_err()
+        );
+        assert!(os.calls.get() <= 10, "{} attempts", os.calls.get());
+        assert!(inj.lock().unwrap().has_pending());
+
+        // accepted again: released and the task ends by itself
+        os.blocked.set(false);
+        tokio::time::timeout(Duration::from_secs(5), task.as_mut())
+            .await
+            .expect("the retry task must stop once nothing is pending");
+        assert_eq!(*os.sent.borrow(), vec![key(A, true), key(A, false)]);
+        assert!(!inj.lock().unwrap().has_pending());
+    }
+
+    #[tokio::test]
+    async fn the_retry_task_with_nothing_left_pending_ends_after_one_tick() {
+        let (_os, inj) = setup();
+        let inj = Mutex::new(inj);
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            retry_pending_releases(&inj, Duration::from_millis(1)),
+        )
+        .await
+        .unwrap();
     }
 }

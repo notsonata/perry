@@ -21,7 +21,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{XBUTTON1, XBUTTON2};
 
 use super::{Emulation, EmulationHandle};
-use crate::held_input::{Action, Injector, Outcome};
+use crate::held_input::{Action, Injector, Outcome, RETRY_INTERVAL, retry_pending_releases};
 
 const DEFAULT_REPEAT_DELAY: Duration = Duration::from_millis(500);
 const DEFAULT_REPEAT_INTERVAL: Duration = Duration::from_millis(32);
@@ -34,8 +34,11 @@ fn lock(injector: &Shared) -> MutexGuard<'_, WinInjector> {
 }
 
 pub(crate) struct WindowsEmulation {
-    repeat_task: Option<AbortHandle>,
-    /// shared with the repeat task; see `held_input` for the refusal handling
+    /// the repeating key's task, and the handle that pressed the key
+    repeat_task: Option<(EmulationHandle, AbortHandle)>,
+    /// retries refused releases while any is pending, see `held_input`
+    retry_task: Option<AbortHandle>,
+    /// shared with the tasks; see `held_input` for the refusal handling
     injector: Shared,
 }
 
@@ -43,28 +46,40 @@ impl WindowsEmulation {
     pub(crate) fn new() -> Result<Self, WindowsEmulationCreationError> {
         Ok(Self {
             repeat_task: None,
+            retry_task: None,
             injector: Arc::new(Mutex::new(Injector::new(send_action))),
         })
     }
 
-    fn submit(&self, action: Action) -> Outcome {
-        lock(&self.injector).submit(action)
+    fn submit(&mut self, handle: EmulationHandle, action: Action) -> Outcome {
+        let outcome = lock(&self.injector).submit(handle, action);
+        if outcome == Outcome::Refused {
+            self.ensure_retry_task();
+        }
+        outcome
     }
 }
 
 #[async_trait]
 impl Emulation for WindowsEmulation {
-    async fn consume(&mut self, event: Event, _: EmulationHandle) -> Result<(), EmulationError> {
+    async fn consume(
+        &mut self,
+        event: Event,
+        handle: EmulationHandle,
+    ) -> Result<(), EmulationError> {
         // `SendInput` refusals (UIPI, secure desktop) are handled in `Injector`: one attempt
         // per event, refused releases are retried, the log is not flooded. They are not
         // reported as errors because nothing the caller could do would help.
         match event {
             Event::Pointer(pointer_event) => match pointer_event {
                 PointerEvent::Motion { time: _, dx, dy } => {
-                    self.submit(Action::Motion {
-                        dx: dx as i32,
-                        dy: dy as i32,
-                    });
+                    self.submit(
+                        handle,
+                        Action::Motion {
+                            dx: dx as i32,
+                            dy: dy as i32,
+                        },
+                    );
                 }
                 PointerEvent::Button {
                     time: _,
@@ -72,10 +87,13 @@ impl Emulation for WindowsEmulation {
                     state,
                 } => match state {
                     0 | 1 => {
-                        self.submit(Action::Button {
-                            button,
-                            down: state == 1,
-                        });
+                        self.submit(
+                            handle,
+                            Action::Button {
+                                button,
+                                down: state == 1,
+                            },
+                        );
                     }
                     _ => {}
                 },
@@ -84,13 +102,16 @@ impl Emulation for WindowsEmulation {
                     axis,
                     value,
                 } => {
-                    self.submit(Action::Scroll {
-                        axis,
-                        value: value as i32,
-                    });
+                    self.submit(
+                        handle,
+                        Action::Scroll {
+                            axis,
+                            value: value as i32,
+                        },
+                    );
                 }
                 PointerEvent::AxisDiscrete120 { axis, value } => {
-                    self.submit(Action::Scroll { axis, value });
+                    self.submit(handle, Action::Scroll { axis, value });
                 }
             },
             Event::Keyboard(keyboard_event) => match keyboard_event {
@@ -102,13 +123,16 @@ impl Emulation for WindowsEmulation {
                     // there can only be one repeating key and it's
                     // always the last to be pressed
                     self.kill_repeat_task();
-                    let outcome = self.submit(Action::Key {
-                        key,
-                        down: state != 0,
-                    });
+                    let outcome = self.submit(
+                        handle,
+                        Action::Key {
+                            key,
+                            down: state != 0,
+                        },
+                    );
                     // only repeat a key the OS actually accepted
                     if state == 1 && outcome == Outcome::Sent {
-                        self.spawn_repeat_task(key);
+                        self.spawn_repeat_task(handle, key);
                     }
                 }
                 KeyboardEvent::Modifiers { .. } => {}
@@ -120,25 +144,29 @@ impl Emulation for WindowsEmulation {
 
     async fn create(&mut self, _handle: EmulationHandle) {}
 
-    async fn destroy(&mut self, _handle: EmulationHandle) {
-        // Windows input state is global, not per handle, so this releases everything
-        // still held. `InputEmulation::destroy` has normally released the handle's keys
-        // already, this covers refused releases and buttons.
-        self.release_held();
+    async fn destroy(&mut self, handle: EmulationHandle) {
+        // Windows input state is global, but only what this handle pressed is released:
+        // another session of the same peer may hold keys already (reconnect from a new
+        // port). `InputEmulation::destroy` has normally released the handle's keys
+        // already, this covers refused releases and buttons. A release the OS refuses
+        // stays pending and is retried on a timer, also with the handle gone.
+        if self.repeat_task.as_ref().is_some_and(|(h, _)| *h == handle) {
+            self.kill_repeat_task();
+        }
+        lock(&self.injector).release_handle(handle);
+        self.ensure_retry_task();
     }
 
     async fn terminate(&mut self) {
-        self.release_held();
+        self.kill_repeat_task();
+        lock(&self.injector).release_all();
+        // nothing will be left to retry on
+        self.kill_retry_task();
     }
 }
 
 impl WindowsEmulation {
-    fn release_held(&mut self) {
-        self.kill_repeat_task();
-        lock(&self.injector).release_all();
-    }
-
-    fn spawn_repeat_task(&mut self, key: u32) {
+    fn spawn_repeat_task(&mut self, handle: EmulationHandle, key: u32) {
         let injector = Arc::clone(&self.injector);
         let repeat_task = tokio::task::spawn_local(async move {
             tokio::time::sleep(DEFAULT_REPEAT_DELAY).await;
@@ -148,11 +176,33 @@ impl WindowsEmulation {
                 tokio::time::sleep(DEFAULT_REPEAT_INTERVAL).await;
             }
         });
-        self.repeat_task = Some(repeat_task.abort_handle());
+        self.repeat_task = Some((handle, repeat_task.abort_handle()));
     }
 
     fn kill_repeat_task(&mut self) {
-        if let Some(task) = self.repeat_task.take() {
+        if let Some((_, task)) = self.repeat_task.take() {
+            task.abort();
+        }
+    }
+
+    /// Start the task that retries refused releases, unless it runs or nothing is
+    /// pending. The task ends by itself once everything is released.
+    fn ensure_retry_task(&mut self) {
+        if !lock(&self.injector).has_pending() {
+            return;
+        }
+        if self.retry_task.as_ref().is_some_and(|t| !t.is_finished()) {
+            return;
+        }
+        let injector = Arc::clone(&self.injector);
+        let task = tokio::task::spawn_local(async move {
+            retry_pending_releases(&injector, RETRY_INTERVAL).await;
+        });
+        self.retry_task = Some(task.abort_handle());
+    }
+
+    fn kill_retry_task(&mut self) {
+        if let Some(task) = self.retry_task.take() {
             task.abort();
         }
     }
@@ -161,6 +211,7 @@ impl WindowsEmulation {
 impl Drop for WindowsEmulation {
     fn drop(&mut self) {
         self.kill_repeat_task();
+        self.kill_retry_task();
     }
 }
 

@@ -7,7 +7,7 @@ use lan_mouse_proto::{Position, ProtoEvent};
 use local_channel::mpsc::{Receiver, Sender, channel};
 use std::{
     cell::Cell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::SocketAddr,
     rc::Rc,
     time::{Duration, Instant},
@@ -91,6 +91,7 @@ impl Emulation {
             event_tx,
             incoming,
             fingerprints: HashMap::new(),
+            input_gate: Default::default(),
         };
         let task = spawn_local(emulation_task.run());
         Self {
@@ -151,6 +152,7 @@ struct ListenTask {
     incoming: IncomingConfig,
     /// certificate fingerprint of every connected peer, by address
     fingerprints: HashMap<SocketAddr, String>,
+    input_gate: InputGate,
 }
 
 impl ListenTask {
@@ -177,6 +179,7 @@ impl ListenTask {
                 .is_none()
             {
                 self.fingerprints.remove(&addr);
+                self.input_gate.forget(addr);
                 self.emulation_proxy.set_settings(addr, None);
             }
         }
@@ -191,21 +194,33 @@ impl ListenTask {
                 e = self.listener.next() => {match e {
                     Some(ListenEvent::Msg { event, addr }) => {
                         log::trace!("{event} <-<-<-<-<- {addr}");
+                        // a connection that has gone must not act any more
+                        if !self.fingerprints.contains_key(&addr) {
+                            log::debug!("ignoring {event} from {addr}: no longer connected");
+                            continue;
+                        }
                         last_response.insert(addr, Instant::now());
                         match event {
                             ProtoEvent::Enter(pos) => {
                                 if let Some(fingerprint) = self.listener.get_certificate_fingerprint(addr).await {
                                     log::info!("releasing capture: {addr} entered this device");
+                                    for other in self.input_gate.enter(&self.fingerprints, addr) {
+                                        log::debug!("releasing keys: the peer now uses {addr}, not {other}");
+                                        self.emulation_proxy.remove(other);
+                                    }
+                                    self.emulation_proxy.new_session(addr);
                                     self.event_tx.send(EmulationEvent::ReleaseNotify).expect("channel closed");
                                     self.listener.reply(addr, ProtoEvent::Ack(0)).await;
                                     self.event_tx.send(EmulationEvent::Entered{addr, pos: to_ipc_pos(pos), fingerprint}).expect("channel closed");
                                 }
                             }
                             ProtoEvent::Leave(_) => {
+                                self.input_gate.close(addr);
                                 self.emulation_proxy.remove(addr);
                                 self.listener.reply(addr, ProtoEvent::Ack(0)).await;
                             }
-                            ProtoEvent::Input(event) => self.emulation_proxy.consume(event, addr),
+                            ProtoEvent::Input(event) if self.input_gate.is_open(addr) => self.emulation_proxy.consume(event, addr),
+                            ProtoEvent::Input(_) => {}
                             ProtoEvent::Ping => self.listener.reply(addr, ProtoEvent::Pong(self.emulation_proxy.emulation_active.get())).await,
                             // Peer's version handshake. Echo our own
                             // commit back so the peer's connect-side
@@ -226,6 +241,7 @@ impl ListenTask {
                         }
                     }
                     Some(ListenEvent::Accept { addr, fingerprint }) => {
+                        self.input_gate.forget(addr);
                         self.fingerprints.insert(addr, fingerprint.clone());
                         self.apply_incoming(addr);
                         self.event_tx.send(EmulationEvent::Connected { addr, fingerprint }).expect("channel closed");
@@ -245,7 +261,13 @@ impl ListenTask {
                     // reenable emulation
                     EmulationRequest::Reenable => self.emulation_proxy.reenable(),
                     // notify the other end that we hit a barrier (should release capture)
-                    EmulationRequest::Release(addr) => self.listener.reply(addr, ProtoEvent::Leave(0)).await,
+                    EmulationRequest::Release(addr) => {
+                        // we initiate the handoff: whatever the peer holds is released
+                        // here right away instead of when its Leave arrives (if it does)
+                        self.input_gate.close(addr);
+                        self.emulation_proxy.release_keys(addr);
+                        self.listener.reply(addr, ProtoEvent::Leave(0)).await;
+                    }
                     EmulationRequest::ChangePort(port) => {
                         self.listener.request_port_change(port);
                         let result = self.listener.port_changed().await;
@@ -292,6 +314,10 @@ pub(crate) struct EmulationProxy {
 enum ProxyRequest {
     Input(Event, SocketAddr),
     Remove(SocketAddr),
+    /// release every key and button the peer holds, keeping its handle
+    ReleaseKeys(SocketAddr),
+    /// the peer entered this device (again)
+    NewSession(SocketAddr),
     /// how input from this peer is transformed; `None` once the peer is gone
     Settings(SocketAddr, Option<PeerSettings>),
     Terminate,
@@ -349,6 +375,18 @@ impl EmulationProxy {
             .expect("channel closed");
     }
 
+    fn release_keys(&self, addr: SocketAddr) {
+        self.request_tx
+            .send(ProxyRequest::ReleaseKeys(addr))
+            .expect("channel closed");
+    }
+
+    fn new_session(&self, addr: SocketAddr) {
+        self.request_tx
+            .send(ProxyRequest::NewSession(addr))
+            .expect("channel closed");
+    }
+
     /// Set (or, with `None`, forget) the settings for input from `addr`. Sent
     /// even while emulation is disabled; they are cached and applied once a
     /// handle exists.
@@ -400,6 +438,8 @@ impl EmulationTask {
                     ProxyRequest::Terminate => return,
                     ProxyRequest::Input(..) => { /* emulation inactive => ignore */ }
                     ProxyRequest::Remove(..) => { /* emulation inactive => ignore */ }
+                    ProxyRequest::ReleaseKeys(..) | ProxyRequest::NewSession(..) => { /* emulation inactive => ignore */
+                    }
                     ProxyRequest::Settings(addr, settings) => {
                         cache_settings(&mut self.settings, addr, settings)
                     }
@@ -483,6 +523,16 @@ impl EmulationTask {
                             emulation.destroy(handle).await;
                         }
                     }
+                    ProxyRequest::ReleaseKeys(addr) => {
+                        if let Some(&handle) = self.handles.get(&addr) {
+                            emulation.release_keys(handle).await?;
+                        }
+                    }
+                    ProxyRequest::NewSession(addr) => {
+                        if let Some(&handle) = self.handles.get(&addr) {
+                            emulation.new_session(handle);
+                        }
+                    }
                     ProxyRequest::Settings(addr, settings) => {
                         cache_settings(&mut self.settings, addr, settings);
                         if let Some(&handle) = self.handles.get(&addr) {
@@ -496,6 +546,56 @@ impl EmulationTask {
                 },
             }
         }
+    }
+}
+
+/// Decides which connections may send input.
+///
+/// A peer can have several connections at once: it reconnected from a new port
+/// before the old one timed out, or it dialed two of our addresses and kept one.
+/// Which one it uses shows only when it enters through it. Closing a connection's
+/// input (instead of the connection) keeps its pings answered either way.
+#[derive(Default)]
+struct InputGate {
+    closed: HashSet<SocketAddr>,
+}
+
+impl InputGate {
+    /// The peer entered through `addr`: only this one of its connections may
+    /// send input. Returns the others, whose held input has to be released.
+    fn enter(
+        &mut self,
+        fingerprints: &HashMap<SocketAddr, String>,
+        addr: SocketAddr,
+    ) -> Vec<SocketAddr> {
+        self.closed.remove(&addr);
+        let Some(peer) = fingerprints.get(&addr) else {
+            return vec![];
+        };
+        let mut others = fingerprints
+            .iter()
+            .filter(|&(&other, fp)| other != addr && fp == peer)
+            .map(|(&other, _)| other)
+            .filter(|other| !self.closed.contains(other))
+            .collect::<Vec<_>>();
+        others.sort();
+        self.closed.extend(&others);
+        others
+    }
+
+    /// Control was handed over: input still on its way must not press anything
+    /// again. The next `Enter` reopens the connection.
+    fn close(&mut self, addr: SocketAddr) {
+        self.closed.insert(addr);
+    }
+
+    fn is_open(&self, addr: SocketAddr) -> bool {
+        !self.closed.contains(&addr)
+    }
+
+    /// the address is gone or belongs to a new connection
+    fn forget(&mut self, addr: SocketAddr) {
+        self.closed.remove(&addr);
     }
 }
 
@@ -519,6 +619,7 @@ async fn wait_for_termination(
             ProxyRequest::Terminate => return,
             ProxyRequest::Input(_, _) => continue,
             ProxyRequest::Remove(_) => continue,
+            ProxyRequest::ReleaseKeys(_) | ProxyRequest::NewSession(_) => continue,
             ProxyRequest::Reenable => continue,
             ProxyRequest::Settings(addr, s) => cache_settings(settings, addr, s),
         }
@@ -554,5 +655,47 @@ impl<T> Drop for DropGuard<T> {
         self.tx
             .send(self.on_drop.take().expect("item"))
             .expect("channel closed");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn addr(port: u16) -> SocketAddr {
+        SocketAddr::from(([192, 168, 1, 7], port))
+    }
+
+    #[test]
+    fn only_the_connection_entered_through_may_send_input() {
+        let fingerprints = HashMap::from([
+            (addr(1000), "mac".to_string()),
+            (addr(1001), "mac".to_string()),
+            (addr(2000), "other".to_string()),
+        ]);
+        let mut gate = InputGate::default();
+        assert_eq!(gate.enter(&fingerprints, addr(1000)), [addr(1001)]);
+        assert!(gate.is_open(addr(1000)) && !gate.is_open(addr(1001)));
+        assert!(gate.is_open(addr(2000)), "other peers are unaffected");
+        // a repeated `Enter` releases nothing again
+        assert!(gate.enter(&fingerprints, addr(1000)).is_empty());
+        // the peer moves on to its other connection
+        assert_eq!(gate.enter(&fingerprints, addr(1001)), [addr(1000)]);
+        assert!(gate.is_open(addr(1001)) && !gate.is_open(addr(1000)));
+    }
+
+    #[test]
+    fn late_input_after_a_handoff_is_dropped_until_the_next_enter() {
+        let fingerprints = HashMap::from([(addr(1000), "mac".to_string())]);
+        let mut gate = InputGate::default();
+        assert!(gate.is_open(addr(1000)));
+        gate.close(addr(1000));
+        assert!(!gate.is_open(addr(1000)));
+        assert!(gate.enter(&fingerprints, addr(1000)).is_empty());
+        assert!(gate.is_open(addr(1000)));
+        // a new connection may reuse the address of a closed one
+        gate.close(addr(1000));
+        gate.forget(addr(1000));
+        assert!(gate.is_open(addr(1000)));
     }
 }

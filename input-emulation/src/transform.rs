@@ -13,7 +13,7 @@
 //! (KhacPM, Teng Lin), re-keyed onto the receiver and made per peer. The
 //! held-button tracking follows #572 (zhoujinze).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::{self, Display};
 
 use input_event::{Event, KeyboardEvent, PointerEvent, scancode::Linux};
@@ -178,6 +178,13 @@ pub(crate) struct PeerTransform {
     emulated: BTreeMap<u32, usize>,
     /// mouse buttons that are held down
     buttons: BTreeSet<u32>,
+    /// Source keys that were flushed by [`Self::release_all`] (settings reload,
+    /// control handed back) and may still be physically down on the peer. Their
+    /// auto-repeats are not presses, and their final release is not forwarded
+    /// again. Forgotten on the physical release, and by [`Self::new_session`].
+    flushed_keys: HashSet<u32>,
+    /// same for mouse buttons
+    flushed_buttons: BTreeSet<u32>,
 }
 
 impl PeerTransform {
@@ -230,6 +237,10 @@ impl PeerTransform {
                 state,
             }) => {
                 if state != 0 {
+                    if self.flushed_buttons.contains(&button) {
+                        // still the press that was flushed
+                        return None;
+                    }
                     // a press of a button that is already down is dropped
                     self.buttons
                         .insert(button)
@@ -242,6 +253,10 @@ impl PeerTransform {
                     // Always forwarded, as before this module existed: a
                     // release for a button we did not see pressed (e.g. the
                     // press predates a settings change) must not be swallowed.
+                    // The release of a flushed button was already emulated.
+                    if self.flushed_buttons.remove(&button) {
+                        return None;
+                    }
                     self.buttons.remove(&button);
                     Some(event)
                 }
@@ -270,8 +285,8 @@ impl PeerTransform {
     }
 
     fn press_key(&mut self, time: u32, key: u32, state: u8) -> Option<Event> {
-        if self.keys.contains_key(&key) {
-            // double press
+        if self.keys.contains_key(&key) || self.flushed_keys.contains(&key) {
+            // double press, or the auto-repeat of a key that was flushed
             return None;
         }
         let emulated = self.settings.map_key(key);
@@ -287,6 +302,8 @@ impl PeerTransform {
     }
 
     fn release_key(&mut self, time: u32, key: u32) -> Option<Event> {
+        // the physical release of a flushed key: already emulated
+        self.flushed_keys.remove(&key);
         // release of a key that is not held (or was already released)
         let emulated = self.keys.remove(&key)?;
         let holders = self.emulated.get_mut(&emulated)?;
@@ -303,10 +320,22 @@ impl PeerTransform {
         }))
     }
 
+    /// A new session with the peer begins: nothing flushed earlier can still be
+    /// waiting for its release (it may have been lost).
+    pub(crate) fn new_session(&mut self) {
+        self.flushed_keys.clear();
+        self.flushed_buttons.clear();
+    }
+
     /// Releases for everything currently emulated as held (keys, then
     /// buttons), and forget about it. Does not include the modifier mask reset;
     /// see [`crate::InputEmulation::release_keys`].
+    ///
+    /// The physical keys and buttons stay remembered as flushed until they are
+    /// physically released.
     pub(crate) fn release_all(&mut self) -> Vec<Event> {
+        self.flushed_keys.extend(self.keys.keys());
+        self.flushed_buttons.extend(self.buttons.iter());
         self.keys.clear();
         let keys = std::mem::take(&mut self.emulated)
             .into_keys()
@@ -592,7 +621,11 @@ mod tests {
         t.transform(button(BTN_LEFT, 1));
         let releases = t.set_settings(PeerSettings::new([(Meta, Alt)], false, false));
         assert_eq!(releases, vec![key_release(LCTRL), button_release(BTN_LEFT)]);
-        // new settings are active, old held state is gone
+        // old held state is gone; the key is still physically down, so its
+        // repeat is not a press and its release is not forwarded
+        assert_eq!(t.transform(key(LMETA, 1)), None);
+        assert_eq!(t.transform(key(LMETA, 0)), None);
+        // new settings are active
         assert_eq!(t.transform(key(LMETA, 1)), Some(key(LALT, 1)));
         assert_eq!(t.transform(key(LMETA, 0)), Some(key(LALT, 0)));
     }
@@ -664,5 +697,54 @@ mod tests {
         assert_eq!(t.transform(button(BTN_LEFT, 1)), Some(button(BTN_LEFT, 1)));
         assert_eq!(t.transform(button(BTN_LEFT, 0)), Some(button(BTN_LEFT, 0)));
         assert!(t.release_all().is_empty());
+    }
+
+    #[test]
+    fn a_flushed_key_is_not_pressed_again_by_its_auto_repeat() {
+        // Cmd+S held while the settings reload
+        let mut t = remap(&[(Meta, Ctrl)]);
+        t.transform(key(LMETA, 1));
+        t.transform(key(A, 1));
+        let releases = t.set_settings(PeerSettings::new([(Meta, Alt)], false, false));
+        assert_eq!(releases.len(), 2);
+        // the repeats of the still held keys are not fresh presses
+        assert_eq!(t.transform(key(A, 1)), None);
+        assert_eq!(t.transform(key(A, 1)), None);
+        assert_eq!(t.transform(key(LMETA, 1)), None);
+        assert!(!t.has_pressed_keys());
+        // the physical releases are not forwarded (again) ...
+        assert_eq!(t.transform(key(A, 0)), None);
+        assert_eq!(t.transform(key(LMETA, 0)), None);
+        // ... and afterwards the keys work normally under the new settings
+        assert_eq!(t.transform(key(LMETA, 1)), Some(key(LALT, 1)));
+        assert_eq!(t.transform(key(A, 1)), Some(key(A, 1)));
+    }
+
+    #[test]
+    fn a_flushed_button_is_swallowed_until_released_but_other_releases_are_not() {
+        let mut t = PeerTransform::default();
+        t.transform(button(BTN_LEFT, 1));
+        assert_eq!(t.release_all(), vec![button_release(BTN_LEFT)]);
+        assert_eq!(t.transform(button(BTN_LEFT, 1)), None);
+        assert_eq!(t.transform(button(BTN_LEFT, 0)), None);
+        // a release nobody has seen the press of is still forwarded
+        assert_eq!(
+            t.transform(button(BTN_RIGHT, 0)),
+            Some(button(BTN_RIGHT, 0))
+        );
+        assert_eq!(t.transform(button(BTN_LEFT, 0)), Some(button(BTN_LEFT, 0)));
+        // the flushed button is a normal one again
+        assert_eq!(t.transform(button(BTN_LEFT, 1)), Some(button(BTN_LEFT, 1)));
+    }
+
+    #[test]
+    fn a_new_session_forgets_flushed_input_so_a_lost_release_cannot_block_a_key() {
+        let mut t = PeerTransform::default();
+        t.transform(key(A, 1));
+        t.release_all();
+        assert_eq!(t.transform(key(A, 1)), None);
+        // the release of A was lost; the peer starts over
+        t.new_session();
+        assert_eq!(t.transform(key(A, 1)), Some(key(A, 1)));
     }
 }

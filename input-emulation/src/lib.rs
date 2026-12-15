@@ -223,6 +223,14 @@ impl InputEmulation {
         Ok(())
     }
 
+    /// A new session with the peer behind `handle` begins. Input that was
+    /// flushed earlier and is still waiting for its physical release is forgotten.
+    pub fn new_session(&mut self, handle: EmulationHandle) {
+        if let Some(peer) = self.peers.get_mut(&handle) {
+            peer.new_session();
+        }
+    }
+
     pub fn has_pressed_keys(&self, handle: EmulationHandle) -> bool {
         self.peers
             .get(&handle)
@@ -560,5 +568,69 @@ mod tests {
         e.set_settings(5, cmd_to_ctrl()).await.unwrap();
         e.consume(key(A, 1), 5).await.unwrap();
         assert!(drain(&log).is_empty());
+    }
+
+    #[tokio::test]
+    async fn reloading_settings_over_held_keys_does_not_type_them() {
+        // Cmd+S over the remote keyboard saves the config, which reloads it
+        let (mut e, log) = emulation();
+        e.create(0).await;
+        e.set_settings(0, cmd_to_ctrl()).await.unwrap();
+        e.consume(key(LMETA, 1), 0).await.unwrap();
+        e.consume(key(A, 1), 0).await.unwrap();
+        drain(&log);
+
+        // the reload (different settings) flushes both keys
+        e.set_settings(0, PeerSettings::default()).await.unwrap();
+        assert_eq!(drain(&log), [(0, key(LCTRL, 0)), (0, key(A, 0))]);
+
+        // auto-repeat and the physical releases produce nothing
+        for ev in [key(A, 1), key(A, 1), key(A, 0), key(LMETA, 0)] {
+            e.consume(ev, 0).await.unwrap();
+        }
+        assert!(drain(&log).is_empty());
+        // typing resumes
+        e.consume(key(A, 1), 0).await.unwrap();
+        assert_eq!(drain(&log), [(0, key(A, 1))]);
+    }
+
+    #[tokio::test]
+    async fn a_new_session_clears_the_memory_of_flushed_input() {
+        let (mut e, log) = emulation();
+        e.create(0).await;
+        e.consume(key(A, 1), 0).await.unwrap();
+        e.release_keys(0).await.unwrap();
+        drain(&log);
+        e.consume(key(A, 1), 0).await.unwrap();
+        assert!(drain(&log).is_empty());
+        e.new_session(0);
+        e.consume(key(A, 1), 0).await.unwrap();
+        assert_eq!(drain(&log), [(0, key(A, 1))]);
+    }
+
+    #[tokio::test]
+    async fn releasing_the_keys_keeps_the_handle_usable_for_the_next_session() {
+        // we hand control back: the peer's held input is released at once, and
+        // its final releases are not emulated a second time
+        let (mut e, log) = emulation();
+        e.create(0).await;
+        e.consume(key(A, 1), 0).await.unwrap();
+        e.consume(button(1), 0).await.unwrap();
+        drain(&log);
+
+        e.release_keys(0).await.unwrap();
+        assert_eq!(
+            drain(&log),
+            [(0, key(A, 0)), (0, button(0)), (0, zero_mods())]
+        );
+        assert!(!e.has_pressed_keys(0));
+        e.consume(key(A, 0), 0).await.unwrap();
+        e.consume(button(0), 0).await.unwrap();
+        assert!(drain(&log).is_empty());
+
+        // and the peer entering again works as before
+        e.new_session(0);
+        e.consume(button(1), 0).await.unwrap();
+        assert_eq!(drain(&log), [(0, button(1))]);
     }
 }
