@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Template for Perry.app/Contents/Info.plist. build-app.sh replaces @VERSION@. -->
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>en</string>
+  <key>CFBundleIdentifier</key>
+  <string>io.github.notsonata.perry</string>
+  <key>CFBundleName</key>
+  <string>Perry</string>
+  <key>CFBundleDisplayName</key>
+  <string>Perry</string>
+  <key>CFBundleExecutable</key>
+  <string>perry</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleShortVersionString</key>
+  <string>@VERSION@</string>
+  <key>CFBundleVersion</key>
+  <string>@VERSION@</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>13.0</string>
+  <!-- Menu bar app: no Dock icon, no app menu (same keys as build-aux/macos-lsui-element.plist). -->
+  <key>LSUIElement</key>
+  <true/>
+  <key>NSAppSleepDisabled</key>
+  <true/>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+  <key>NSInputMonitoringUsageDescription</key>
+  <string>Perry needs Input Monitoring to capture your keyboard and mouse and send them to your other computer.</string>
+</dict>
+</plist>

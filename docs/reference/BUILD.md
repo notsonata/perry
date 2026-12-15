@@ -41,6 +41,150 @@ Notes:
 
 Install (optional): `cp target/release/lan-mouse ~/.local/bin/` (or anywhere on `PATH`).
 
+## macOS app (Perry.app)
+
+Daily use goes through `Perry.app`: the menu bar app `perry` (crate `perry-tray`) plus the daemon
+`lan-mouse` (built GTK-free) in `Contents/MacOS/`. `perry` starts it as `lan-mouse daemon`.
+Scripts live in `scripts/macos/`. Bundle identifier `io.github.notsonata.perry`, daemon identifier
+`io.github.notsonata.perry.daemon`. There is no app icon yet (`scripts/makeicns.sh` needs
+rsvg-convert and ImageMagick).
+
+**Why a signing identity.** macOS ties Accessibility and Input Monitoring grants to the app's
+*designated requirement*. Ad-hoc signatures change it on every build, so each rebuild would look like
+a new app. A local self-signed certificate keeps it fixed:
+`identifier "io.github.notsonata.perry" and certificate leaf = H"<cert SHA-1>"`.
+
+### One-time setup: the signing identity
+
+```sh
+scripts/macos/create-signing-identity.sh
+```
+
+- Creates the dedicated keychain `~/Library/Application Support/Perry/signing/perry-signing.keychain-db`,
+  with a random password in `perry-signing.password` (mode 0600) next to it.
+- `PERRY_SIGNING_DIR=<absolute path>` uses another directory. It must not exist yet (it is then created
+  with mode 0700), or be a real directory (not a symlink) of yours that is empty or already holds Perry's
+  keychain or password file. The mode of an existing directory is never changed. The keychain and the
+  password file must be regular files of yours, not symlinks, and the password file must have no second
+  hard link; both scripts refuse them otherwise. The mode of an existing password file is not changed.
+- Creates the self-signed certificate "Perry Local Code Signing" (RSA 2048, EKU codeSigning,
+  10 years, no personal data). It imports the certificate with `-T /usr/bin/codesign` and sets the
+  key partition list, so `codesign` signs without a GUI prompt.
+- Signs a throwaway copy of `/usr/bin/true` with the identity and verifies it, also when it reuses one.
+  If that fails, setup fails and prints how to recover. If macOS ever shows a keychain prompt here,
+  choose **Always Allow**.
+- Prints the SHA-1 and SHA-256.
+- Leaves the login keychain, the keychain search list and trust settings alone. The scripts never read
+  or write the search list: `codesign --keychain <path>` finds the identity without it.
+- Running it again reuses the existing identity and re-applies the key partition list, so it also
+  repairs a run that failed at that step.
+- Reuse needs exactly one certificate named "Perry Local Code Signing" and exactly one codesigning
+  identity (certificate + private key) of that name, for the same certificate. Items with other names are
+  not counted. With such a certificate without a key, or with more than one, both scripts stop;
+  `create-signing-identity.sh` prints how to recover by hand. Nothing is deleted automatically.
+- Passwords are passed on stdin (`security -i`, `openssl -passout stdin`), not as arguments, so they do
+  not show up in `ps`; xtrace is off while they are handled.
+- `security find-identity` reports it as `CSSMERR_TP_NOT_TRUSTED`. That is expected (it is not trusted
+  system-wide), and `codesign` signs with it anyway.
+
+Back up the `signing/` directory if you want to keep the identity across a reinstall of macOS.
+A new certificate gives a new designated requirement, so you would have to grant the permissions again.
+
+### Build and install
+
+```sh
+scripts/macos/build-app.sh             # -> target/macos/Perry.app (signed, verified)
+scripts/macos/build-app.sh --install   # ... and replace /Applications/Perry.app in place
+```
+
+- The script runs `cargo build --release --no-default-features` and `cargo build --release -p perry-tray`.
+- It assembles the bundle from `scripts/macos/Info.plist.in` (the version comes from perry-tray's `Cargo.toml`).
+- It signs `lan-mouse` first, then the bundle, and runs `codesign --verify --deep --strict`. It fails
+  unless the designated requirement of the bundle and of `lan-mouse` names the expected identifier and
+  `certificate leaf = H"<SHA-1 of the identity>"` (not checked with `--adhoc`).
+- The bundle is assembled in a fresh `target/.Perry.build.*` directory and replaces
+  `target/macos/Perry.app` only once it is signed and checked.
+- It refuses, before writing anything (with or without `--install`), when the build output and an install
+  location (`/Applications`, and `PERRY_INSTALL_DIR` if set) overlap: `target/macos/Perry.app` and the
+  installed `Perry.app` are the same or one contains the other (for example, the installed one is a symlink
+  to the build output), the target directory and the install directory are the same or one contains the
+  other, or `target/macos` is a symlink into the install directory. Symlinks and letter case do not get
+  around this.
+- Without the identity it stops and points to `create-signing-identity.sh`.
+- `--install` refuses to run while a process named `perry` or `lan-mouse` runs from the installed app,
+  even if it was started through a symlink or with different letter case. It finds processes by name,
+  so a copy started under a different name (for example through a renamed launcher symlink) is not
+  detected. Quit Perry first. The install keeps the same path, so the permission entries stay attached.
+- `--install` copies the app to a temporary directory inside the install directory and verifies it
+  (signature and bundle identifier) before touching the installed one. It then renames the old app aside,
+  renames the new one into place, verifies it again and only then deletes the old copy. On a failure or
+  Ctrl-C the old app is put back. It refuses to replace a `Perry.app` with another bundle identifier.
+  It moves and deletes only the bundles it staged or backed up (checked by inode). If something else
+  appears at `Perry.app` during the swap, it is left alone, the install fails and the previous app stays
+  in `<install dir>/.Perry.backup.*/Perry.app`.
+- `PERRY_INSTALL_DIR=<existing dir>` installs there instead of `/Applications` (for testing the script).
+- Only one build per target directory and one install per install directory run at a time; a second one
+  fails at once. The locks are `target/macos/.lock`, `<install dir>/.Perry.install.lock` and, for the
+  identity script, `signing/.lock`. A killed run (`kill -9`, power loss) can leave one behind; the error
+  message says how to remove it.
+- `--adhoc` signs ad-hoc for throwaway tests (with a warning). Grants do not survive such a build,
+  and `--install` refuses it.
+
+### First launch and permissions
+
+Start Perry from Finder, Launchpad or `open /Applications/Perry.app`. **Never run
+`Perry.app/Contents/MacOS/perry` or `lan-mouse` from a terminal**: macOS would attribute them to the
+terminal app and the grants would go to the terminal instead of Perry.
+
+Under System Settings → Privacy & Security, grant **Perry** both **Accessibility** and **Input Monitoring**.
+Capture (sending) needs both, and emulation (receiving) needs Accessibility. The daemon runs as a child of Perry,
+so macOS attributes it to Perry (still to be confirmed, see the A0 checklist). The macOS firewall
+may ask once to allow incoming connections for `lan-mouse` (UDP 4242).
+
+**After a rebuild:** `build-app.sh --install`, then open Perry again. With the same identity the
+grants should still apply, with no re-granting needed. If a permission stops working, remove Perry from the list and add it again.
+
+### Removing the identity
+
+```sh
+security delete-keychain "$HOME/Library/Application Support/Perry/signing/perry-signing.keychain-db"
+rm -rf "$HOME/Library/Application Support/Perry/signing"
+```
+
+The scripts never add the keychain to the search list. If you added it yourself, `delete-keychain`
+also removes it from the list. Remove Perry from the Privacy & Security lists by hand.
+
+### Accepted limitations of the scripts
+
+- The keychain password is stored in a file readable by your user, so any process running as you can
+  sign with this identity.
+- While the identity is created, the unencrypted private key sits in a private temporary directory
+  (`$TMPDIR/perry-signing.*`). It is removed on exit, errors and signals, but not after `kill -9` or a
+  power loss; delete it by hand then.
+- A TERM or HUP sent only to the script (not to its process group, as Ctrl-C is) takes effect after the
+  running command returns: during `cargo build`, only once that build has finished.
+- The install swap is two renames, not one atomic step. If the run is killed with `kill -9` (or power is
+  lost) between them, `/Applications/Perry.app` is missing and the previous app is in
+  `/Applications/.Perry.backup.*/Perry.app`; move it back, or run `--install` again.
+- A first `create-signing-identity.sh` run killed with `kill -9` while it publishes the password file can
+  leave a second link, `signing/.password.*`; the scripts then refuse the file until you delete that link.
+
+### A0 checklist (for the user at the Mac)
+
+All items **unverified** until the user runs them. Record the results in `docs/tasks.md`.
+
+- [ ] (a) `build-app.sh --install`, `open /Applications/Perry.app`, grant **Accessibility** and
+      **Input Monitoring** to Perry. Capture and emulation work.
+- [ ] (b) Rebuild and reinstall (`build-app.sh --install` after any source change), open Perry again.
+      The grants still apply, with no new prompt and no re-adding in System Settings.
+- [ ] (c) The daemon child gets the grant: moving to the PC works (capture), and input from the PC
+      moves the Mac cursor (emulation, a real event, not the dummy backend).
+- [ ] (d) A daemon started after a grant works without relaunching the app: start Perry without the grants,
+      grant them, make Perry start a fresh daemon (`pkill -x lan-mouse`; Perry restarts it), and capture
+      works without quitting Perry.
+- [ ] (e) Launch at login (perry-tray, separate unit) survives a reboot: Perry starts after login
+      and still has its grants.
+
 ## Windows: NOT YET VERIFIED ON WINDOWS
 
 These steps are derived from the code and `.github/workflows/release.yml`, with the GTK steps removed.
@@ -160,8 +304,8 @@ System Settings → Privacy & Security → Accessibility and Input Monitoring:
 - Launched by launchd or another non-terminal parent: grant them to the `lan-mouse` binary itself (use "+" and ⇧⌘G to pick the path).
   A rebuilt binary has a new ad-hoc signature, so you may need to remove and re-add it.
 - After granting, restart the daemon or run `lan-mouse cli enable-capture` / `enable-emulation`.
-- A `.app` bundle (`cargo bundle`, which needs `scripts/makeicns.sh` + imagemagick) gives a stable identity
-  for TCC and login items. It is **not** required for terminal use.
+- A `.app` bundle gives a stable identity for TCC and login items: see "macOS app (Perry.app)" above.
+  It is **not** required for terminal use.
 
 The macOS application firewall (if enabled) asks once to allow incoming connections for `lan-mouse`.
 Allow it, or add it under System Settings → Network → Firewall → Options.
