@@ -1,0 +1,22 @@
+[package]
+name = "drag-probe-macos"
+description = "Dev-only macOS probe for dragging files across the screen edge"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+
+# Standalone: deliberately not a member of the repository's root workspace.
+[workspace]
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6.2"
+clap = { version = "4.4.11", features = ["derive"] }
+dispatch2 = "0.3.1"
+libc = "0.2.148"
+objc2 = "0.6.3"
+objc2-app-kit = { version = "0.3.2", features = ["objc2-uniform-type-identifiers"] }
+objc2-core-foundation = "0.3.2"
+objc2-core-graphics = "0.3.2"
+objc2-foundation = "0.3.2"
+objc2-uniform-type-identifiers = "0.3.2"
