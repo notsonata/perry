@@ -127,6 +127,7 @@ struct Settings {
     scroll_speed: f64,
     pointer_speed: f64,
     touchpad_scroll: bool,
+    smooth_drag: bool,
 }
 
 #[derive(Clone, Copy, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -154,6 +155,7 @@ impl From<&IncomingSettings> for Settings {
             scroll_speed: settings.scroll_speed,
             pointer_speed: settings.pointer_speed,
             touchpad_scroll: settings.touchpad_scroll,
+            smooth_drag: settings.smooth_drag,
         }
     }
 }
@@ -168,6 +170,7 @@ impl From<Settings> for IncomingSettings {
             scroll_speed: settings.scroll_speed,
             pointer_speed: settings.pointer_speed,
             touchpad_scroll: settings.touchpad_scroll,
+            smooth_drag: settings.smooth_drag,
         }
     }
 }
@@ -250,10 +253,13 @@ mod tests {
     #[test]
     fn other_versions_may_know_more_or_fewer_settings() {
         assert_eq!(decode("{}"), Ok(IncomingSettings::default()));
-        let settings = decode(r#"{"scroll_speed":2,"new":{"a":[1]},"touchpad_scroll":false}"#);
+        let settings = decode(
+            r#"{"scroll_speed":2,"new":{"a":[1]},"touchpad_scroll":false,"smooth_drag":true}"#,
+        );
         let expected = IncomingSettings {
             scroll_speed: 2.,
             touchpad_scroll: false,
+            smooth_drag: true,
             ..Default::default()
         };
         assert_eq!(settings, Ok(expected));

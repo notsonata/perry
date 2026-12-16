@@ -213,10 +213,12 @@ impl InputEmulation {
         let Some(peer) = self.peers.get_mut(&handle) else {
             return Ok(());
         };
+        let smooth_drag = settings.smooth_drag();
         let releases = peer.set_settings(settings);
         if !releases.is_empty() {
             self.emulate_releases(handle, releases).await?;
         }
+        self.emulation.set_smooth_drag(handle, smooth_drag);
         Ok(())
     }
 
@@ -303,6 +305,8 @@ trait Emulation: Send {
     async fn create(&mut self, handle: EmulationHandle);
     async fn destroy(&mut self, handle: EmulationHandle);
     async fn terminate(&mut self);
+    /// Whether what `handle` drags is to be moved more smoothly. Only Windows does anything.
+    fn set_smooth_drag(&mut self, _handle: EmulationHandle, _smooth: bool) {}
 }
 
 #[cfg(test)]
@@ -320,7 +324,10 @@ mod tests {
 
     /// backend that records everything it is asked to emulate
     #[derive(Clone, Default)]
-    struct Recorder(Log);
+    struct Recorder {
+        events: Log,
+        smooth_drag: Arc<Mutex<Vec<(EmulationHandle, bool)>>>,
+    }
 
     #[async_trait]
     impl Emulation for Recorder {
@@ -329,17 +336,23 @@ mod tests {
             event: Event,
             handle: EmulationHandle,
         ) -> Result<(), EmulationError> {
-            self.0.lock().unwrap().push((handle, event));
+            self.events.lock().unwrap().push((handle, event));
             Ok(())
         }
         async fn create(&mut self, _: EmulationHandle) {}
         async fn destroy(&mut self, _: EmulationHandle) {}
         async fn terminate(&mut self) {}
+        fn set_smooth_drag(&mut self, handle: EmulationHandle, smooth: bool) {
+            self.smooth_drag.lock().unwrap().push((handle, smooth));
+        }
     }
 
     fn emulation() -> (InputEmulation, Log) {
-        let recorder = Recorder::default();
-        let log = recorder.0.clone();
+        recording(Recorder::default())
+    }
+
+    fn recording(recorder: Recorder) -> (InputEmulation, Log) {
+        let log = recorder.events.clone();
         let emulation = InputEmulation {
             emulation: Box::new(recorder),
             handles: HashSet::new(),
@@ -537,6 +550,22 @@ mod tests {
         e.consume(key(LMETA, 1), 0).await.unwrap();
         e.consume(key(LMETA, 1), 1).await.unwrap();
         assert_eq!(drain(&log), [(0, key(LMETA, 1)), (1, key(LCTRL, 1))]);
+    }
+
+    #[tokio::test]
+    async fn the_backend_learns_whose_drags_to_smooth_also_during_a_visit() {
+        let recorder = Recorder::default();
+        let told = recorder.smooth_drag.clone();
+        let (mut e, log) = recording(recorder);
+        e.create(0).await;
+        e.consume(button(1), 0).await.unwrap();
+        drain(&log);
+        let on = PeerSettings::default().with_smooth_drag(true);
+        e.set_settings(0, on).await.unwrap();
+        // as with every change of the settings, what is held is let go first
+        assert_eq!(drain(&log), [(0, button(0))]);
+        e.set_settings(0, PeerSettings::default()).await.unwrap();
+        assert_eq!(*told.lock().unwrap(), [(0, true), (0, false)]);
     }
 
     #[tokio::test]

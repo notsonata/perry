@@ -679,6 +679,14 @@ fn only_windows_scrolls_like_a_touchpad() {
     assert!(!edited(&mut window).unwrap().touchpad_scroll);
 }
 
+#[test]
+fn only_windows_offers_smoother_dragging() {
+    assert!(!shows(&on_page(Os::Mac, Page::Input), "Smoother dragging"));
+    let mut window = on_page(Os::Windows, Page::Input);
+    click(&mut window, "Smoother dragging");
+    assert!(edited(&mut window).unwrap().smooth_drag);
+}
+
 /// two devices that are on, and one that is off
 fn several(os: Os) -> Model {
     let mut model = ready(os);

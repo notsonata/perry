@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use input_event::{Event, KeyboardEvent, PointerEvent};
 
 use crate::EmulationHandle;
-use crate::playout::{Distance, Playout, SCROLL_DELAY, TICK};
+use crate::playout::{Distance, Playout, TICK};
 use crate::touchpad::{Frame, Planner};
 
 /// the step has to go by the wheel
@@ -92,7 +92,7 @@ impl<S: Surface> TouchScroll<S> {
         Self {
             surface,
             planner: Planner::default(),
-            playout: Playout::new(SCROLL_DELAY),
+            playout: Playout::default(),
             owner: None,
             next_tick: None,
         }
@@ -163,7 +163,7 @@ impl<S: Surface> TouchScroll<S> {
     /// Scroll the rest and end the touch, before something else scrolls or the session ends.
     pub(crate) fn lift(&mut self, now: Instant) {
         self.flush(now);
-        self.playout = Playout::new(SCROLL_DELAY);
+        self.playout = Playout::default();
         let frames = self.planner.lift();
         self.end(now, &frames);
     }
@@ -195,7 +195,7 @@ impl<S: Surface> TouchScroll<S> {
                     // it is not wanted any more, and its end is not to wait for the idle time
                     let rest = self.playout.flush();
                     missing = [missing[0] + rest[0], missing[1] + rest[1]];
-                    self.playout = Playout::new(SCROLL_DELAY);
+                    self.playout = Playout::default();
                     let frames = self.planner.lift();
                     self.end(now, &frames);
                 }

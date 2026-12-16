@@ -67,6 +67,16 @@ impl View {
         theme::caption(ui, "Pointer");
         theme::group(ui, |ui| {
             speed(ui, "Pointer speed", &mut new.pointer_speed);
+            if os == Os::Windows {
+                theme::line(ui);
+                switch(
+                    ui,
+                    "Smoother dragging",
+                    "Fills in movement while you drag something. Try it if dragged windows move \
+                     unevenly.",
+                    &mut new.smooth_drag,
+                );
+            }
         });
 
         theme::caption(ui, "Scrolling");

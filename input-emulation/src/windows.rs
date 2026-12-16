@@ -41,10 +41,6 @@ use crate::windows_touchpad::Touchpad;
 const DEFAULT_REPEAT_DELAY: Duration = Duration::from_millis(500);
 const DEFAULT_REPEAT_INTERVAL: Duration = Duration::from_millis(32);
 
-/// Whether dragging is played out evenly. Off: on the real machines it felt worse, as the delay
-/// is noticed more than the uneven steps (ADR 0003, decision 2).
-const EVEN_DRAGS: bool = false;
-
 type WinInjector = Injector<fn(Action) -> Outcome>;
 type Shared = Arc<Mutex<WinInjector>>;
 
@@ -129,7 +125,7 @@ pub(crate) struct WindowsEmulation {
     injector: Shared,
     /// also used by the touchpad if it fails
     wheel: Wheel,
-    /// movement, evenly while a button is held, see `windows_drag`
+    /// movement, smoother while a button is held where the sender asks for it, see `windows_drag`
     pointer: Pointer,
     /// trackpad scrolling as a precision touchpad, see `windows_touchpad`
     touchpad: Touchpad,
@@ -184,9 +180,9 @@ impl Emulation for WindowsEmulation {
         // reported as errors because nothing the caller could do would help.
         match event {
             Event::Pointer(pointer_event) => match pointer_event {
-                PointerEvent::Motion { time, dx, dy } => {
-                    let dragging = EVEN_DRAGS && lock(&self.injector).holds_button(handle);
-                    self.pointer.motion(handle, time, [dx, dy], dragging);
+                PointerEvent::Motion { time: _, dx, dy } => {
+                    let dragging = lock(&self.injector).holds_button(handle);
+                    self.pointer.motion(handle, [dx, dy], dragging);
                 }
                 PointerEvent::Button {
                     time: _,
@@ -245,6 +241,10 @@ impl Emulation for WindowsEmulation {
     }
 
     async fn create(&mut self, _handle: EmulationHandle) {}
+
+    fn set_smooth_drag(&mut self, handle: EmulationHandle, smooth: bool) {
+        self.pointer.set_smooth(handle, smooth);
+    }
 
     async fn destroy(&mut self, handle: EmulationHandle) {
         // Windows input state is global, but only what this handle pressed is released:

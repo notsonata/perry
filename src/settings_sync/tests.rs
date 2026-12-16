@@ -108,6 +108,7 @@ fn wanted(pointer_speed: f64) -> IncomingSettings {
         pointer_speed,
         invert_scroll_vertical: true,
         touchpad_scroll: false,
+        smooth_drag: true,
         ..Default::default()
     }
 }

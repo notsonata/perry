@@ -1,19 +1,19 @@
-//! Plays trackpad scrolling, and movement while dragging, out at an even pace (ADR 0003).
+//! Plays trackpad scrolling out at an even pace (ADR 0003, decision 3).
 //!
-//! They leave the sender every 8 to 17 ms but arrive bunched: nothing for a while, then several
-//! steps at once. Here the distance is laid out along the sender's clock and followed
-//! a delay behind it, in small steps on every [`TICK`]. Whatever arrives within the
-//! delay does not show.
+//! Scrolling leaves the sender every 8 to 17 ms but arrives bunched: nothing for a while, then
+//! several steps at once. Here the distance is laid out along the sender's clock and followed
+//! [`DELAY`] behind it, in small steps on every [`TICK`]. Whatever arrives within the delay does
+//! not show.
 //!
 //! * The delay counts from the fastest way the events took lately, so the steps that were held
 //!   up in the network wait less here.
 //! * Between two events the distance is interpolated, also across a lost frame.
 //! * When less than [`LANDING`] is left, the pace drops gradually instead of stopping dead.
-//!   This bridges gaps a little longer than the delay, and ends softly.
+//!   This bridges gaps a little longer than the delay, and ends the scrolling softly.
 //! * Having fallen behind, after a longer gap, it catches up evenly within [`CATCH_UP`].
 //! * The first step starts to move at once, spread over the time until the delay is reached.
 //! * Without times from the sender (older versions), what is left is spread evenly over
-//!   the delay with each event.
+//!   [`SPREAD`] with each event.
 //!
 //! The steps always add up to exactly the distance that was put in, and the path is followed in
 //! order, so changes of direction stay where they are. No clock is read here.
@@ -26,10 +26,8 @@ use crate::touchpad::IDLE_END;
 /// time between two steps
 pub(crate) const TICK: Duration = Duration::from_millis(8);
 
-/// How far behind the sender scrolling is played out, in ms (all times below are).
-pub(crate) const SCROLL_DELAY: f64 = 36.;
-/// Movement while dragging is closer, because the hand steers by what it sees.
-pub(crate) const DRAG_DELAY: f64 = 28.;
+/// How far behind the sender the playout is, in ms (all times below are).
+const DELAY: f64 = 36.;
 /// time to catch up in after a gap that was longer than the delay
 const CATCH_UP: f64 = 50.;
 /// with less than this left, the pace drops in proportion
@@ -38,12 +36,14 @@ const LANDING: f64 = 14.;
 const REST: f64 = 2.;
 /// Having got ahead (after [`Playout::flush`]), the pace drops to this at most.
 const SLOWEST: f64 = 0.5;
+/// see the module about senders without times
+const SPREAD: f64 = 36.;
 /// The fastest way is forgotten at this rate (10 ms per second), in case it got longer.
 const LATENCY_RISE: f64 = 0.01;
 /// A sender's clock that went back by more than this was started again.
 const CLOCK_RESTART: i32 = -1000;
 
-/// x and y, in pixels of the sender
+/// x and y in pixels
 pub(crate) type Distance = [f64; 2];
 
 /// the distance since the start at a time of the sender
@@ -73,9 +73,9 @@ impl Clock {
     }
 }
 
-/// The playout of one sender.
+/// The playout of one sender. The default is empty.
+#[derive(Default)]
 pub(crate) struct Playout {
-    delay: f64,
     clock: Option<Clock>,
     /// what is to come, oldest first
     points: VecDeque<Point>,
@@ -92,22 +92,8 @@ pub(crate) struct Playout {
 }
 
 impl Playout {
-    pub(crate) fn new(delay: f64) -> Self {
-        Self {
-            delay,
-            clock: None,
-            points: VecDeque::new(),
-            passed: Point::default(),
-            position: 0.,
-            stepped: None,
-            hurry: 0.,
-            total: [0.; 2],
-            released: [0.; 2],
-        }
-    }
-
-    /// A step of `distance` at `time` on the sender's clock (0: unknown) has arrived. Returns
-    /// what is to be done of it now; the rest comes from [`Self::advance`].
+    /// Scrolling by `distance` at `time` on the sender's clock (0: unknown) has arrived. Returns
+    /// what is to be scrolled now; the rest comes from [`Self::advance`].
     pub(crate) fn push(&mut self, now: Instant, time: u32, distance: Distance) -> Distance {
         if !distance.iter().all(|d| d.is_finite()) {
             return [0.; 2];
@@ -120,7 +106,7 @@ impl Playout {
             paused || restarted || clock.timed != (time != 0)
         }) {
             before = self.flush();
-            *self = Self::new(self.delay);
+            *self = Self::default();
         }
         let starting = self.is_idle();
         let first = self.clock.is_none();
@@ -146,12 +132,12 @@ impl Playout {
         if !clock.timed {
             self.points.clear();
             self.start_here();
-            let at = self.position + self.delay;
+            let at = self.position + SPREAD;
             self.points.push_back(Point { at, total });
         } else {
             let at = clock.at;
             if starting {
-                let earliest = at - self.delay - CATCH_UP;
+                let earliest = at - DELAY - CATCH_UP;
                 self.position = if first {
                     earliest
                 } else {
@@ -175,23 +161,17 @@ impl Playout {
         [before[0] + step[0], before[1] + step[1]]
     }
 
-    /// What is to be done for the time since the last call.
+    /// What is to be scrolled for the time since the last call.
     pub(crate) fn advance(&mut self, now: Instant) -> Distance {
-        sum(&self.advance_path(now))
-    }
-
-    /// The same, with every change of direction as a step of its own. Where something can hold
-    /// the pointer back, 20 pixels there and back again are not the same as none.
-    pub(crate) fn advance_path(&mut self, now: Instant) -> Vec<Distance> {
         let dt = self.stepped.map_or(0., |at| millis(at, now));
         self.stepped = Some(now);
         let (Some(last), Some(clock)) = (self.points.back(), &self.clock) else {
-            return vec![];
+            return [0.; 2];
         };
         let left = last.at - self.position;
         let mut step = dt;
         if clock.timed {
-            let target = clock.local(now) - clock.latency - self.delay;
+            let target = clock.local(now) - clock.latency - DELAY;
             let behind = target - (self.position + dt);
             let hurry = behind / CATCH_UP;
             if behind > 0. {
@@ -210,10 +190,8 @@ impl Playout {
             }
         }
         self.position += step;
-        let mut way = vec![];
         while let Some(point) = self.points.front().filter(|p| p.at <= self.position) {
             self.passed = *point;
-            way.push(point.total);
             self.points.pop_front();
         }
         let reached = match self.points.front() {
@@ -227,35 +205,20 @@ impl Playout {
                 self.total
             }
         };
-        way.push(reached);
-        self.release(way)
+        self.release(reached)
     }
 
-    /// Everything that is left, to be done now. The next event continues from here.
+    /// Everything that is left, to be scrolled now. The next event continues from here.
     pub(crate) fn flush(&mut self) -> Distance {
-        sum(&self.flush_path())
-    }
-
-    /// The same with the changes of direction, see [`Self::advance_path`].
-    pub(crate) fn flush_path(&mut self) -> Vec<Distance> {
         if let Some(last) = self.points.back() {
             self.position = last.at;
         }
-        let mut way: Vec<_> = self.points.drain(..).map(|p| p.total).collect();
-        way.push(self.total);
+        self.points.clear();
         self.hurry = 0.;
-        self.release(way)
+        self.release(self.total)
     }
 
-    /// Whether `distance` goes back on what is left. Without times from the sender, what is
-    /// left has no steps of its own, and the two would cancel each other out.
-    pub(crate) fn turns_back(&self, distance: Distance) -> bool {
-        [0, 1]
-            .iter()
-            .any(|&i| (self.total[i] - self.released[i]) * distance[i] < 0.)
-    }
-
-    /// whether nothing is left to be done
+    /// whether nothing is left to be scrolled
     pub(crate) fn is_idle(&self) -> bool {
         self.points.is_empty()
     }
@@ -268,25 +231,11 @@ impl Playout {
         };
     }
 
-    /// The steps along these totals, as few as there are directions.
-    fn release(&mut self, way: Vec<Distance>) -> Vec<Distance> {
-        let mut steps: Vec<Distance> = vec![];
-        for reached in way {
-            let step = [0, 1].map(|i| reached[i] - self.released[i]);
-            self.released = reached;
-            match steps.last_mut() {
-                Some(last) if [0, 1].iter().all(|&i| last[i] * step[i] >= 0.) => {
-                    *last = [last[0] + step[0], last[1] + step[1]];
-                }
-                _ => steps.push(step),
-            }
-        }
-        steps
+    fn release(&mut self, reached: Distance) -> Distance {
+        let step = [0, 1].map(|i| reached[i] - self.released[i]);
+        self.released = reached;
+        step
     }
-}
-
-fn sum(steps: &[Distance]) -> Distance {
-    (steps.iter()).fold([0.; 2], |sum, step| [sum[0] + step[0], sum[1] + step[1]])
 }
 
 fn millis(from: Instant, to: Instant) -> f64 {
@@ -297,7 +246,7 @@ fn millis(from: Instant, to: Instant) -> f64 {
 pub(crate) mod tests {
     use super::*;
 
-    /// one event: when it happened and when it arrived (in ms), and the distance since
+    /// one scroll event: when it happened and when it arrived (in ms), and the distance since
     /// the last one that arrived
     #[derive(Clone, Copy, Debug)]
     pub(crate) struct Arrival {
@@ -338,9 +287,9 @@ pub(crate) mod tests {
         })
     }
 
-    /// The same link with movement, which the Mac captures every 8 ms.
-    pub(crate) fn movement_link(seed: u64, ms: f64, speed: impl Fn(f64) -> f64) -> Vec<Arrival> {
-        link(seed, ms, speed, |random| random.between(7.5, 8.5))
+    /// The same link with a drag, which macOS reports only every 16.7 ms.
+    pub(crate) fn drag_link(seed: u64, ms: f64, speed: impl Fn(f64) -> f64) -> Vec<Arrival> {
+        link(seed, ms, speed, |random| random.between(16.2, 17.2))
     }
 
     fn link(
@@ -383,11 +332,11 @@ pub(crate) mod tests {
 
     /// What was scrolled when, as (ms, pixels). Ticks are up to 1 ms late, but noted at the
     /// time they were meant for.
-    pub(crate) fn play(arrivals: &[Arrival], timed: bool, delay: f64) -> Vec<(f64, f64)> {
+    pub(crate) fn play(arrivals: &[Arrival], timed: bool) -> Vec<(f64, f64)> {
         let start = Instant::now();
         let at = |ms: f64| start + Duration::from_secs_f64(ms / 1000.);
         let mut random = Random::new(7);
-        let mut playout = Playout::new(delay);
+        let mut playout = Playout::default();
         let mut steps = vec![];
         let mut tick = f64::INFINITY;
         let mut arrivals = arrivals.iter().peekable();
@@ -472,11 +421,11 @@ pub(crate) mod tests {
         values[((values.len() - 1) as f64 * p) as usize]
     }
 
-    fn run(arrivals: &[Arrival], delay: f64) -> [Evenness; 3] {
+    fn run(arrivals: &[Arrival]) -> [Evenness; 3] {
         [
             as_they_arrive(arrivals),
-            play(arrivals, true, delay),
-            play(arrivals, false, delay),
+            play(arrivals, true),
+            play(arrivals, false),
         ]
         .map(|steps| evenness(arrivals, &steps))
     }
@@ -491,7 +440,7 @@ pub(crate) mod tests {
         for seed in 1..=n {
             let arrivals = measured_link(seed, 10_000., |_| 1000.);
             gaps.extend(arrivals.windows(2).map(|w| w[1].at - w[0].at));
-            for (sum, e) in sums.iter_mut().zip(run(&arrivals, SCROLL_DELAY)) {
+            for (sum, e) in sums.iter_mut().zip(run(&arrivals)) {
                 sum[0] = f64::max(sum[0], e.largest);
                 sum[1] = f64::max(sum[1], e.standstill);
                 sum[2] += e.deviation / n as f64;
@@ -517,42 +466,6 @@ pub(crate) mod tests {
             assert!(s[0] < largest && s[2] < deviation, "{s:?}");
             assert!(s[1] < before[1] - 30., "{s:?}");
             assert!(s[3] < 30. && s[4] < 60., "{s:?}");
-        }
-    }
-
-    /// The same for dragging, with the events of the scrolling measurement and with those of
-    /// movement. The delay is the longest that stays within 25 ms on average for both.
-    #[test]
-    fn dragging_is_even_and_follows_closely() {
-        type Link = fn(u64, f64, fn(f64) -> f64) -> Vec<Arrival>;
-        let links: [(&str, Link); 2] = [("8 ms", movement_link), ("as measured", measured_link)];
-        for (link_name, link) in links {
-            let mut gaps = vec![];
-            let mut sums = [[0f64; 5]; 3];
-            let n = 20;
-            for seed in 1..=n {
-                let arrivals = link(seed, 10_000., |_| 1000.);
-                gaps.extend(arrivals.windows(2).map(|w| w[1].at - w[0].at));
-                for (sum, e) in sums.iter_mut().zip(run(&arrivals, DRAG_DELAY)) {
-                    sum[0] = sum[0].max(e.largest);
-                    sum[1] = sum[1].max(e.standstill);
-                    sum[2] += e.deviation / n as f64;
-                    sum[3] += e.delay / n as f64;
-                    sum[4] = sum[4].max(e.end);
-                }
-            }
-            let p = [0.05, 0.5, 0.95, 0.99, 1.].map(|p| percentile(&mut gaps, p));
-            println!("events {link_name}: gaps p5/50/95/99/max {p:.0?}");
-            for (name, s) in ["before", "timed", "untimed"].iter().zip(sums) {
-                println!("{name}: largest, still, deviation, delay, end {s:.2?}");
-            }
-            let [before, timed, untimed] = sums;
-            assert!(timed[0] < 2.6 && timed[2] < 0.3, "{timed:?}");
-            assert!(untimed[0] < 3.6 && untimed[2] < 0.4, "{untimed:?}");
-            for s in [timed, untimed] {
-                assert!(s[0] < before[0] / 3. && s[1] < before[1] - 25., "{s:?}");
-                assert!(s[3] < 25. && s[4] < 50., "{s:?}");
-            }
         }
     }
 
@@ -587,7 +500,7 @@ pub(crate) mod tests {
         for gap in [13., 20., 30., 36., 40.] {
             for lost in [false, true] {
                 let arrivals = with_gap(gap, lost);
-                let [_, timed, untimed] = run(&arrivals, SCROLL_DELAY);
+                let [_, timed, untimed] = run(&arrivals);
                 // 1 is the pace of the sender: never twice as fast, never without movement
                 assert!(timed.largest < 1.5, "{gap}: {timed:?}");
                 assert!(timed.standstill < 20., "{gap}: {timed:?}");
@@ -602,7 +515,7 @@ pub(crate) mod tests {
         for gap in [60., 100., 140., 300.] {
             for lost in [false, true] {
                 let arrivals = with_gap(gap, lost);
-                let steps = play(&arrivals, true, SCROLL_DELAY);
+                let steps = play(&arrivals, true);
                 let resumed = 485. + gap;
                 let behind = |at: f64| {
                     let sum = |list: &[(f64, f64)]| -> f64 {
@@ -633,7 +546,7 @@ pub(crate) mod tests {
             let mut random = Random::new(seed);
             let start = Instant::now();
             let mut now = start;
-            let mut playout = Playout::new(SCROLL_DELAY);
+            let mut playout = Playout::default();
             let (mut pushed, mut time) = ([0f64; 2], u32::MAX - 3000);
             let mut scrolled = [0f64; 2];
             for i in 0..3000 {
@@ -678,7 +591,7 @@ pub(crate) mod tests {
     fn it_always_comes_to_an_end() {
         for (time, until) in [(0, 40), (9, 60)] {
             let start = Instant::now();
-            let mut playout = Playout::new(SCROLL_DELAY);
+            let mut playout = Playout::default();
             let mut sum = playout.push(start, time, [3., 10.]);
             assert!(sum[1] > 0., "moves at once");
             let mut now = start;
@@ -704,7 +617,7 @@ pub(crate) mod tests {
                 distance: if i < 20 { 8. } else { -8. },
             })
             .collect();
-        let steps = play(&arrivals, true, SCROLL_DELAY);
+        let steps = play(&arrivals, true);
         let mut position = 0.;
         let mut highest = (0., 0f64);
         for &(at, step) in &steps {
@@ -725,7 +638,7 @@ pub(crate) mod tests {
     #[test]
     fn vertical_and_horizontal_scrolling_of_one_event_go_together() {
         let start = Instant::now();
-        let mut playout = Playout::new(SCROLL_DELAY);
+        let mut playout = Playout::default();
         let mut sum = [0.; 2];
         let mut add = |step: Distance| sum = [sum[0] + step[0], sum[1] + step[1]];
         for i in 0..30 {
@@ -749,7 +662,7 @@ pub(crate) mod tests {
         for a in &mut arrivals {
             a.at = a.at.max(65.);
         }
-        let steps = play(&arrivals, true, SCROLL_DELAY);
+        let steps = play(&arrivals, true);
         assert!(steps.iter().all(|s| s.1 < 30.), "{steps:?}");
         assert!(evenness(&arrivals, &steps).delay < 36.);
     }
@@ -757,7 +670,7 @@ pub(crate) mod tests {
     #[test]
     fn odd_input_does_no_harm() {
         let now = Instant::now();
-        let mut playout = Playout::new(SCROLL_DELAY);
+        let mut playout = Playout::default();
         assert_eq!(playout.advance(now), [0.; 2]);
         assert_eq!(playout.flush(), [0.; 2]);
         for distance in [[f64::NAN, 1.], [0., f64::INFINITY]] {

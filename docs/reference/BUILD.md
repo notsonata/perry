@@ -250,6 +250,7 @@ invert_scroll_vertical = false
 invert_scroll_horizontal = false
 scroll_speed = 1.0                          # 0.1 to 10; 2.0 scrolls twice as far
 pointer_speed = 1.0                         # 0.1 to 10; at 1.0 movement matches the sender
+smooth_drag = false                         # Windows only; fill in movement while dragging
 
 [incoming."aa:bb:...:99"]                   # optional: one sender, by certificate fingerprint
 remap = { meta = "ctrl" }                   # replaces default for that sender
@@ -259,6 +260,8 @@ Names are `ctrl`, `shift`, `alt` and `meta` (Cmd or the Windows key); each cover
 `[incoming]`, nothing changes. Saving the file applies it at once and releases any keys being held.
 
 **Pointer speed on Windows:** Perry cancels out the PC's own pointer speed setting. Turn "Enhance pointer precision" off in the Windows mouse settings, or fast movements are accelerated twice.
+
+**Smoother dragging on Windows:** a Mac reports movement only half as often while a button is held, so dragged windows can move unevenly. With `smooth_drag = true` ("Smoother dragging" in Settings, off by default) each such step is moved in two halves, the second 8 ms later ([ADR 0003](../decisions/0003-reliable-input-stream.md), decision 2). It applies on save, also during a connection; try both.
 
 **Tuning trackpad scrolling on Windows:** at `scroll_speed = 1.0` a Mac trackpad scrolls a Chromium browser on the PC as far as on the Mac. Other apps turn the same wheel amount into different distances, so pick the value that suits the apps you use most: change it, save, scroll, repeat. If a browser also feels slow to react, its own smooth scrolling is animating every small step; in Chromium browsers it can be turned off under `chrome://flags/#smooth-scrolling`.
 

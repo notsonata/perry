@@ -273,10 +273,10 @@ fn summary(ui: &mut Ui, os: Os, settings: &IncomingSettings) {
         (false, true) => "Horizontal",
         (true, true) => "Vertical and horizontal",
     };
-    let touchpad = match (settings.touchpad_scroll, os) {
+    // this page has no such switches on a Mac
+    let windows = |on| match (on, os) {
         (true, Os::Windows) => "On",
         (false, Os::Windows) => "Off",
-        // this page has no such switch there
         (true, Os::Mac) => "On (only used by Windows)",
         (false, Os::Mac) => "Off (only used by Windows)",
     };
@@ -291,9 +291,16 @@ fn summary(ui: &mut Ui, os: Os, settings: &IncomingSettings) {
     };
     let rows = [
         ("Pointer speed", speed(settings.pointer_speed)),
+        (
+            "Smoother dragging",
+            windows(settings.smooth_drag).to_owned(),
+        ),
         ("Scroll speed", speed(settings.scroll_speed)),
         ("Reversed scrolling", reversed.to_owned()),
-        ("Scroll like a touchpad", touchpad.to_owned()),
+        (
+            "Scroll like a touchpad",
+            windows(settings.touchpad_scroll).to_owned(),
+        ),
         ("Modifier keys", keys),
     ];
     ui.spacing_mut().item_spacing.y = 3.;

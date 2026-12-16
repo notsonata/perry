@@ -26,7 +26,7 @@ A pure state machine (new crate, no I/O, no OS code) sits between capture and th
 - **Discrete events** (enter, key, modifiers, button, scroll phase, leave) are numbered. Every frame carries all of them that are not acknowledged yet, oldest first. The receiver applies each exactly once and in order, and acknowledges the next number it expects.
 - **Movement and scrolling** are sent as running totals since the start of the epoch. The receiver applies the difference to what it has applied already, so a lost frame is made up by the next one.
 - **Time of the scrolling** (version 2, 2026-12-16): with the totals goes the time of the last scroll event on the sender's clock, in milliseconds. On macOS it is the event's own timestamp. The receiver needs it to play the scrolling out evenly (decision 3); 0 means unknown.
-- **Time of the movement** (version 3, 2026-12-16): the same for the last movement, for even dragging (decision 2).
+- **Time of the movement** (version 3, 2026-12-16): the same for the last movement. It was added for the first attempt at even dragging (decision 2) and nothing uses it now.
 - **Order:** each discrete event carries the totals at its moment, so a click lands where the pointer was.
 - **Resending:** unacknowledged events go out again after 20 ms, then with growing pauses up to 100 ms, and with every frame sent meanwhile. When movement stops, the last totals are repeated until the receiver confirms them.
 - **One frame per wake-up:** events captured together are sent together.
@@ -40,33 +40,30 @@ Windows multiplies injected relative movement by the PC's pointer speed. The Mac
 
 ### Even dragging
 
-**Switched off again on 2026-12-16** (`EVEN_DRAGS`): the user found it "choppier/laggier than before". The log of the Mac showed what had been missed: with a button held it captures movement every 17 ms, without one every 8 ms. The extra delay came on top of that. What follows describes the attempt.
+A dragged window moves less smoothly than the bare pointer. Measured on the Mac itself, without Perry: macOS reports movement every 8 ms, but with a button held only every 16.7 ms, which is the refresh of its screen, at every place where events can be tapped. So nothing more can be captured there, and about one frame in eleven on the PC's 59.94 Hz screen shows no movement.
 
-Measured on the Mac itself, without Perry: macOS reports movement every 8 ms, but dragging only every 16.7 ms, which is the refresh of its screen, at every place where events can be tapped. So nothing more can be captured there. At 60 steps a second against a screen with 59.94 Hz, about one frame in eleven shows no movement at all (simulated with the gaps from the log), against one in 25 without a button. Splitting each movement in two halves, the first at once and the second 8 ms later, brings that down to one in 50 and delays only the second half. That is tried next, with a switch, so that the user can compare.
+**In use** (2026-12-16, `input-emulation/src/drag.rs`, Windows only): "Smoother dragging", `smooth_drag` under `[incoming]`, **off** by default so that the user can compare. It applies at once, also during a visit, and travels with "Sync settings".
 
-Added on 2026-12-16. Movement arrives as bunched as scrolling. For the bare pointer the user does not mind, but a dragged window or a growing selection visibly jumps. No difference between movement with and without a button was found anywhere on the way, so uneven arrival is the most likely cause, not a proven one. On Windows, movement now goes through the playout of decision 3 while the sender holds a mouse button (`input-emulation/src/drag.rs`):
-
-- **Delay:** 28 ms behind the fastest way instead of the 36 ms of scrolling, because the hand steers by what it sees. That is 22 to 25 ms on average. 24 ms would save 3 ms, but the deviation below rises from 22 to 26% and from 28 to 32%. With 32 ms the average exceeds 25 ms. Catching up, landing and the 8 ms step are those of scrolling.
-- **Without a button** movement is immediate, as before.
-- **Order:** a button, a key (also its release, as Shift can hold a drag straight), scrolling, the end of a visit and movement of another sender first move the rest at once. A change of direction stays a step of its own, because the edge of the screen may have held back the first half. So the press and the drop land exactly where the sender's pointer was, and a click waits for nothing.
-- **Whole units:** the pointer speed and its fractions are applied to the small steps. At a steady pace each step is the average rounded up or down.
+- Each movement that arrives while the sender holds a mouse button is split: half is moved at once, the other half 8 ms later. Nothing waits for anything else, the sender's clock is not used, and nothing is caught up over a longer time.
+- **Order:** the second half is moved at once before the next movement, a button, a key (also its release, as Shift can hold a drag straight), scrolling, the end of a visit and movement of another sender. So the press and the drop land exactly where the sender's pointer was, a click waits for nothing, and there and back are never added up, which matters at the edge of the screen.
+- **Fast movement**, sooner than 12 ms after the last one, is not split: it needs no filling in. That is also what arrives bunched after a gap.
 - **Refused steps, and input that goes through the helper** (an elevated window, a UAC prompt): the rest of that drag is moved as it arrives, one attempt per event.
-- **Without times** (older sender): what is left is spread over 28 ms with each event.
+- **Whole units:** the pointer speed and its fractions are applied to each half.
+- A change of the setting releases what is held, like every change of these settings.
 
-Simulated like scrolling, 20 runs of 10 s (not yet tried on the PC). The gaps on the left are those that were measured; on the right is the same link with an event every 8 ms:
+Simulated, 40 runs of 10 s with movement every 16.7 ms (not yet tried on the PC). The quiet link is up to 4 ms late with about one gap of 20 to 60 ms a second; the measured link is the one of decision 3, with its gaps and losses:
 
-| | As they arrive | Played out | Without times | As they arrive | Played out | Without times |
-|---|---|---|---|---|---|---|
-| Gaps 50/95/99%, longest | 16/33/64, 97 ms | | | 8/21/46, 74 ms | | |
-| Most in 8 ms, compared to the average | 12.8 x | 2.5 x | 3.5 x | 9.3 x | 2.2 x | 2.8 x |
-| Longest stand-still | 97 ms | 63 ms | 69 ms | 74 ms | 39 ms | 47 ms |
-| Standard deviation per 8 ms | 129% | 28% | 35% | 91% | 22% | 28% |
-| Extra delay on average | 0 | 22 ms | 19 ms | 0 | 25 ms | 22 ms |
-| Distance | exact | exact | exact | exact | exact | exact |
+| | Quiet link, off | on | Measured link, off | on |
+|---|---|---|---|---|
+| Frames without movement | 7.2% | 3.1% | 14.8% | 9.2% |
+| Extra delay on average, at most | 0 | 3.8 ms, 8 ms | 0 | 3.4 ms, 8 ms |
+| Distance | exact | exact | exact | exact |
 
-In whole pixels at pointer speed 7, with an event every 8 ms: the largest step drops from 7 to 2 pixels at 100 pixels per second, from 73 to 15 at 1000 and from 291 to 63 at 4000.
+What is left are the gaps of the link, which this does not try to hide. `cargo test -p input-emulation frames -- --nocapture` prints the numbers.
 
-With "Detailed logs", both machines log how regularly movement comes, at the end of a visit and at most every 10 s: `movement captured` (sender), `movement arrived` and, on Windows, `movement played out` (injected steps of drags). Only the number of events and the gaps between them are logged, with and without a button; pauses from 250 ms on are not gaps.
+**Tried first and removed:** the same day, drags went through the playout of decision 3, 28 ms behind the sender. It hid the gaps too, but the user found it "choppier/laggier than before" and "not as responsive as it is on mac". Learned: a delay that the hand steers against is noticed more than uneven steps; and with a button held there is only half as much movement to work with as without (the simulation had assumed every 8 ms).
+
+With "Detailed logs", both machines log how regularly movement comes, at the end of a visit and at most every 10 s: `movement captured` (sender), `movement arrived` and, on Windows with "Smoother dragging", `movement of drags injected`. Only the number of events and the gaps between them are logged, with and without a button; pauses from 250 ms on are not gaps.
 
 ## Decision 3: scroll as a touchpad
 

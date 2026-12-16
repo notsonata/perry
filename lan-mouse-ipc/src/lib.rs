@@ -290,6 +290,8 @@ pub struct IncomingSettings {
     pub pointer_speed: f64,
     /// scroll like a touchpad where the system supports it (Windows 11)
     pub touchpad_scroll: bool,
+    /// fill in movement while something is dragged (Windows only)
+    pub smooth_drag: bool,
 }
 
 impl Default for IncomingSettings {
@@ -301,6 +303,7 @@ impl Default for IncomingSettings {
             scroll_speed: 1.,
             pointer_speed: 1.,
             touchpad_scroll: true,
+            smooth_drag: false,
         }
     }
 }

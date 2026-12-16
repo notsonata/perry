@@ -129,6 +129,8 @@ pub struct PeerSettings {
     /// Trackpad scrolling reaches the backend as distances (`PointerEvent::Axis`), which the
     /// Windows backend may inject as a touchpad. If this is off, they become wheel events here.
     touchpad_scroll: bool,
+    /// Movement while the peer holds a button is moved twice as often (Windows only).
+    smooth_drag: bool,
 }
 
 impl Default for PeerSettings {
@@ -150,6 +152,7 @@ impl PeerSettings {
             scroll_speed: 1.,
             pointer_speed: 1.,
             touchpad_scroll: true,
+            smooth_drag: false,
         }
     }
 
@@ -174,6 +177,18 @@ impl PeerSettings {
             touchpad_scroll,
             ..self
         }
+    }
+
+    /// `true` fills in movement while the peer drags (Windows only)
+    pub fn with_smooth_drag(self, smooth_drag: bool) -> Self {
+        Self {
+            smooth_drag,
+            ..self
+        }
+    }
+
+    pub(crate) fn smooth_drag(&self) -> bool {
+        self.smooth_drag
     }
 
     /// true if events pass through unchanged

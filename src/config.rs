@@ -107,6 +107,8 @@ struct TomlIncomingPeer {
     /// trackpad scrolling as a precision touchpad on Windows; `false` makes wheel events
     /// (default `true`)
     touchpad_scroll: Option<bool>,
+    /// fill in movement while the sender drags, on Windows (default `false`)
+    smooth_drag: Option<bool>,
 }
 
 /// Limits for `scroll_speed` and `pointer_speed`; a typo should not make them unusable.
@@ -198,6 +200,7 @@ impl From<&TomlIncomingPeer> for IncomingSettings {
             scroll_speed: peer.scroll_speed.unwrap_or(default.scroll_speed),
             pointer_speed: peer.pointer_speed.unwrap_or(default.pointer_speed),
             touchpad_scroll: peer.touchpad_scroll.unwrap_or(default.touchpad_scroll),
+            smooth_drag: peer.smooth_drag.unwrap_or(default.smooth_drag),
         }
     }
 }
@@ -236,6 +239,8 @@ impl TryFrom<IncomingSettings> for TomlIncomingPeer {
                 .then_some(settings.pointer_speed),
             touchpad_scroll: (settings.touchpad_scroll != default.touchpad_scroll)
                 .then_some(settings.touchpad_scroll),
+            smooth_drag: (settings.smooth_drag != default.smooth_drag)
+                .then_some(settings.smooth_drag),
         })
     }
 }
@@ -253,6 +258,7 @@ impl From<&TomlIncomingPeer> for PeerSettings {
         .with_scroll_speed(peer.scroll_speed.unwrap_or(1.))
         .with_pointer_speed(peer.pointer_speed.unwrap_or(1.))
         .with_touchpad_scroll(peer.touchpad_scroll.unwrap_or(true))
+        .with_smooth_drag(peer.smooth_drag.unwrap_or(false))
     }
 }
 
@@ -1749,6 +1755,22 @@ invert_scroll_horizontal = true
     }
 
     #[test]
+    fn smooth_drag_is_a_boolean_that_defaults_to_off() {
+        assert!(PeerSettings::default() == PeerSettings::default().with_smooth_drag(false));
+        for (text, on) in [("true", true), ("false", false)] {
+            let config = parse(&format!("[incoming.default]\nsmooth_drag = {text}\n")).unwrap();
+            assert_eq!(
+                incoming(&config).settings_for(FP_A),
+                PeerSettings::default().with_smooth_drag(on)
+            );
+        }
+        for bad in ["\"on\"", "1", "[]"] {
+            let err = parse(&format!("[incoming.default]\nsmooth_drag = {bad}\n"));
+            assert!(err.is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn rejects_unknown_modifier_names() {
         for bad in [
             r#"remap = { hyper = "ctrl" }"#,
@@ -1857,6 +1879,7 @@ pointer_speed = 0.8
             [(ModifierKey::Meta, ModifierKey::Ctrl)].into()
         );
         assert!(settings.touchpad_scroll && settings.pointer_speed == 1.);
+        assert!(!settings.smooth_drag);
 
         settings.remap = [
             (ModifierKey::Meta, ModifierKey::Ctrl),
@@ -1866,6 +1889,7 @@ pointer_speed = 0.8
         .into();
         settings.pointer_speed = 1.5;
         settings.touchpad_scroll = false;
+        settings.smooth_drag = true;
         config.set_incoming_default(settings.clone()).unwrap();
         settings.remap.remove(&ModifierKey::Alt);
         assert_eq!(config.incoming_default(), settings);
@@ -1878,7 +1902,8 @@ pointer_speed = 0.8
             false,
         )
         .with_pointer_speed(1.5)
-        .with_touchpad_scroll(false);
+        .with_touchpad_scroll(false)
+        .with_smooth_drag(true);
         assert_eq!(config.incoming().settings_for(FP_B), expected);
         // a device with settings of its own keeps them
         let own = PeerSettings::default().with_scroll_speed(2.);

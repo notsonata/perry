@@ -162,6 +162,8 @@ To check on both machines: menu texts, Start/Stop/Restart; Stop survives quittin
 
 Asked for 2026-12-16. Design and order: [ADR 0007](decisions/0007-sound-camera-files.md).
 
+Dragging files comes first: [ADR 0008](decisions/0008-dragging-files.md). The probes on both machines have answered what can be done (ADR 0007, "Found out"); only the Mac's top edge has not been tried.
+
 - **Files**: new crates, perry-tray/, small hooks in src/
 - **Status**: Active (step 1 under way)
 
@@ -174,7 +176,7 @@ Asked for 2026-12-16: two-word names instead of addresses and codes, the same on
 
 ### [P1] Dragging is rough
 
-Reported 2026-12-16, on the PC with the Mac's trackpad: movement arrives bunched by the Mac's Wi-Fi. It is to be played out evenly while a button is held, like scrolling (under way). In the other direction, movement was lost and double click and drag did not select words; fixed in `input-emulation/src/pointer_track.rs`, to be tested.
+Reported 2026-12-16, on the PC with the Mac's trackpad. macOS reports movement only every 16.7 ms while a button is held. Playing it out evenly 25 ms behind felt worse and was taken back. Now "Smoother dragging" (off by default, on the PC under Mouse & keyboard) moves each step in two halves 8 ms apart; the user is to compare. In the other direction, movement was lost and double click and drag did not select words; fixed in `input-emulation/src/pointer_track.rs`, to be tested.
 
 Also fixed, to be tested on the PC: a drag could leave the PC's screen, and what was dragged was never let go there. With a button held the pointer now stays on its machine, as it always did on the Mac.
 

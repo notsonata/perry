@@ -1,5 +1,5 @@
-//! The Windows side of even dragging: what to move and when is decided in `drag.rs`, here a
-//! task calls in time for the next step.
+//! The Windows side of smoother dragging: what to move and when is decided in `drag.rs`, here a
+//! task calls in time for the second half.
 
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
@@ -12,7 +12,7 @@ use crate::playout::Distance;
 use crate::timer::Timer;
 use crate::windows::Motion;
 
-/// shared with the task that plays the movement out
+/// shared with the task that moves the second half
 type Shared = Drag<Motion>;
 
 fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
@@ -22,7 +22,7 @@ fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
 /// All movement of the pointer, for the Windows backend.
 pub(crate) struct Pointer {
     shared: Arc<Mutex<Shared>>,
-    /// runs only while something is left to be played out
+    /// runs only while something is left to be moved
     task: Option<AbortHandle>,
     /// made on first use
     timer: Option<Timer>,
@@ -37,18 +37,16 @@ impl Pointer {
         }
     }
 
-    /// `handle` moved by `distance` pixels at `time` on its own clock (0: unknown), at once
-    /// unless it is `dragging`.
-    pub(crate) fn motion(
-        &mut self,
-        handle: EmulationHandle,
-        time: u32,
-        distance: Distance,
-        dragging: bool,
-    ) {
+    /// Whether the drags of `handle` are to be smoothed.
+    pub(crate) fn set_smooth(&mut self, handle: EmulationHandle, smooth: bool) {
+        lock(&self.shared).set_smooth(handle, smooth, Instant::now());
+    }
+
+    /// `handle` moved by `distance` pixels. `dragging` is whether it holds a mouse button.
+    pub(crate) fn motion(&mut self, handle: EmulationHandle, distance: Distance, dragging: bool) {
         let wake = {
             let mut shared = lock(&self.shared);
-            shared.motion(handle, Instant::now(), time, distance, dragging);
+            shared.motion(handle, Instant::now(), distance, dragging);
             shared.next_wake()
         };
         if wake.is_some() {
@@ -56,7 +54,7 @@ impl Pointer {
         }
     }
 
-    /// Move what has arrived but is not played out yet, before something that comes after it.
+    /// Move what is not moved yet, before something that comes after it.
     pub(crate) fn flush(&mut self) {
         lock(&self.shared).flush(Instant::now());
     }
@@ -64,7 +62,7 @@ impl Pointer {
     /// The session of `handle` ends: move the rest.
     pub(crate) fn forget(&mut self, handle: EmulationHandle) {
         let mut shared = lock(&self.shared);
-        shared.end_handle(handle, Instant::now());
+        shared.forget(handle, Instant::now());
         shared.mover.forget(handle);
     }
 
