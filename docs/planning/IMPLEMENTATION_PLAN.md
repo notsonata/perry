@@ -107,9 +107,9 @@ Acceptance
 - Latency logging (optional) to compare against vanilla upstream.
 - Packaging polish beyond Phase 0.5 (an installer, release automation). Launch at login and the app bundles moved to Phase 0.5.
 
-## Phase 5 (optional, separate): Audio
+## Phase 5: Sound, camera and files
 
-Out of the MVP. Candidate design: a separate crate, Windows WASAPI loopback capture → Opus or raw PCM over UDP → macOS CoreAudio output, and the reverse via ScreenCaptureKit audio capture. Decide after using Phases 1–4 day to day; an off-the-shelf tool (VBAN, SonoBus) may be good enough.
+Asked for on 2026-12-16. Design, order and what has to be found out first: [ADR 0007](../decisions/0007-sound-camera-files.md).
 
 ## Open questions
 

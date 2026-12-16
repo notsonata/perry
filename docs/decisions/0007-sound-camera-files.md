@@ -1,0 +1,52 @@
+# ADR 0007: Sound, camera and files
+
+- **Status:** Accepted (2026-12-16). Nothing built yet.
+- **Context:** The user asked for "the other peripherals as well like the plan. microphone, camera, speakers, and dragging and dropping files between machines". The plan had sound as an optional last phase and files as a non-goal.
+- **Sources:** three research reports, a test of the virtual microphone on the PC, and an advisor consult (Claude Fable 5.2), all 2026-12-16.
+
+## What is possible on these machines
+
+| | Mac → PC | PC → Mac |
+|---|---|---|
+| Speakers | Core Audio process tap, permission "System Audio Recording" | WASAPI loopback, no driver |
+| Microphone | the virtual microphone that Steam installs, or VB-CABLE | BlackHole |
+| Camera | `MFCreateVirtualCamera` with our own media source, one administrator prompt | not without a paid Apple account (and the PC has no camera) |
+| Files | yes | yes |
+
+Steam's virtual microphone works cleanly only in WASAPI exclusive mode and in the microphone's own format (44.1 kHz, mono, 32-bit integer on the PC). Shared mode is garbage. It adds 10 to 23 ms.
+
+## Decision
+
+1. **Never in the service.** The release profile aborts on a panic, and a busy disk or an audio library must not disturb input. The app starts helpers, `perry --files` and `perry --media`, like it starts the window, and talks to them over stdin and stdout.
+2. **The app asks for the macOS permissions,** the helpers use them as its children.
+3. **Own connections.** Media and files each use a QUIC connection (`quinn`, TLS 1.3) of their own, with the existing certificate and the list of allowed devices. The PC opens it to a second UDP port on the Mac, so its firewall needs no new rule; other pairs try both directions. The input connection only carries a small announcement with the ports. Separate sockets also allow separate priorities on the Wi-Fi: input and sound high, video lower, files in the background with a rate cap.
+4. **No general channel mechanism.** QUIC has streams, datagrams and flow control. Shared are only dialling, authentication and the announcement.
+5. **Consent.** The machine a microphone, camera, sound or file comes from or goes to decides, for each device, and everything is off until the user turns it on there. These switches are kept by the app. They are never taken over `lan-mouse-ipc` (any program on the PC can use that port) nor from another device's "Sync settings".
+6. **Visible.** While a microphone or camera is in use, both machines show it. Capture stops on disconnect, lock, sleep and when the approval is taken back, and a microphone does not start again silently.
+7. **No loops.** Each side leaves out what it plays itself for the other one when it captures sound. Headphones are recommended when a microphone and the speakers are shared at the same time. BlackHole must not be the Mac's output while it is used as a microphone.
+8. **Files:** copies only. They land in Downloads first; dragging across the edge builds on that. Names are cleaned, links are not followed, files are written under a temporary name, get the system's "from the internet" mark and are never opened.
+9. **Camera:** hardware H.264 from the start. Single pictures (MJPEG) would lose about three of four at 2% loss.
+
+## Order
+
+| Step | Size |
+|---|---|
+| 0. Windows: leaving the screen with a drag no longer leaves it stuck | S |
+| 1. Link, `perry --files`, "Send files…" and dropping on Perry's window, into Downloads | M |
+| 2. Speakers PC → Mac, with jitter buffer and drift correction | L |
+| 3. Speakers Mac → PC | M |
+| 4. Microphone PC → Mac | M |
+| 5. Microphone Mac → PC | M |
+| 6. Dragging files across the edge | XL |
+| 7. Camera Mac → PC | XL |
+
+## To find out on the way
+
+- Before 1: the pointer's delay on the real Wi-Fi next to a full-speed transfer and next to a sound stream, with and without priorities.
+- Before 2 and 3: whether the permission questions name Perry, and whether the grants survive an update; whether the PC's sound can still be captured while its output is muted; a muted tap on the Mac, and what a crash of the helper leaves behind.
+- Before 4 and 5: whether Perry can tell that a program listens to the virtual microphone, so that the real one is only open while it is needed.
+- Before 7: a still picture as a virtual camera from an unsigned file, in Zoom, Discord and a browser. If that fails, the camera is dropped.
+
+## Left out
+
+The PC's camera on the Mac, audio drivers of our own, echo cancellation of our own, sound per program, resuming transfers, synchronising folders, moving instead of copying.

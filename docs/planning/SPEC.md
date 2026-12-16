@@ -35,8 +35,7 @@ Additions on top of Lan Mouse:
 
 - Native or continuous Windows gestures (virtual Precision Touchpad driver, USB HID board). Gestures are discrete shortcuts only; pinch is approximated with Ctrl+wheel steps.
 - Gestures from a PC touchpad into the Mac.
-- Audio sharing (Phase 5, optional, separate).
-- File drag and drop.
-- A fancy GUI. Remap, scroll and gesture settings stay in `config.toml`; the app opens the file rather than editing settings in forms. Upstream's GTK frontend is left as is and is not required for Perry's builds.
+- Audio, microphone, camera and files. They were asked for on 2026-12-16 and follow after the MVP: Phase 5.
+- A fancy GUI. A short menu and a plain settings window (since 2026-12-16, ADR 0005). Upstream's GTK frontend is left as is and is not required for Perry's builds.
 - Linux-specific work beyond keeping the upstream build green.
 - More than two machines, and multi-monitor edge cases beyond what upstream already supports.

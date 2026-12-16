@@ -158,6 +158,29 @@ To check on both machines: menu texts, Start/Stop/Restart; Stop survives quittin
 - **Files**: perry-tray/, lan-mouse-ipc/src/lib.rs, src/{config,service}.rs, src/settings_sync/
 - **Status**: Active (built and reviewed on 2026-12-16, to be tested on both machines)
 
+### [P1] Sound, camera and files
+
+Asked for 2026-12-16. Design and order: [ADR 0007](decisions/0007-sound-camera-files.md).
+
+- **Files**: new crates, perry-tray/, small hooks in src/
+- **Status**: Active (step 1 under way)
+
+### [P1] Device names, and finding a device again
+
+Asked for 2026-12-16: two-word names instead of addresses and codes, the same on both machines (under way). Then: find a device whose address has changed by its certificate, as the "2nd connector". The PC's firewall rule is bound to the Mac's address and would have to allow the local network instead; that needs the user.
+
+- **Files**: src/{config,client,service,connect}.rs, lan-mouse-ipc, perry-tray/
+- **Status**: Active
+
+### [P1] Dragging is rough
+
+Reported 2026-12-16, on the PC with the Mac's trackpad: movement arrives bunched by the Mac's Wi-Fi. It is to be played out evenly while a button is held, like scrolling (under way). In the other direction, movement was lost and double click and drag did not select words; fixed in `input-emulation/src/pointer_track.rs`, to be tested.
+
+Also: a drag that leaves the PC's screen probably stays stuck there, because its release is swallowed by the capture (`input-capture/src/windows/event_thread.rs`).
+
+- **Files**: input-stream/, input-emulation/, input-capture/
+- **Status**: Active
+
 ### [P1] Clipboard text in both directions
 
 Asked for 2026-12-15. Design: [ADR 0004](decisions/0004-clipboard-text.md).
