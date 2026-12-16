@@ -63,6 +63,36 @@ struct TakeOver {
     /// Draw the accepting window, instead of nearly invisible
     #[arg(long)]
     visible: bool,
+    /// Where Perry's other device is
+    #[arg(long, value_enum, default_value = "sides")]
+    edge: Edges,
+}
+
+/// The edges at which a drag is taken over.
+#[derive(Clone, Copy, Debug, PartialEq, ValueEnum)]
+enum Edges {
+    /// left or right
+    Sides,
+    Top,
+    Bottom,
+}
+
+impl Edges {
+    fn reached(self, at: POINT) -> Option<&'static str> {
+        match self {
+            Self::Sides => input::at_edge(at),
+            Self::Top => input::is_outside(at.x, at.y - 2).then_some("top"),
+            Self::Bottom => input::is_outside(at.x, at.y + 2).then_some("bottom"),
+        }
+    }
+
+    fn text(self) -> &'static str {
+        match self {
+            Self::Sides => "LEFT or RIGHT",
+            Self::Top => "TOP",
+            Self::Bottom => "BOTTOM",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, ValueEnum)]
@@ -225,13 +255,14 @@ fn take_over(args: &TakeOver) -> Outcome {
     ui::VISIBLE.store(args.visible, Ordering::SeqCst);
     input::start_hook(args.real == Real::Swallow)?;
     println!(
-        "YOU: after the countdown drag files (do not open them) to the LEFT or RIGHT edge of the \
-         screen, not along the top, and KEEP HOLDING. After the beep move on for 2 s, then let go."
+        "YOU: after the countdown drag files (do not open them) to the {} edge of the screen and \
+         KEEP HOLDING. After the beep move on for 2 s, then let go.",
+        args.edge.text()
     );
     countdown()?;
     log("drag now");
 
-    let (edge, at) = wait_for_edge()?;
+    let (edge, at) = wait_for_edge(args.edge)?;
     mark("showing the window");
     ui::show(Role::Acceptor, at)?;
     mark("window shown");
@@ -344,7 +375,7 @@ fn wiggle(at: POINT, until: &str) -> Outcome {
 
 /// Wait until the pointer is at an edge with the button held. Whether files are dragged is not
 /// known here; the hints show whether it could be.
-fn wait_for_edge() -> Result<(&'static str, POINT), String> {
+fn wait_for_edge(edges: Edges) -> Result<(&'static str, POINT), String> {
     let mut pressed: Option<(f64, POINT)> = None;
     let mut hints: BTreeMap<String, f64> = BTreeMap::new();
     let mut edge = None;
@@ -369,7 +400,7 @@ fn wait_for_edge() -> Result<(&'static str, POINT), String> {
             hint("EVENT_OBJECT_DRAGSTART came".into());
         }
         let moved = (at.x - from.x).abs() + (at.y - from.y).abs() > 50;
-        edge = input::at_edge(at).filter(|_| moved).map(|edge| (edge, at));
+        edge = edges.reached(at).filter(|_| moved).map(|edge| (edge, at));
         edge.is_some()
     })?;
     mark("at the edge");

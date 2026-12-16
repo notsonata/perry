@@ -176,17 +176,18 @@ pub fn buttons_swapped() -> bool {
 
 /// The outer left or right edge the pointer is at.
 pub fn at_edge(at: POINT) -> Option<&'static str> {
-    let outside = |x| {
-        // SAFETY: a plain query.
-        unsafe { MonitorFromPoint(POINT { x, y: at.y }, MONITOR_DEFAULTTONULL) }.is_invalid()
-    };
-    if outside(at.x - 2) {
+    if is_outside(at.x - 2, at.y) {
         Some("left")
-    } else if outside(at.x + 2) {
+    } else if is_outside(at.x + 2, at.y) {
         Some("right")
     } else {
         None
     }
+}
+
+pub fn is_outside(x: i32, y: i32) -> bool {
+    // SAFETY: a plain query.
+    unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONULL) }.is_invalid()
 }
 
 // --- hints from outside that something is being dragged ---

@@ -52,6 +52,36 @@ struct TakeOver {
     /// Draw the accepting window, instead of nearly invisible
     #[arg(long)]
     visible: bool,
+    /// Where Perry's other device is
+    #[arg(long, value_enum, default_value = "sides")]
+    edge: Edges,
+}
+
+/// The edges at which a drag is taken over.
+#[derive(Clone, Copy, Debug, PartialEq, ValueEnum)]
+enum Edges {
+    /// left or right
+    Sides,
+    Top,
+    Bottom,
+}
+
+impl Edges {
+    fn reached(self, at: CGPoint) -> Option<&'static str> {
+        match self {
+            Self::Sides => events::at_edge(at),
+            Self::Top => events::is_outside(at.x, at.y - 2.).then_some("top"),
+            Self::Bottom => events::is_outside(at.x, at.y + 2.).then_some("bottom"),
+        }
+    }
+
+    fn text(self) -> &'static str {
+        match self {
+            Self::Sides => "LEFT or RIGHT",
+            Self::Top => "TOP",
+            Self::Bottom => "BOTTOM",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, ValueEnum)]
@@ -194,8 +224,9 @@ fn take_over(args: &TakeOver) -> Outcome {
     ui::VISIBLE.store(args.visible, Ordering::SeqCst);
     events::start_tap(args.real == Real::Swallow)?;
     println!(
-        "YOU: after the countdown drag files (do not open them) to the LEFT or RIGHT edge of the \
-         screen and KEEP HOLDING. After the beep move on for 2 s, then let go."
+        "YOU: after the countdown drag files (do not open them) to the {} edge of the screen and \
+         KEEP HOLDING. After the beep move on for 2 s, then let go.",
+        args.edge.text()
     );
     countdown()?;
     log("drag now");
@@ -204,7 +235,7 @@ fn take_over(args: &TakeOver) -> Outcome {
         desktop::drag_access().to_string(),
     );
 
-    let (edge, at) = wait_for_edge()?;
+    let (edge, at) = wait_for_edge(args.edge)?;
     ui::show(Role::Acceptor, at);
     mark("window shown");
     // The window is there, but does the drag notice it without a movement?
@@ -289,7 +320,7 @@ fn take_over(args: &TakeOver) -> Outcome {
 }
 
 /// Wait until files are dragged and the pointer is at an edge.
-fn wait_for_edge() -> Result<(&'static str, CGPoint), String> {
+fn wait_for_edge(edges: Edges) -> Result<(&'static str, CGPoint), String> {
     let mut before = desktop::drag_count();
     let mut changed = None;
     let mut dragged = None;
@@ -317,7 +348,7 @@ fn wait_for_edge() -> Result<(&'static str, CGPoint), String> {
             }
         }
         let at = events::pointer();
-        edge = events::at_edge(at).map(|edge| (edge, at));
+        edge = edges.reached(at).map(|edge| (edge, at));
         edge.is_some()
             && dragged
                 .as_ref()

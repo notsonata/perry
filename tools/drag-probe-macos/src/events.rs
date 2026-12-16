@@ -187,19 +187,19 @@ pub fn contains(rect: &CGRect, at: CGPoint) -> bool {
 
 /// The outer left or right edge the pointer is at.
 pub fn at_edge(at: CGPoint) -> Option<&'static str> {
-    let displays = displays();
-    let outside = |x| {
-        !displays
-            .iter()
-            .any(|display| contains(display, CGPoint::new(x, at.y)))
-    };
-    if outside(at.x - 2.) {
+    if is_outside(at.x - 2., at.y) {
         Some("left")
-    } else if outside(at.x + 2.) {
+    } else if is_outside(at.x + 2., at.y) {
         Some("right")
     } else {
         None
     }
+}
+
+pub fn is_outside(x: f64, y: f64) -> bool {
+    !displays()
+        .iter()
+        .any(|display| contains(display, CGPoint::new(x, y)))
 }
 
 // --- the tap ---
