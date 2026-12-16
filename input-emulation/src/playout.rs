@@ -177,10 +177,16 @@ impl Playout {
 
     /// What is to be done for the time since the last call.
     pub(crate) fn advance(&mut self, now: Instant) -> Distance {
+        sum(&self.advance_path(now))
+    }
+
+    /// The same, with every change of direction as a step of its own. Where something can hold
+    /// the pointer back, 20 pixels there and back again are not the same as none.
+    pub(crate) fn advance_path(&mut self, now: Instant) -> Vec<Distance> {
         let dt = self.stepped.map_or(0., |at| millis(at, now));
         self.stepped = Some(now);
         let (Some(last), Some(clock)) = (self.points.back(), &self.clock) else {
-            return [0.; 2];
+            return vec![];
         };
         let left = last.at - self.position;
         let mut step = dt;
@@ -204,8 +210,10 @@ impl Playout {
             }
         }
         self.position += step;
+        let mut way = vec![];
         while let Some(point) = self.points.front().filter(|p| p.at <= self.position) {
             self.passed = *point;
+            way.push(point.total);
             self.points.pop_front();
         }
         let reached = match self.points.front() {
@@ -219,17 +227,24 @@ impl Playout {
                 self.total
             }
         };
-        self.release(reached)
+        way.push(reached);
+        self.release(way)
     }
 
     /// Everything that is left, to be done now. The next event continues from here.
     pub(crate) fn flush(&mut self) -> Distance {
+        sum(&self.flush_path())
+    }
+
+    /// The same with the changes of direction, see [`Self::advance_path`].
+    pub(crate) fn flush_path(&mut self) -> Vec<Distance> {
         if let Some(last) = self.points.back() {
             self.position = last.at;
         }
-        self.points.clear();
+        let mut way: Vec<_> = self.points.drain(..).map(|p| p.total).collect();
+        way.push(self.total);
         self.hurry = 0.;
-        self.release(self.total)
+        self.release(way)
     }
 
     /// whether nothing is left to be done
@@ -245,11 +260,25 @@ impl Playout {
         };
     }
 
-    fn release(&mut self, reached: Distance) -> Distance {
-        let step = [0, 1].map(|i| reached[i] - self.released[i]);
-        self.released = reached;
-        step
+    /// The steps along these totals, as few as there are directions.
+    fn release(&mut self, way: Vec<Distance>) -> Vec<Distance> {
+        let mut steps: Vec<Distance> = vec![];
+        for reached in way {
+            let step = [0, 1].map(|i| reached[i] - self.released[i]);
+            self.released = reached;
+            match steps.last_mut() {
+                Some(last) if [0, 1].iter().all(|&i| last[i] * step[i] >= 0.) => {
+                    *last = [last[0] + step[0], last[1] + step[1]];
+                }
+                _ => steps.push(step),
+            }
+        }
+        steps
     }
+}
+
+fn sum(steps: &[Distance]) -> Distance {
+    (steps.iter()).fold([0.; 2], |sum, step| [sum[0] + step[0], sum[1] + step[1]])
 }
 
 fn millis(from: Instant, to: Instant) -> f64 {

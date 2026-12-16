@@ -44,9 +44,9 @@ Added on 2026-12-16. Movement arrives as bunched as scrolling. For the bare poin
 
 - **Delay:** 28 ms behind the fastest way instead of the 36 ms of scrolling, because the hand steers by what it sees. That is 22 to 25 ms on average. 24 ms would save 3 ms, but the deviation below rises from 22 to 26% and from 28 to 32%. With 32 ms the average exceeds 25 ms. Catching up, landing and the 8 ms step are those of scrolling.
 - **Without a button** movement is immediate, as before.
-- **Order:** a button, a key press, scrolling, the end of a visit and another sender's drag first move the rest at once. So the press and the drop land exactly where the sender's pointer was, and a click waits for nothing.
+- **Order:** a button, a key (also its release, as Shift can hold a drag straight), scrolling, the end of a visit and movement of another sender first move the rest at once. A change of direction stays a step of its own, because the edge of the screen may have held back the first half. So the press and the drop land exactly where the sender's pointer was, and a click waits for nothing.
 - **Whole units:** the pointer speed and its fractions are applied to the small steps. At a steady pace each step is the average rounded up or down.
-- **Refused steps** (an elevated window, a UAC prompt): the rest of that drag is moved as it arrives, one attempt per event.
+- **Refused steps, and input that goes through the helper** (an elevated window, a UAC prompt): the rest of that drag is moved as it arrives, one attempt per event.
 - **Without times** (older sender): what is left is spread over 28 ms with each event.
 
 Simulated like scrolling, 20 runs of 10 s (not yet tried on the PC). The gaps on the left are those that were measured; on the right is the same link with an event every 8 ms:

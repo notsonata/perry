@@ -110,6 +110,10 @@ impl Mover for Motion {
         // refused movement is gone, only releases are tried again
         (dx != 0 || dy != 0).then(|| lock(&self.injector).submit(handle, Action::Motion { dx, dy }))
     }
+
+    fn is_diverted(&self) -> bool {
+        perry_input_helper::diverted()
+    }
 }
 
 pub(crate) struct WindowsEmulation {

@@ -464,6 +464,7 @@ impl Emulation for MacOSEmulation {
                             log::warn!("could not get mouse location!");
                             return Ok(());
                         };
+                        self.buttons.moved(step.to);
                         // If any button is held, this is a drag event for it;
                         // otherwise a normal mouse-moved event.
                         let held = self.buttons.dragging();

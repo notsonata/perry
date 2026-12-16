@@ -19,7 +19,6 @@ use input_event::{Event, PointerEvent};
 use crate::EmulationHandle;
 use crate::held_input::Outcome;
 use crate::playout::{DRAG_DELAY, Distance, Playout, TICK};
-use crate::touch_scroll::follows_scrolling;
 
 /// Moves the pointer.
 pub(crate) trait Mover {
@@ -30,16 +29,14 @@ pub(crate) trait Mover {
         now: Instant,
         distance: Distance,
     ) -> Option<Outcome>;
+    /// Movement goes through the input helper, which may take long for each step.
+    fn is_diverted(&self) -> bool;
 }
 
-/// Whether the movement before this has to be done first: everything except more movement, and
-/// key releases, which end typing rather than start something at the pointer.
+/// Whether the movement before this has to be done first: everything except more movement. Also
+/// the release of a key, as Shift and others change what a drag does.
 pub(crate) fn follows_movement(event: &Event) -> bool {
-    match event {
-        Event::Pointer(PointerEvent::Motion { .. }) => false,
-        Event::Pointer(_) => true,
-        Event::Keyboard(_) => follows_scrolling(event),
-    }
+    !matches!(event, Event::Pointer(PointerEvent::Motion { .. }))
 }
 
 pub(crate) struct Drag<M> {
@@ -48,7 +45,7 @@ pub(crate) struct Drag<M> {
     /// the handle (peer session) whose drag this is
     owner: Option<EmulationHandle>,
     next_tick: Option<Instant>,
-    /// a step of this drag was refused
+    /// a step of this drag was refused, or took the way through the input helper
     refused: bool,
     /// of the injected steps, only kept for the debug log
     steps: Rhythm,
@@ -77,8 +74,9 @@ impl<M: Mover> Drag<M> {
         held: bool,
     ) {
         if !held {
-            // Nothing is left unless the button was taken over by another handle.
-            if self.owner == Some(handle) {
+            // there is only one pointer: what came before this, also from another sender, or
+            // if the button was taken over by another handle
+            if !self.playout.is_idle() {
                 self.flush(now);
             }
             self.mover.move_by(handle, now, distance);
@@ -88,7 +86,7 @@ impl<M: Mover> Drag<M> {
             self.end(now);
             self.owner = Some(handle);
         }
-        if self.refused {
+        if self.refused || (self.playout.is_idle() && self.mover.is_diverted()) {
             self.step(now, distance);
             return;
         }
@@ -97,7 +95,7 @@ impl<M: Mover> Drag<M> {
         if was_idle {
             self.next_tick = Some(now + TICK);
         }
-        self.deliver(now, step);
+        self.deliver(now, vec![step]);
     }
 
     /// Do what is due at `now`, see [`Self::next_wake`].
@@ -111,8 +109,8 @@ impl<M: Mover> Drag<M> {
             Some(at) if now < at + TICK => self.next_tick = Some(at + TICK),
             _ => self.next_tick = Some(now + TICK),
         }
-        let step = self.playout.advance(now);
-        self.deliver(now, step);
+        let steps = self.playout.advance_path(now);
+        self.deliver(now, steps);
     }
 
     /// When [`Self::advance`] has to be called next. `None` if nothing is left to be moved.
@@ -122,7 +120,7 @@ impl<M: Mover> Drag<M> {
 
     /// Move what is not played out yet, now. Afterwards a drag starts anew or goes on.
     pub(crate) fn flush(&mut self, now: Instant) {
-        let rest = self.playout.flush();
+        let rest = self.playout.flush_path();
         self.deliver(now, rest);
         self.refused = false;
         self.steps.interrupt();
@@ -143,13 +141,18 @@ impl<M: Mover> Drag<M> {
         }
     }
 
-    fn deliver(&mut self, now: Instant, step: Distance) {
-        if self.step(now, step) != Some(Outcome::Refused) {
+    fn deliver(&mut self, now: Instant, steps: Vec<Distance>) {
+        let mut refused = false;
+        for step in steps {
+            refused |= self.step(now, step) == Some(Outcome::Refused);
+        }
+        if !refused && !self.mover.is_diverted() {
             return;
         }
         self.refused = true;
-        let rest = self.playout.flush();
-        self.step(now, rest);
+        for step in self.playout.flush_path() {
+            self.step(now, step);
+        }
     }
 
     fn step(&mut self, now: Instant, step: Distance) -> Option<Outcome> {
@@ -185,6 +188,7 @@ mod tests {
     struct Fake {
         carry: HashMap<EmulationHandle, Compensator>,
         refuses: bool,
+        diverted: bool,
         attempts: usize,
         /// whole units injected, and when
         moved: Vec<(Instant, EmulationHandle, (i32, i32))>,
@@ -207,6 +211,10 @@ mod tests {
             }
             self.moved.push((now, handle, units));
             Some(Outcome::Sent)
+        }
+
+        fn is_diverted(&self) -> bool {
+            self.diverted
         }
     }
 
@@ -328,7 +336,8 @@ mod tests {
             dx: 1.,
             dy: 1.,
         });
-        assert!(!follows_movement(&key(0)));
+        // a drag may be held straight with it
+        assert!(follows_movement(&key(0)));
         assert!(!follows_movement(&motion));
     }
 
@@ -336,16 +345,18 @@ mod tests {
     fn senders_do_not_mix() {
         let (mut d, start) = drag();
         let now = d.steady(1, start, 20);
-        let before = d.units(1);
-        // the other one only moves: neither waits for the other
+        assert!(d.units(1) < 160);
+        // the other one only moves, and there is one pointer: what came before is done first
         d.motion(2, now, 4_000_000_000, [5., 0.], false);
-        assert_eq!((d.units(1), d.units(2)), (before, 8));
+        assert_eq!((d.units(1), d.units(2)), (160, 8));
+        assert_eq!(d.mover.moved.last().unwrap().1, 2);
         // it goes without having dragged: the drag goes on
         d.end_handle(2, now);
+        d.motion(1, now, 2000, [50., 0.], true);
         assert!(d.next_wake().is_some());
         // it drags as well: the first one's movement is done before
         d.motion(2, now, 4_000_000_000, [50., 0.], true);
-        assert_eq!(d.units(1), 160);
+        assert_eq!(d.units(1), 240);
         assert!(d.units(2) < 60);
         // the end of the visit
         d.end_handle(1, now);
@@ -362,6 +373,41 @@ mod tests {
         d.motion(1, now, 2000, [5., 0.], false);
         assert_eq!(d.units(1), 168);
         assert_eq!(d.next_wake(), None);
+    }
+
+    /// Against the edge of the screen and back within the delay: the first half is held back by
+    /// the edge, the second is not.
+    #[test]
+    fn a_turn_is_not_cancelled_out() {
+        let (mut d, start) = drag();
+        d.motion(1, start, 1000, [1., 0.], true);
+        for (i, dx) in [(1, 20.), (2, 20.), (3, -24.), (4, -16.)] {
+            d.motion(1, start + MS * i, 1000 + 8 * i, [dx, 0.], true);
+        }
+        d.flush(start + MS * 5);
+        assert_eq!(d.units(1), 2);
+        let back: i32 = (d.mover.moved.iter().map(|m| m.2.0))
+            .filter(|&dx| dx < 0)
+            .sum();
+        // up to the fraction that is kept
+        assert!((back + 64).abs() <= 1, "{back}");
+    }
+
+    /// In an elevated window each step may take long.
+    #[test]
+    fn nothing_is_played_out_through_the_input_helper() {
+        let (mut d, start) = drag();
+        let now = d.steady(1, start, 20);
+        d.mover.diverted = true;
+        d.run(now + MS * 10);
+        assert_eq!(d.units(1), 160);
+        assert_eq!(d.next_wake(), None);
+        d.motion(1, now + MS * 20, 2000, [5., 0.], true);
+        assert_eq!((d.units(1), d.next_wake()), (168, None));
+        // nor does a new drag start with it
+        d.flush(now + MS * 30);
+        d.motion(1, now + MS * 40, 2020, [5., 0.], true);
+        assert_eq!((d.units(1), d.next_wake()), (176, None));
     }
 
     #[test]

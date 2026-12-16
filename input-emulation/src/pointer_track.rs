@@ -135,6 +135,13 @@ impl Buttons {
         clicks
     }
 
+    /// The pointer is at `at` now. A drag is no click, also if it ends where it began.
+    pub(crate) fn moved(&mut self, at: Point) {
+        if (self.last).is_some_and(|(_, place, _)| !near(place, at, DOUBLE_CLICK_DISTANCE)) {
+            self.last = None;
+        }
+    }
+
     /// Returns the number its press had, also after a drag.
     pub(crate) fn release(&mut self, button: u32) -> i64 {
         let index = self.held.iter().position(|h| h.button == button);
@@ -329,6 +336,18 @@ mod tests {
         assert_eq!(b.dragging(), Some(held));
         assert_eq!(b.release(LEFT), 2);
         assert_eq!(b.dragging(), None);
+    }
+
+    #[test]
+    fn a_click_after_a_drag_is_no_double_click() {
+        let now = Instant::now();
+        let mut buttons = Buttons::default();
+        assert_eq!(buttons.press(LEFT, (100., 100.), now), 1);
+        buttons.moved((102., 100.));
+        buttons.moved((130., 100.));
+        buttons.moved((100., 100.));
+        assert_eq!(buttons.release(LEFT), 1);
+        assert_eq!(buttons.press(LEFT, (100., 100.), now), 1);
     }
 
     #[test]

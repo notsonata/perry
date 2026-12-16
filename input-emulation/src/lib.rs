@@ -109,9 +109,9 @@ pub struct InputEmulation {
     arrivals: HashMap<EmulationHandle, Rhythm>,
 }
 
-fn log_arrivals(handle: EmulationHandle, summary: Option<Summary>) {
+fn log_arrivals(summary: Option<Summary>) {
     if let Some(summary) = summary {
-        log::debug!("movement arrived from peer {handle}: {summary}");
+        log::debug!("movement arrived: {summary}");
     }
 }
 
@@ -191,7 +191,7 @@ impl InputEmulation {
         {
             let rhythm = self.arrivals.entry(handle).or_default();
             let held = peer.has_pressed_buttons();
-            log_arrivals(handle, rhythm.note(Instant::now(), held));
+            log_arrivals(rhythm.note(Instant::now(), held));
         }
         // remap, scale and invert, and drop repeated presses and unseen key releases
         if let Some(event) = peer.transform(event) {
@@ -249,7 +249,7 @@ impl InputEmulation {
     /// (the keys actually emulated, after remapping) and resets the modifiers.
     pub async fn release_keys(&mut self, handle: EmulationHandle) -> Result<(), EmulationError> {
         if let Some(mut rhythm) = self.arrivals.remove(&handle) {
-            log_arrivals(handle, rhythm.finish());
+            log_arrivals(rhythm.finish());
         }
         if let Some(peer) = self.peers.get_mut(&handle) {
             let releases = peer.release_all();
