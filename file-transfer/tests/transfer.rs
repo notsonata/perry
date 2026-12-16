@@ -130,8 +130,13 @@ async fn folders_and_files_arrive_as_they_were() {
     fs::write(&single, contents(1_000_000, 2)).unwrap();
     let time = SystemTime::UNIX_EPOCH + Duration::from_millis(1_234_567_890_123);
     for path in [&single, &top.join("a/b/7.txt"), &top.join("a")] {
-        let file = fs::File::open(path).unwrap();
-        file.set_modified(time).unwrap();
+        let mut options = fs::OpenOptions::new();
+        #[cfg(unix)]
+        options.read(true);
+        // Windows wants to write for that, and a flag for folders
+        #[cfg(windows)]
+        std::os::windows::fs::OpenOptionsExt::custom_flags(options.write(true), 0x0200_0000);
+        options.open(path).unwrap().set_modified(time).unwrap();
     }
 
     let (_devices, a, b) = sessions().await;
