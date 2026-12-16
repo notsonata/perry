@@ -349,6 +349,18 @@ fn a_question_is_about_the_device_it_was_asked_for() {
             assert!(!shows(&window, "Cancel"), "{item}");
             assert!(sent(&mut window).is_empty());
         }
+        // another device answers at the address; finding out who it is closes nothing
+        let known = |code: &'static str| {
+            move |_: &mut ClientConfig, state: &mut ClientState| {
+                state.fingerprint = Some(code.to_owned());
+            }
+        };
+        new(&mut window, &|_, _| {});
+        asked(&mut window, item);
+        new(&mut window, &known("aa:bb"));
+        assert!(shows(&window, "Cancel"), "{item}");
+        click(&mut window, "Cancel");
+        event(&mut window, snapshot(Os::Mac).remove(0));
         let mut gone = snapshot(Os::Mac).remove(0);
         if let FrontendEvent::Enumerate(devices) = &mut gone {
             devices.retain(|(handle, ..)| *handle != 1);
@@ -735,7 +747,8 @@ fn settings_are_synced_to_the_only_device_that_is_on() {
     // what was shown, and who it was shown for
     assert_eq!(settings.scroll_speed, 1.5);
     let pc = device("office-pc", Position::Right, true).config;
-    assert_eq!(targets, [SyncTarget::new(1, &pc)]);
+    let fingerprint = targets[0].fingerprint.clone();
+    assert_eq!(targets, [SyncTarget::new(1, &pc, fingerprint)]);
     assert!(shows(&window, "Applying…"));
     assert!(is_off(&window, "Apply"));
 

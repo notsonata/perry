@@ -447,16 +447,6 @@ impl Model {
         out.push(Effect::Service(FrontendRequest::Create));
     }
 
-    /// Whether this handle still belongs to the device it was taken from.
-    pub fn is_same_device(&self, handle: ClientHandle, identity: &Identity) -> bool {
-        let devices = self.ready().and_then(|r| r.devices.as_ref());
-        devices
-            .and_then(|d| d.get(&handle))
-            .map(Device::identity)
-            .as_ref()
-            == Some(identity)
-    }
-
     pub fn change_address(&self, handle: ClientHandle, new: &Address, out: &mut Vec<Effect>) {
         let devices = self.ready().and_then(|r| r.devices.as_ref());
         if let Some(device) = devices.and_then(|d| d.get(&handle)) {

@@ -78,8 +78,7 @@ impl SyncDialog {
     pub fn update(&mut self, model: &mut Model) -> bool {
         let mut old = std::mem::take(&mut self.devices);
         for (handle, device) in devices(model) {
-            let identity = device.identity();
-            let same = |c: &Choice| c.target.handle == handle && c.target.identity == identity;
+            let same = |c: &Choice| c.target.is(handle, device);
             let known = old.iter().position(same).map(|i| old.swap_remove(i));
             self.devices
                 .push(known.unwrap_or_else(|| Choice::new(handle, device)));
@@ -127,7 +126,7 @@ impl SyncDialog {
     pub fn apply(&mut self, model: &mut Model, out: &mut Vec<Effect>) {
         let checked = || self.devices.iter().filter(|c| c.checked);
         let targets: Vec<_> = checked()
-            .map(|c| SyncTarget::new(c.target.handle, &c.config))
+            .map(|c| SyncTarget::new(c.target.handle, &c.config, c.target.fingerprint.clone()))
             .collect();
         if targets.is_empty() {
             return;

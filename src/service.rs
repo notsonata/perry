@@ -353,6 +353,7 @@ impl Service {
                     };
                     let connector = self.connector.clone();
                     let sync = &self.settings_sync;
+                    let device = (device, target.fingerprint);
                     sync.send(id, client, device, settings.clone(), connector);
                 }
             }

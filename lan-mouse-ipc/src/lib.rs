@@ -376,15 +376,18 @@ pub struct SyncTarget {
     pub hostname: Option<String>,
     pub port: u16,
     pub fix_ips: Vec<IpAddr>,
+    /// the device it was shown as, if that was known: nobody else gets the settings
+    pub fingerprint: Option<String>,
 }
 
 impl SyncTarget {
-    pub fn new(client: ClientHandle, config: &ClientConfig) -> Self {
+    pub fn new(client: ClientHandle, config: &ClientConfig, fingerprint: Option<String>) -> Self {
         Self {
             client,
             hostname: config.hostname.clone(),
             port: config.port,
             fix_ips: config.fix_ips.clone(),
+            fingerprint,
         }
     }
 }

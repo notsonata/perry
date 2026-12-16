@@ -260,7 +260,7 @@ impl SettingsSync {
         &self,
         id: u64,
         client: ClientHandle,
-        device: ClientConfig,
+        (device, fingerprint): (ClientConfig, Option<String>),
         settings: IncomingSettings,
         connector: Connector,
     ) {
@@ -274,7 +274,8 @@ impl SettingsSync {
         let sync = self.clone();
         spawn_local(async move {
             let datagram = wire::request(request, &settings);
-            let result = (sync.deliver(request, (client, &device), &datagram, &connector)).await;
+            let to = (client, &device, fingerprint.as_deref());
+            let result = (sync.deliver(request, to, &datagram, &connector)).await;
             sync.0.waiting.borrow_mut().remove(&request);
             log::info!("settings for client {client}: {result:?}");
             // the receiver is only gone during shutdown
@@ -290,7 +291,7 @@ impl SettingsSync {
     async fn deliver(
         &self,
         request: Id,
-        (client, device): (ClientHandle, &ClientConfig),
+        (client, device, fingerprint): (ClientHandle, &ClientConfig, Option<&str>),
         datagram: &[u8],
         connector: &Connector,
     ) -> SyncResult {
@@ -318,7 +319,8 @@ impl SettingsSync {
 
             let clients = connector.clients();
             let mut conns = self.connections_to((client, &config, &state), &clients);
-            if let Some(recipient) = recipient {
+            // not another device that answers at the address by now
+            if let Some(recipient) = recipient.as_deref().or(fingerprint) {
                 conns.retain(|c| c.fingerprint == recipient);
             }
             let now = Instant::now();

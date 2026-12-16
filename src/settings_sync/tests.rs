@@ -25,6 +25,8 @@ struct Machine {
     /// how often its settings were replaced
     applied: Rc<Cell<u32>>,
     results: Receiver<(u64, ClientHandle, SyncResult)>,
+    /// the device the user saw when they chose the client
+    expected: Option<String>,
     _dir: TempDir,
 }
 
@@ -63,6 +65,7 @@ impl Machine {
             config,
             applied,
             results,
+            expected: None,
             _dir: dir,
         }
     }
@@ -80,7 +83,13 @@ impl Machine {
     async fn send(&mut self, local: &Local, settings: &IncomingSettings) -> SyncResult {
         let connector = local.connection.connector();
         let device = device(local);
-        (self.sync).send(7, local.handle, device, settings.clone(), connector);
+        (self.sync).send(
+            7,
+            local.handle,
+            (device, self.expected.clone()),
+            settings.clone(),
+            connector,
+        );
         let (id, client, result) = self.result().await;
         assert_eq!((id, client), (7, local.handle));
         result
@@ -170,6 +179,26 @@ async fn settings_cross_a_bad_link_from_both_sides_of_a_connection() {
         let own = incoming.settings_for(OF_A_DEVICE);
         assert_eq!(own, PeerSettings::default().with_scroll_speed(3.));
         assert_eq!(b.config.borrow().port(), 1000);
+    })
+    .await
+}
+
+/// Another allowed device may have got the address since the user chose the client.
+#[tokio::test]
+async fn only_the_device_that_was_shown_gets_the_settings() {
+    local(async {
+        let (here, there) = (certificate(), certificate());
+        let mut a = Machine::new("shown-a", keys([&there]));
+        let b = Machine::new("shown-b", keys([&here]));
+        let answers = crypto::certificate_fingerprint(&there);
+        let remote = remote_side(there, &b).await;
+        let local = local_side(here, &a, remote.addr);
+        a.expected = Some(OF_A_DEVICE.to_owned());
+        let result = a.send(&local, &wanted(2.)).await;
+        assert_eq!((result, b.applied.get()), (SyncResult::NotReachable, 0));
+        a.expected = Some(answers);
+        let result = a.send(&local, &wanted(2.)).await;
+        assert_eq!((result, b.applied.get()), (SyncResult::Applied, 1));
     })
     .await
 }
@@ -360,7 +389,8 @@ async fn a_handle_that_becomes_another_device_gets_nothing() {
         let (local, _remote, mut a, b) = pair("reused", 0).await;
         let connector = local.connection.connector();
         let device = device(&local);
-        a.sync.send(1, local.handle, device, wanted(2.), connector);
+        a.sync
+            .send(1, local.handle, (device, None), wanted(2.), connector);
         let other = Some("laptop".to_owned());
         local.client_manager.set_hostname(local.handle, other);
         assert_eq!(
@@ -381,7 +411,7 @@ async fn a_later_request_replaces_the_one_before() {
             let connector = local.connection.connector();
             let device = device(&local);
             a.sync
-                .send(id, local.handle, device, wanted(speed), connector);
+                .send(id, local.handle, (device, None), wanted(speed), connector);
         }
         assert_eq!(
             a.result().await,

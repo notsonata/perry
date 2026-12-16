@@ -23,13 +23,26 @@ use crate::window::{
 #[derive(Clone)]
 pub struct Target {
     pub handle: ClientHandle,
-    pub identity: Identity,
+    identity: Identity,
+    /// which device it was, if that was known
+    pub fingerprint: Option<String>,
 }
 
 impl Target {
     pub fn new(handle: ClientHandle, device: &Device) -> Self {
-        let identity = device.identity();
-        Self { handle, identity }
+        Self {
+            handle,
+            identity: device.identity(),
+            fingerprint: device.state.fingerprint.clone(),
+        }
+    }
+
+    /// Whether this is still it, and not another one with its handle or at its address.
+    pub fn is(&self, handle: ClientHandle, device: &Device) -> bool {
+        let fingerprint = &self.fingerprint;
+        self.handle == handle
+            && self.identity == device.identity()
+            && (fingerprint.is_none() || *fingerprint == device.state.fingerprint)
     }
 }
 
@@ -472,7 +485,11 @@ impl View {
 
     fn show_dialog(&mut self, ctx: &Context) {
         // what they are about is gone, or has become another device
-        let same = |target: &Target| self.model.is_same_device(target.handle, &target.identity);
+        let devices = self.model.ready().and_then(|r| r.devices.as_ref());
+        let same = |target: &Target| {
+            let device = devices.and_then(|d| d.get(&target.handle));
+            device.is_some_and(|device| target.is(target.handle, device))
+        };
         let about = match &self.dialog {
             Some(Dialog::Device { target, .. }) => target.as_ref(),
             Some(Dialog::Remove { target, .. }) => Some(target),
@@ -737,4 +754,22 @@ fn buttons(ui: &mut Ui, confirm: impl FnOnce(&mut Ui) -> Response) -> Next {
     let layout = Layout::right_to_left(Align::Center);
     let size = vec2(ui.available_width(), 26.);
     ui.allocate_ui_with_layout(size, layout, show).inner
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::window::testing::device;
+
+    #[test]
+    fn a_device_that_got_the_address_of_another_is_not_it() {
+        let mut pc = device("office-pc", Position::Right, true);
+        let unknown = Target::new(1, &pc);
+        pc.state.fingerprint = Some("aa:bb".to_owned());
+        let known = Target::new(1, &pc);
+        // finding out who it is changes nothing
+        assert!(unknown.is(1, &pc) && known.is(1, &pc) && !known.is(2, &pc));
+        pc.state.fingerprint = Some("cc:dd".to_owned());
+        assert!(unknown.is(1, &pc) && !known.is(1, &pc));
+    }
 }
