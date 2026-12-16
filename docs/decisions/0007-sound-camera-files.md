@@ -42,10 +42,27 @@ Steam's virtual microphone works cleanly only in WASAPI exclusive mode and in th
 
 ## To find out on the way
 
-- Before 2: how a drag can be taken over and gone on with (`tools/drag-probe-*`), and the pointer's delay on the real Wi-Fi next to a full-speed transfer and next to a sound stream, with and without priorities.
+- Before 2: the pointer's delay on the real Wi-Fi next to a full-speed transfer and next to a sound stream, with and without priorities.
 - Before 3 and 4: whether the permission questions name Perry, and whether the grants survive an update; whether the PC's sound can still be captured while its output is muted; a muted tap on the Mac, and what a crash of the helper leaves behind.
 - Before 5 and 6: whether Perry can tell that a program listens to the virtual microphone, so that the real one is only open while it is needed.
 - Before 7: a still picture as a virtual camera from an unsigned file, in Zoom, Discord and a browser. If that fails, the camera is dropped.
+
+## Found out: dragging files (2026-12-16, with `tools/drag-probe-*` on both machines)
+
+| | macOS 27.2 | Windows 11, build 26300 |
+|---|---|---|
+| Noticing a drag of files from outside | change count and `public.file-url` on the drag pasteboard, readable without a question, 164 ms after the press | only hints (the mouse is captured by `CLIPBRDWNDCLASS`, a `SysDragImage` window exists); names at `DragEnter` |
+| Own window at the edge → the drag is over it | 215 ms | 454 ms (bottom edge, over the taskbar) |
+| needs an injected movement for that | yes; the probe waited 150 ms before it tried | yes; same, and then 300 ms of small movements |
+| Injected release → dropped on the own window | 32 ms | 3 ms, and the source's drag has ended |
+| Real button afterwards | counts as up; its later release does no harm | the same |
+| Going on: injected press → drag runs | 42 to 80 ms, from a window that is not in front | `DoDragDrop` after 26 to 79 ms, runs with the first movement |
+| Drop → contents asked for | 37 ms; the file exists at once | 88 ms; the first file exists after 92 ms, the next ones one after the other |
+| The target stays usable while contents come slowly | Finder answers within 29 ms | Explorer within 3 ms, with `IDataObjectAsyncCapability` |
+| Folder | not completed (another window came over the target) | works |
+| Cancelling | Escape: ends after 570 ms, contents are not asked for | **injected Escape does not cancel**; `QueryContinueDrag` returning cancel ends it in 8 ms |
+
+So: move the pointer a little as soon as the own window is shown, cancel on Windows through the source, and expect about a quarter to half a second at the edge unless that gets faster.
 
 ## Left out
 
