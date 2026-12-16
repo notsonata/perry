@@ -276,6 +276,11 @@ impl Model {
             | FrontendEvent::DeviceEntered { .. }
             | FrontendEvent::IncomingDisconnected(_)
             | FrontendEvent::ConnectionAttempt { .. } => {}
+            // for the file helper
+            FrontendEvent::FilesPeers(_)
+            | FrontendEvent::DragAtEdge { .. }
+            | FrontendEvent::DragArrived { .. }
+            | FrontendEvent::DragCancelled { .. } => {}
         }
     }
 

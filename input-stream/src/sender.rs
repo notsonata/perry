@@ -117,6 +117,14 @@ impl Sender {
         }
     }
 
+    /// The pointer brings the files of this drag. To be called right after [`Self::begin`], and
+    /// only for peers that can do something with it; others skip it.
+    pub fn drag(&mut self, drag: u64) {
+        if !self.left && !self.failed {
+            self.discrete(Discrete::Drag(drag));
+        }
+    }
+
     /// Control leaves the peer: the last event of this epoch.
     pub fn leave(&mut self) {
         if !self.left && !self.failed {

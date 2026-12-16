@@ -38,6 +38,7 @@ const KEY: u8 = 2;
 const MODIFIERS: u8 = 3;
 const BUTTON: u8 = 4;
 const LEAVE: u8 = 6;
+const DRAG: u8 = 7;
 
 /// Bound for every total. Not reachable by hand within one epoch, and the difference of
 /// two wheel totals still fits an `i32`.
@@ -112,6 +113,8 @@ pub(crate) enum Discrete {
     Enter(Position),
     /// key, modifiers or button
     Input(Event),
+    /// the pointer brings the files of this drag
+    Drag(u64),
     Leave,
     /// sent by a newer peer
     Unknown,
@@ -294,6 +297,10 @@ impl Record {
                 }
                 BUTTON
             }
+            Discrete::Drag(drag) => {
+                payload.extend(drag.to_be_bytes());
+                DRAG
+            }
             Discrete::Leave => LEAVE,
             // movement is part of the totals
             Discrete::Input(Event::Pointer(_)) | Discrete::Unknown => {
@@ -330,6 +337,7 @@ impl Record {
                 button: payload.u32()?,
                 state: payload.u32()?,
             })),
+            DRAG => Discrete::Drag(u64::from_be_bytes(payload.array()?)),
             LEAVE => Discrete::Leave,
             _ => {
                 payload = Reader(&[]);

@@ -36,12 +36,25 @@
 //! capability      0xF2, version u8
 //! ```
 //!
+//! Records, by kind:
+//!
+//! ```text
+//! 1 enter         position u8
+//! 2 key           time u32, key u32, state u8
+//! 3 modifiers     depressed u32, latched u32, locked u32, group u32
+//! 4 button        time u32, button u32, state u32
+//! 6 leave         nothing
+//! 7 drag          drag u64; the pointer brings dragged files (ADR 0008), second in its epoch
+//! ```
+//!
 //! `sequence` numbers the frames of an epoch, `first` is the number of the first record.
 //! Totals that are left out equal those of the record before (zero for the first one).
 //! The totals at the end are the current ones and only sent if the frame contains every
 //! pending record. Every frame with records is acknowledged, others only if flag bit 1 is
 //! set, as it is in every repetition. `next` is the number of the first record that has not
-//! arrived yet, `sequence` that of the frame being answered. Records of unknown kinds are skipped and acknowledged.
+//! arrived yet, `sequence` that of the frame being answered. Records of
+//! unknown kinds are skipped and acknowledged: `drag` needs no version of its own, its meaning is
+//! announced elsewhere.
 //!
 //! The times are in milliseconds of any clock of the sender and wrap around. They belong to the
 //! last change of the scroll totals and of dx and dy, 0 means that it is not known. All bits of

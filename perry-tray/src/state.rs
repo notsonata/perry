@@ -211,6 +211,11 @@ impl State {
             FrontendEvent::Incoming(_)
             | FrontendEvent::IncomingSynced { .. }
             | FrontendEvent::LastSync(_) => {}
+            // for the file helper
+            FrontendEvent::FilesPeers(_)
+            | FrontendEvent::DragAtEdge { .. }
+            | FrontendEvent::DragArrived { .. }
+            | FrontendEvent::DragCancelled { .. } => {}
             FrontendEvent::PublicKeyFingerprint(fp) => self.names.own_fingerprint = Some(fp),
             FrontendEvent::DeviceNames { own, given } => {
                 self.names.own = own;

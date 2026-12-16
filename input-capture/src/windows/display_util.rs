@@ -70,6 +70,17 @@ pub(crate) fn entered_barrier(
     .find(|&pos| moved_across_boundary(prev_pos, curr_pos, displays, pos))
 }
 
+/// whether `point` is beyond the edge at `pos`, or at most `distance` away from it
+pub(crate) fn is_near((x, y): (i32, i32), displays: &[RECT], pos: Position, distance: i32) -> bool {
+    let further = match pos {
+        Position::Left => (x - distance, y),
+        Position::Right => (x + distance, y),
+        Position::Top => (x, y - distance),
+        Position::Bottom => (x, y + distance),
+    };
+    !in_bounds(further, displays, pos)
+}
+
 ///
 /// clamp point to display bounds
 ///

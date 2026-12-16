@@ -6,7 +6,7 @@ use std::default::Default;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use windows::Win32::Foundation::{FALSE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{FALSE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     DEVMODEW, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICEW, ENUM_CURRENT_SETTINGS,
     EnumDisplayDevicesW, EnumDisplaySettingsW,
@@ -15,26 +15,31 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::core::{PCWSTR, w};
 
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_XBUTTON1, VK_XBUTTON2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CreateWindowExW, DispatchMessageW, EDD_GET_DEVICE_INTERFACE_NAME, GetMessageW,
-    HOOKPROC, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW,
-    PostThreadMessageW, RegisterClassW, SetWindowsHookExW, TranslateMessage, WH_KEYBOARD_LL,
-    WH_MOUSE_LL, WINDOW_STYLE, WM_DISPLAYCHANGE, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER, WM_XBUTTONDOWN,
-    WM_XBUTTONUP, WNDCLASSW, WNDPROC,
+    CallNextHookEx, CreateWindowExW, DispatchMessageW, EDD_GET_DEVICE_INTERFACE_NAME, GetCursorPos,
+    GetMessageW, HOOKPROC, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_INJECTED, LLMHF_INJECTED, MSG,
+    MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostThreadMessageW, RegisterClassW,
+    SetWindowsHookExW, TranslateMessage, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_STYLE,
+    WM_DISPLAYCHANGE, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WNDPROC,
 };
 
 use input_event::{
-    BTN_BACK, BTN_FORWARD, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, Event, KeyboardEvent, PointerEvent,
+    BTN_BACK, BTN_FORWARD, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, Event, FILE_HELPER_MARK, KeyboardEvent,
+    PointerEvent,
     scancode::{self, Linux},
 };
 
 use super::{CaptureEvent, Position, display_util};
 use crate::coalesce::Sender;
+use crate::hand::{EDGE, Hand};
 
 pub(crate) struct EventThread {
     request_buffer: Arc<Mutex<Vec<ClientUpdate>>>,
@@ -63,6 +68,14 @@ impl EventThread {
 
     pub(crate) fn destroy(&self, pos: Position) {
         self.client_update(ClientUpdate::Destroy(pos));
+    }
+
+    pub(crate) fn cross(&self, pos: Position) {
+        self.client_update(ClientUpdate::Cross(pos));
+    }
+
+    pub(crate) fn hold(&self, hold: bool) {
+        self.client_update(ClientUpdate::Hold(hold));
     }
 
     fn exit(&self) {
@@ -99,6 +112,10 @@ enum RequestType {
 enum ClientUpdate {
     Create(Position),
     Destroy(Position),
+    /// capture although the user holds the left button
+    Cross(Position),
+    /// whether the pointer has to stay here
+    Hold(bool),
 }
 
 /// Hand an event to the consumer from inside a hook callback.
@@ -126,6 +143,10 @@ thread_local! {
     static ENTRY_POINT: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
     /// previous mouse position
     static PREV_POS: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
+    /// what the user holds
+    static HAND: RefCell<Hand> = RefCell::default();
+    /// the pointer must not cross
+    static HOLD: Cell<bool> = const { Cell::new(false) };
     /// displays and generation counter
     static DISPLAYS: RefCell<(Vec<RECT>, i32)> = const { RefCell::new((Vec::new(), 0)) };
 }
@@ -295,6 +316,14 @@ fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
         display_util::entered_barrier(prev_pos, curr_pos, displays)
     });
 
+    if HOLD.get() || HAND.with_borrow(|hand| !hand.may_cross()) {
+        return ret;
+    }
+    if HAND.with_borrow(|hand| hand.drags()) && is_button_held() {
+        check_push(entered, curr_pos);
+        return ret;
+    }
+
     let Some(pos) = entered else {
         return ret;
     };
@@ -325,6 +354,50 @@ fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
     ret
 }
 
+/// Report if the user pushes what they drag against an edge with a client.
+fn check_push(entered: Option<Position>, pointer: (i32, i32)) {
+    let pushed = entered.filter(|pos| CLIENTS.with_borrow(|clients| clients.contains(pos)));
+    let is_near = |pos| {
+        DISPLAYS.with_borrow(|(displays, _)| display_util::is_near(pointer, displays, pos, EDGE))
+    };
+    let report = HAND.with_borrow_mut(|hand| hand.moved(pushed, is_near));
+    if let Some(pos) = report {
+        send_event(pos, CaptureEvent::Pushed);
+    }
+}
+
+/// Keep track of what the user holds. Returns whether the event is one of Perry's file helper,
+/// which is for the system only.
+fn check_hand(wparam: WPARAM, lparam: LPARAM) -> bool {
+    let info: MSLLHOOKSTRUCT = unsafe { *(lparam.0 as *const MSLLHOOKSTRUCT) };
+    if info.flags & LLMHF_INJECTED != 0 {
+        // also what the emulation does for another device
+        if info.dwExtraInfo != FILE_HELPER_MARK as usize {
+            return false;
+        }
+        match wparam.0 as u32 {
+            WM_LBUTTONUP => HAND.with_borrow_mut(|hand| hand.released_by_helper()),
+            WM_MOUSEMOVE => PREV_POS.set(Some((info.pt.x, info.pt.y))),
+            _ => {}
+        }
+        return true;
+    }
+    if matches!(
+        wparam.0 as u32,
+        WM_MOUSEMOVE | WM_MOUSEWHEEL | WM_MOUSEHWHEEL
+    ) {
+        return false;
+    }
+    if let Some(PointerEvent::Button { button, state, .. }) = to_mouse_event(wparam, lparam) {
+        let let_go = HAND.with_borrow_mut(|hand| hand.button(button, state != 0));
+        // while captured, the release is input like any other
+        if let Some(pos) = let_go.filter(|_| ACTIVE_CLIENT.get().is_none()) {
+            send_event(pos, CaptureEvent::LetGo);
+        }
+    }
+    false
+}
+
 /// whether a mouse button is down for this PC, also one that a peer holds
 fn is_button_held() -> bool {
     [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2]
@@ -336,6 +409,10 @@ fn is_button_held() -> bool {
 unsafe extern "system" fn mouse_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     /* a negative code means the hook must not process the message (see CallNextHookEx docs) */
     if ncode < 0 {
+        return CallNextHookEx(None, ncode, wparam, lparam);
+    }
+
+    if check_hand(wparam, lparam) {
         return CallNextHookEx(None, ncode, wparam, lparam);
     }
 
@@ -366,6 +443,12 @@ unsafe extern "system" fn mouse_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM)
 unsafe extern "system" fn kybrd_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     /* a negative code means the hook must not process the message (see CallNextHookEx docs) */
     if ncode < 0 {
+        return CallNextHookEx(None, ncode, wparam, lparam);
+    }
+
+    /* a key of Perry's file helper is for the system only */
+    let key = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+    if key.flags.contains(LLKHF_INJECTED) && key.dwExtraInfo == FILE_HELPER_MARK as usize {
         return CallNextHookEx(None, ncode, wparam, lparam);
     }
 
@@ -466,7 +549,43 @@ fn update_clients(request: ClientUpdate) {
             }
             CLIENTS.with_borrow_mut(|clients| clients.remove(&pos));
         }
+        ClientUpdate::Cross(pos) => {
+            let event = match cross(pos) {
+                Some(()) => CaptureEvent::Begin,
+                None => CaptureEvent::LetGo,
+            };
+            send_event(pos, event);
+        }
+        ClientUpdate::Hold(hold) => HOLD.set(hold),
     }
+}
+
+/// Capture with what the user drags. `None` if that is not possible.
+fn cross(pos: Position) -> Option<()> {
+    let possible = ACTIVE_CLIENT.get().is_none()
+        && !HOLD.get()
+        && CLIENTS.with_borrow(|clients| clients.contains(&pos))
+        && HAND.with_borrow(|hand| hand.cross())
+        && !is_button_held();
+    // All movement is measured from where the pointer really is: from now on it stays there.
+    let pointer = possible.then(pointer)??;
+    ENTRY_POINT.set(pointer);
+    PREV_POS.set(Some(pointer));
+    ACTIVE_CLIENT.set(Some(pos));
+    Some(())
+}
+
+/// where the pointer is, in the same coordinates as in the hook
+fn pointer() -> Option<(i32, i32)> {
+    let mut point = POINT::default();
+    // SAFETY: `point` is valid for the call; the awareness of this thread is restored.
+    let read = unsafe {
+        let before = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let read = GetCursorPos(&mut point);
+        SetThreadDpiAwarenessContext(before);
+        read
+    };
+    read.ok().map(|()| (point.x, point.y))
 }
 
 fn to_key_event(wparam: WPARAM, lparam: LPARAM) -> Option<KeyboardEvent> {

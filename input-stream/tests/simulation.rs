@@ -139,6 +139,7 @@ impl Record {
                 self.totals = Default::default();
                 self.discrete(format!("enter {position}"));
             }
+            StreamEvent::Drag(drag) => self.discrete(format!("drag {drag}")),
             StreamEvent::Leave => self.discrete("leave".to_owned()),
         }
     }
@@ -894,4 +895,26 @@ fn frames_with_times_stay_below_the_size_limit() {
         sender.acknowledged(received.acknowledgement.unwrap());
     }
     assert_eq!(events, 499 * 6);
+}
+
+#[test]
+fn a_drag_arrives_once_and_right_after_the_enter() {
+    let now = Instant::now();
+    let mut sender = Sender::begin(1, Position::Left).for_version(CAPABILITY[1]);
+    sender.drag(0xFEDC_BA98_7654_3210);
+    let mut receiver = Receiver::default();
+    let frame = sender.frame(now).unwrap();
+    // kind, length, no totals, payload
+    let record = [7, 8, 0, 0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x54, 0x32, 0x10];
+    assert!(frame.windows(record.len()).any(|bytes| bytes == record));
+    let events = receiver.frame(&frame, now).unwrap().events;
+    assert!(matches!(
+        events[..],
+        [
+            StreamEvent::Enter(_),
+            StreamEvent::Drag(0xFEDC_BA98_7654_3210)
+        ]
+    ));
+    let again = sender.frame(now + Duration::from_secs(1)).unwrap();
+    assert!(receiver.frame(&again, now).unwrap().events.is_empty());
 }

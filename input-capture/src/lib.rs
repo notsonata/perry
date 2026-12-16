@@ -29,6 +29,10 @@ mod layer_shell;
 #[cfg(any(windows, test))]
 mod coalesce;
 
+/// what the user holds and drags (platform neutral like `coalesce`)
+#[cfg(any(windows, target_os = "macos", test))]
+mod hand;
+
 #[cfg(windows)]
 mod windows;
 
@@ -46,6 +50,12 @@ pub enum CaptureEvent {
     Begin,
     /// input event coming from capture handle
     Input(Event),
+    /// The user pushes against the edge while the left button is down. Nothing is captured.
+    /// Reported again only after the pointer has left the edge or the button was released.
+    Pushed,
+    /// The button of the last `Pushed` was released here, or [`InputCapture::cross`] is not
+    /// possible. Nothing is captured.
+    LetGo,
 }
 
 impl Display for CaptureEvent {
@@ -53,6 +63,8 @@ impl Display for CaptureEvent {
         match self {
             CaptureEvent::Begin => write!(f, "begin capture"),
             CaptureEvent::Input(e) => write!(f, "{e}"),
+            CaptureEvent::Pushed => write!(f, "pushed with a button down"),
+            CaptureEvent::LetGo => write!(f, "let go"),
         }
     }
 }
@@ -186,6 +198,20 @@ impl InputCapture {
         self.pressed_buttons.clear();
         log_rhythm(self.rhythm.finish());
         self.capture.release().await
+    }
+
+    /// After a [`CaptureEvent::Pushed`]: capture as if the pointer had crossed without a button.
+    /// The release of the button then comes as input. Answered by either `Begin` or `LetGo`.
+    /// The file helper must have released the button for the system.
+    pub fn cross(&mut self, id: CaptureHandle) {
+        if let Some(&pos) = self.id_map.get(&id) {
+            self.capture.cross(pos);
+        }
+    }
+
+    /// Keep the pointer on this computer, until this is called with `false`.
+    pub fn hold(&mut self, hold: bool) {
+        self.capture.hold(hold);
     }
 
     /// Drain and return every key the capture has forwarded as
@@ -330,6 +356,12 @@ trait Capture: Stream<Item = Result<(Position, CaptureEvent), CaptureError>> + U
 
     /// release mouse
     async fn release(&mut self) -> Result<(), CaptureError>;
+
+    /// see [`InputCapture::cross`]; only for backends that report `Pushed`
+    fn cross(&mut self, _pos: Position) {}
+
+    /// see [`InputCapture::hold`]
+    fn hold(&mut self, _hold: bool) {}
 
     /// destroy the input capture
     async fn terminate(&mut self) -> Result<(), CaptureError>;

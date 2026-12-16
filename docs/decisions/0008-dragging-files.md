@@ -36,7 +36,33 @@ user lets go                               ----> service: injects the release
 - **Not files** (text, a window, a selection): the helper answers `LeaveDrag`, or nothing within 600 ms. Nothing happens and the pointer stays, as today.
 - **Limits:** without `DragReady` within 500 ms, or `DragRuns` within 500 ms after the press, the service gives the drag up: what it kept back is dropped, and a button it has pressed is released only after the helper has cancelled.
 - **Cancelling:** Escape on either keyboard, the end of the visit, a lost connection, or the helper. The service sends `DragCancelled`, waits for `DragEnded` (at most 200 ms) and only then releases the button, so that nothing is dropped by accident. On Windows the source cancels through `QueryContinueDrag`, as injected Escape does not.
+- **On the source** `DragCancelled` answers a `TakeDrag` that cannot be followed: later than 2 s, or the user has let go meanwhile. It also comes if the pointer is back before the release. The helper then withdraws its offer; no `DragEnded` is needed.
+- **The end of the helper's connection** to the service counts as `FilesReady(None)`.
+- **The left button alone** starts a drag, held on either machine, see below.
 - **Back over the edge** with the drag: not in the first version, the pointer stays on the target while the button is held.
+
+## While one machine is controlled from the other
+
+This is the usual case for PC to Mac: the Mac's trackpad controls the PC, the user picks up a file there and drags it back over the edge. The button is held on the **target**, and its release will never come from the source.
+
+```text
+source (PC, controlled)                          target (Mac, its trackpad is held)
+service: the button a peer holds is down, the
+   pointer is at the edge to that same peer
+   DragAtEdge, take-over, TakeDrag: as above
+service: crosses; Enter, then Drag{drag, yours} --> service: gives its capture up as always;
+   the drag is over for it                          the real button is still held
+                                                 DragArrived, DragReady, the injected press,
+                                                    DragRuns: as above
+                                                 the real movement drives the native drag
+                                                 user lets go: the system drops by itself,
+                                                    the service only notes it
+```
+
+- `yours` in the `Drag` record says that the receiver's own user holds the button.
+- Only to the device that holds the button. With a third device nothing happens at the edge, as today.
+- The user may let go before the native drag runs. If the release still went to the source, the source cancels. If it came after the crossing, the target's capture reports it; the service treats it like a peer's release that it kept back, and releases the button it has pressed once the drag runs.
+- The source must not inject a second release when the visit of the target ends there, and nothing of it may reach the target as input.
 
 ## Interfaces
 
@@ -70,9 +96,11 @@ DragArrived { drag: u64, fingerprint: String },
 DragCancelled { drag: u64 },
 ```
 
+Everything the helper injects carries `input_event::FILE_HELPER_MARK`, in `kCGEventSourceUserData` on macOS (posted at the HID or session tap) and in `dwExtraInfo` on Windows. The capture passes it on to the system and does not take it for the user's. `TakeDrag` is only followed after it has seen the marked release of the left button.
+
 `drag` is chosen at random by the source's service and is also the id of the offer.
 
-Between the services: `0xF3, version u8, port u16` next to every ping, only while the helper is ready (old versions skip it), and the discrete record `Drag { drag: u64 }` in `input-stream` right after `Enter` (old versions skip records they don't know, but it is only sent to peers that have announced 0xF3).
+Between the services: `0xF3, version u8, port u16` in answer to each announcement of the settings sync, so twice a second, only while the helper is ready (old versions skip it; without one for 2 s the helper counts as gone), and the discrete record `Drag { drag: u64 }` in `input-stream` right after `Enter` (old versions skip records they don't know, but it is only sent to peers that have announced 0xF3).
 
 Between the helpers: `file-transfer` over `peer-link`. The connection is made when both are ready and kept, so that an offer arrives before the pointer. Windows only dials and announces port 0, so that its firewall has nothing to ask; two Windows machines cannot exchange files in the first version.
 

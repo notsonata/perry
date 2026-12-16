@@ -2,6 +2,7 @@ use crate::client::ClientManager;
 use crate::clipboard::{Clipboard, ClipboardConnection};
 use crate::config::local_commit;
 use crate::crypto::{self, AuthorizedKeys};
+use crate::files::Files;
 use crate::listen::{LOCAL_IP, decode_event};
 use crate::settings_sync::{self, Opened, SettingsConnection, SettingsSync, is_same_device};
 use input_event::Event;
@@ -183,6 +184,20 @@ impl Streams {
         match sender.has_failed() {
             true => Err(LanMouseConnectionError::Unconfirmed),
             false => Ok(()),
+        }
+    }
+
+    /// Say that the pointer brings the files of `drag`, right after [`Self::begin`]. Returns
+    /// `false` if the visit does not use a stream.
+    fn drag(&self, handle: ClientHandle, drag: u64) -> bool {
+        let mut streams = self.streams.borrow_mut();
+        match streams.get_mut(&handle).map(|visit| &mut visit.mode) {
+            Some(Mode::Stream(sender)) => {
+                sender.drag(drag);
+                self.changed.notify_one();
+                true
+            }
+            _ => false,
         }
     }
 
@@ -560,6 +575,27 @@ impl LanMouseConnection {
 
     pub(crate) fn connector(&self) -> Connector {
         self.connector.clone()
+    }
+
+    pub(crate) fn files(&self) -> &Files {
+        self.connector.settings.files()
+    }
+
+    /// The fingerprint of this client if it is connected and dragged files can go there: both
+    /// file helpers are ready, and input can be sent.
+    pub(crate) async fn takes_files(&self, handle: ClientHandle) -> Option<String> {
+        let addr = self.client_manager.active_addr(handle)?;
+        let peer = self.conns.lock().await.get(&addr).cloned()?;
+        let possible = self.files().is_helper_ready()
+            && self.files().is_ready_at(&peer.fingerprint)
+            && peer.streams.get() > 0
+            && self.client_manager.alive(handle);
+        possible.then_some(peer.fingerprint)
+    }
+
+    /// see [`Streams::drag`]
+    pub(crate) fn send_drag(&self, handle: ClientHandle, drag: u64) -> bool {
+        self.streams.drag(handle, drag)
     }
 
     /// Whether `handle` is being controlled over an input stream, so that input may be

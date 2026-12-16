@@ -1,4 +1,5 @@
 use crate::config::{IncomingConfig, local_commit};
+use crate::files::target::{self, End, Output, Target};
 use crate::listen::{LanMouseListener, ListenEvent, ListenerCreationError};
 use futures::StreamExt;
 use input_emulation::{EmulationHandle, InputEmulation, InputEmulationError, PeerSettings};
@@ -65,6 +66,25 @@ pub(crate) enum EmulationEvent {
         addr: SocketAddr,
         commit: [u8; 8],
     },
+    /// a peer brings dragged files, see [`crate::files`]
+    DragArrived {
+        drag: u64,
+        fingerprint: String,
+    },
+    DragCancelled {
+        drag: u64,
+    },
+    /// whether such a drag is under way, so that the pointer has to stay here
+    Dragging(bool),
+}
+
+/// what the file helper says about a drag that arrived, see [`crate::files::target`]
+pub(crate) enum FileHelper {
+    /// it is ready or not, whatever the drag
+    Ready(bool),
+    Card(u64),
+    Runs(u64),
+    Ended(u64),
 }
 
 enum EmulationRequest {
@@ -73,6 +93,8 @@ enum EmulationRequest {
     ChangePort(u16),
     /// the `[incoming]` config was (re)loaded
     SetIncoming(IncomingConfig),
+    FileHelper(FileHelper),
+    CancelDrag,
     Terminate,
 }
 
@@ -94,6 +116,8 @@ impl Emulation {
             fingerprints: HashMap::new(),
             input_gate: Default::default(),
             streams: Default::default(),
+            drag: Default::default(),
+            dragging: false,
         };
         let task = spawn_local(emulation_task.run());
         Self {
@@ -120,6 +144,19 @@ impl Emulation {
     pub(crate) fn set_incoming(&self, incoming: IncomingConfig) {
         self.request_tx
             .send(EmulationRequest::SetIncoming(incoming))
+            .expect("channel closed");
+    }
+
+    pub(crate) fn file_helper(&self, message: FileHelper) {
+        self.request_tx
+            .send(EmulationRequest::FileHelper(message))
+            .expect("channel closed");
+    }
+
+    /// Give up the drag that arrived, if there is one. Ends with `Dragging(false)`.
+    pub(crate) fn cancel_drag(&self) {
+        self.request_tx
+            .send(EmulationRequest::CancelDrag)
             .expect("channel closed");
     }
 
@@ -157,11 +194,65 @@ struct ListenTask {
     input_gate: InputGate,
     /// input stream of every connected peer that uses one, by address
     streams: HashMap<SocketAddr, input_stream::Receiver>,
+    /// everything for `emulation_proxy` goes through this
+    drag: Target,
+    /// what was reported last
+    dragging: bool,
 }
 
 impl ListenTask {
+    /// Hand something to the emulation, which may have to wait for a drag of files.
+    fn emulate(&mut self, input: target::Input) {
+        self.drag.input(input, Instant::now());
+        self.carry_out();
+    }
+
+    fn file_helper(&mut self, message: FileHelper) {
+        let now = Instant::now();
+        match message {
+            FileHelper::Ready(ready) => self.drag.set_helper(ready, now),
+            FileHelper::Card(drag) => self.drag.ready(drag, now),
+            FileHelper::Runs(drag) => self.drag.runs(drag, now),
+            FileHelper::Ended(drag) => self.drag.ended(drag, now),
+        }
+        self.carry_out();
+    }
+
+    /// do what `drag` says; to be called after each use of it
+    fn carry_out(&mut self) {
+        use target::Input;
+        let proxy = &self.emulation_proxy;
+        for output in self.drag.take_output() {
+            let event = match output {
+                Output::Emulate(input) => {
+                    match input {
+                        Input::Enter(addr) => proxy.new_session(addr),
+                        Input::Event(addr, event) => proxy.consume(event, addr),
+                        Input::End(addr, End::Remove) => proxy.remove(addr),
+                        Input::End(addr, End::ReleaseKeys) => proxy.release_keys(addr),
+                        Input::Settings(addr, settings) => proxy.set_settings(addr, settings),
+                        Input::Drag { .. } => {}
+                    }
+                    continue;
+                }
+                Output::Arrived { addr, drag } => EmulationEvent::DragArrived {
+                    drag,
+                    fingerprint: self.fingerprints.get(&addr).cloned().unwrap_or_default(),
+                },
+                Output::Cancelled { drag } => EmulationEvent::DragCancelled { drag },
+            };
+            self.event_tx.send(event).expect("channel closed");
+        }
+        let dragging = self.drag.is_dragging();
+        if std::mem::replace(&mut self.dragging, dragging) != dragging {
+            self.event_tx
+                .send(EmulationEvent::Dragging(dragging))
+                .expect("channel closed");
+        }
+    }
+
     /// resolve the settings of a connected peer and hand them to the emulation
-    fn apply_incoming(&self, addr: SocketAddr) {
+    fn apply_incoming(&mut self, addr: SocketAddr) {
         let Some(fingerprint) = self.fingerprints.get(&addr) else {
             return;
         };
@@ -169,7 +260,7 @@ impl ListenTask {
         if !settings.is_identity() {
             log::info!("{addr}: input from this peer is transformed: {settings:?}");
         }
-        self.emulation_proxy.set_settings(addr, Some(settings));
+        self.emulate(target::Input::Settings(addr, Some(settings)));
     }
 
     /// forget peers whose connection is gone
@@ -192,7 +283,7 @@ impl ListenTask {
         self.leave(addr);
         self.fingerprints.remove(&addr);
         self.streams.remove(&addr);
-        self.emulation_proxy.set_settings(addr, None);
+        self.emulate(target::Input::Settings(addr, None));
     }
 
     /// Whether the peer behind `addr` may act, i.e. is still connected and approved. Closes
@@ -218,9 +309,9 @@ impl ListenTask {
         log::info!("releasing capture: {addr} entered this device");
         for other in self.input_gate.enter(&self.fingerprints, addr) {
             log::debug!("releasing keys: the peer now uses {addr}, not {other}");
-            self.emulation_proxy.remove(other);
+            self.emulate(target::Input::End(other, End::Remove));
         }
-        self.emulation_proxy.new_session(addr);
+        self.emulate(target::Input::Enter(addr));
         self.event_tx
             .send(EmulationEvent::ReleaseNotify)
             .expect("channel closed");
@@ -237,14 +328,26 @@ impl ListenTask {
     /// the peer gave up control
     fn leave(&mut self, addr: SocketAddr) {
         self.input_gate.close(addr);
-        self.emulation_proxy.remove(addr);
+        self.emulate(target::Input::End(addr, End::Remove));
     }
 
-    fn input(&self, addr: SocketAddr, event: Event) {
+    /// The pointer of the peer brings dragged files.
+    fn drag(&mut self, addr: SocketAddr, drag: u64) {
+        if self.input_gate.is_open(addr) {
+            let possible = self.emulation_proxy.emulation_active.get();
+            self.emulate(target::Input::Drag {
+                addr,
+                drag,
+                possible,
+            });
+        }
+    }
+
+    fn input(&mut self, addr: SocketAddr, event: Event) {
         if !is_known(&event) {
             log::debug!("ignoring an unknown key or button from {addr}");
         } else if self.input_gate.is_open(addr) {
-            self.emulation_proxy.consume(event, addr);
+            self.emulate(target::Input::Event(addr, event));
         }
     }
 
@@ -270,6 +373,7 @@ impl ListenTask {
                         return;
                     }
                 }
+                StreamEvent::Drag(drag) => self.drag(addr, drag),
                 StreamEvent::Input(event) => self.input(addr, event),
                 StreamEvent::Leave => self.leave(addr),
             }
@@ -309,7 +413,18 @@ impl ListenTask {
                     None => std::future::pending().await,
                 }
             };
+            let drag_deadline = self.drag.next_deadline();
+            let drag_deadline = async {
+                match drag_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+                    None => std::future::pending().await,
+                }
+            };
             select! {
+                _ = drag_deadline => {
+                    self.drag.tick(Instant::now());
+                    self.carry_out();
+                }
                 _ = repeat_leaves => self.repeat_leaves().await,
                 e = self.listener.next() => {match e {
                     Some(ListenEvent::Msg { event, addr }) => {
@@ -395,6 +510,10 @@ impl ListenTask {
                     None => break
                 }}
                 event = self.emulation_proxy.event() => {
+                    if matches!(event, EmulationEvent::EmulationDisabled) {
+                        self.drag.emulation_lost(Instant::now());
+                        self.carry_out();
+                    }
                     self.event_tx.send(event).expect("channel closed");
                 }
                 request = self.request_rx.recv() => match request.expect("channel closed") {
@@ -405,7 +524,7 @@ impl ListenTask {
                         // we initiate the handoff: whatever the peer holds is released
                         // here right away instead of when its Leave arrives (if it does)
                         self.input_gate.close(addr);
-                        self.emulation_proxy.release_keys(addr);
+                        self.emulate(target::Input::End(addr, End::ReleaseKeys));
                         // the peer has to tell this one from the next time it enters
                         let epoch = self.streams.get_mut(&addr).and_then(|s| s.close(Instant::now()));
                         self.listener.reply(addr, ProtoEvent::Leave(epoch.unwrap_or(0))).await;
@@ -420,6 +539,11 @@ impl ListenTask {
                         for addr in self.fingerprints.keys().copied().collect::<Vec<_>>() {
                             self.apply_incoming(addr);
                         }
+                    }
+                    EmulationRequest::FileHelper(message) => self.file_helper(message),
+                    EmulationRequest::CancelDrag => {
+                        self.drag.cancel(Instant::now());
+                        self.carry_out();
                     }
                     EmulationRequest::Terminate => break,
                 },
@@ -887,6 +1011,8 @@ pub(crate) mod tests {
                 fingerprints: Default::default(),
                 input_gate: Default::default(),
                 streams: Default::default(),
+                drag: Default::default(),
+                dragging: false,
             };
             spawn_local(task.run());
             Self {
@@ -917,6 +1043,27 @@ pub(crate) mod tests {
                 }
             }
             inputs
+        }
+
+        /// what the file helper of the remote device would say
+        pub(crate) fn file_helper(&self, message: FileHelper) {
+            let request = EmulationRequest::FileHelper(message);
+            self.requests.send(request).unwrap();
+        }
+
+        /// the next thing its file helper is told: a drag, and whether it arrived
+        pub(crate) async fn drag(&mut self) -> (u64, bool) {
+            loop {
+                let event = timeout(Duration::from_secs(10), self.events.recv()).await;
+                match event.expect("no drag").expect("channel closed") {
+                    EmulationEvent::DragArrived { drag, fingerprint } => {
+                        assert!(!fingerprint.is_empty());
+                        return (drag, true);
+                    }
+                    EmulationEvent::DragCancelled { drag } => return (drag, false),
+                    _ => {}
+                }
+            }
         }
 
         /// the peer has left

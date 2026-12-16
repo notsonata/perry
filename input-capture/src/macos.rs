@@ -1,4 +1,8 @@
-use super::{Capture, CaptureError, CaptureEvent, Position, error::MacosCaptureCreationError};
+use super::{
+    Capture, CaptureError, CaptureEvent, Position,
+    error::MacosCaptureCreationError,
+    hand::{EDGE, Hand},
+};
 use async_trait::async_trait;
 use bitflags::bitflags;
 use core_foundation::{
@@ -20,7 +24,8 @@ use core_graphics::{
 use foreign_types::ForeignType;
 use futures_core::Stream;
 use input_event::{
-    BTN_BACK, BTN_FORWARD, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, Event, KeyboardEvent, PointerEvent,
+    BTN_BACK, BTN_FORWARD, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, Event, FILE_HELPER_MARK, KeyboardEvent,
+    PointerEvent,
 };
 use keycode::{KeyMap, KeyMapping};
 use libc::c_void;
@@ -47,6 +52,19 @@ struct Bounds {
     ymax: f64,
 }
 
+impl Bounds {
+    /// whether `location` is at this edge, or not far from it
+    fn is_near(&self, location: CGPoint, position: Position) -> bool {
+        let edge = f64::from(EDGE);
+        match position {
+            Position::Left => location.x <= self.xmin + edge,
+            Position::Right => location.x >= self.xmax - edge,
+            Position::Top => location.y <= self.ymin + edge,
+            Position::Bottom => location.y >= self.ymax - edge,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct InputCaptureState {
     /// active capture positions
@@ -59,6 +77,10 @@ struct InputCaptureState {
     bounds: Bounds,
     /// current state of modifier keys
     modifier_state: XMods,
+    /// what the user holds
+    hand: Hand,
+    /// the pointer must not cross
+    hold: bool,
 }
 
 #[derive(Debug)]
@@ -67,6 +89,10 @@ enum ProducerEvent {
     Create(Position),
     Destroy(Position),
     Grab(Position),
+    /// capture although the user holds the left button
+    Cross(Position),
+    /// whether the pointer has to stay here
+    Hold(bool),
     EventTapDisabled,
     DisplayReconfigured,
 }
@@ -79,6 +105,8 @@ impl InputCaptureState {
             enter_position: None,
             bounds: Bounds::default(),
             modifier_state: Default::default(),
+            hand: Default::default(),
+            hold: false,
         };
         res.update_bounds()?;
         Ok(res)
@@ -89,17 +117,32 @@ impl InputCaptureState {
         let relative_x = event.get_double_value_field(EventField::MOUSE_EVENT_DELTA_X);
         let relative_y = event.get_double_value_field(EventField::MOUSE_EVENT_DELTA_Y);
 
-        for &position in self.active_clients.iter() {
-            if (position == Position::Left && (location.x + relative_x) <= self.bounds.xmin)
+        self.active_clients.iter().copied().find(|&position| {
+            (position == Position::Left && (location.x + relative_x) <= self.bounds.xmin)
                 || (position == Position::Right && (location.x + relative_x) >= self.bounds.xmax)
                 || (position == Position::Top && (location.y + relative_y) <= self.bounds.ymin)
                 || (position == Position::Bottom && (location.y + relative_y) >= self.bounds.ymax)
-            {
-                log::debug!("Crossed barrier into position: {position:?}");
-                return Some(position);
-            }
+        })
+    }
+
+    /// Capture with what the user drags, if that is possible. Returns what to report.
+    fn cross(&mut self, position: Position) -> CaptureEvent {
+        let possible = self.current_pos.is_none()
+            && !self.hold
+            && self.active_clients.contains(&position)
+            && self.hand.cross();
+        let pointer = CGEventSource::new(CGEventSourceStateID::CombinedSessionState)
+            .and_then(CGEvent::new)
+            .ok()
+            .filter(|_| possible);
+        let Some(pointer) = pointer else {
+            return CaptureEvent::LetGo;
+        };
+        for result in [self.start_capture(&pointer, position), self.hide_cursor()] {
+            result.unwrap_or_else(|e| log::warn!("{e}"));
         }
-        None
+        self.current_pos = Some(position);
+        CaptureEvent::Begin
     }
 
     // Get the max bounds of all displays
@@ -151,6 +194,7 @@ impl InputCaptureState {
     async fn handle_producer_event(
         &mut self,
         producer_event: ProducerEvent,
+        event_tx: &Sender<(Position, CaptureEvent)>,
     ) -> Result<(), CaptureError> {
         log::debug!("handling event: {producer_event:?}");
         match producer_event {
@@ -166,6 +210,12 @@ impl InputCaptureState {
                     self.current_pos = Some(pos);
                 }
             }
+            ProducerEvent::Cross(pos) => {
+                let event = self.cross(pos);
+                // Before any input: the tap waits for `self`. Only fails during shutdown.
+                let _ = event_tx.send((pos, event)).await;
+            }
+            ProducerEvent::Hold(hold) => self.hold = hold,
             ProducerEvent::Create(p) => {
                 self.active_clients.insert(p);
             }
@@ -451,6 +501,35 @@ fn event_time(timestamp: u64, now_ticks: u64, now_nanos: u64) -> u32 {
     ((now_nanos.saturating_sub(age) / 1_000_000) as u32).max(1)
 }
 
+/// the button an event is about, and whether it went down
+fn button_of(event_type: CGEventType, ev: &CGEvent) -> Option<(u32, bool)> {
+    let other = || match ev.get_integer_value_field(EventField::MOUSE_EVENT_BUTTON_NUMBER) {
+        3 => BTN_BACK,
+        4 => BTN_FORWARD,
+        _ => BTN_MIDDLE,
+    };
+    Some(match event_type {
+        CGEventType::LeftMouseDown => (BTN_LEFT, true),
+        CGEventType::LeftMouseUp => (BTN_LEFT, false),
+        CGEventType::RightMouseDown => (BTN_RIGHT, true),
+        CGEventType::RightMouseUp => (BTN_RIGHT, false),
+        CGEventType::OtherMouseDown => (other(), true),
+        CGEventType::OtherMouseUp => (other(), false),
+        _ => return None,
+    })
+}
+
+/// whether Perry's file helper injected this event
+fn is_from_file_helper(ev: &CGEvent) -> bool {
+    ev.get_integer_value_field(EventField::EVENT_SOURCE_USER_DATA) == FILE_HELPER_MARK
+}
+
+/// whether this process did, i.e. the emulation for another device
+fn is_emulated(ev: &CGEvent) -> bool {
+    ev.get_integer_value_field(EventField::EVENT_SOURCE_UNIX_PROCESS_ID)
+        == i64::from(std::process::id())
+}
+
 fn create_event_tap<'a>(
     client_state: Arc<Mutex<InputCaptureState>>,
     notify_tx: Sender<ProducerEvent>,
@@ -490,6 +569,10 @@ fn create_event_tap<'a>(
         let mut res_events = vec![];
 
         if matches!(event_type, CGEventType::TapDisabledByTimeout) {
+            // the user may have let go meanwhile
+            if let Some(pos) = state.hand.forget().filter(|_| state.current_pos.is_none()) {
+                let _ = event_tx.blocking_send((pos, CaptureEvent::LetGo));
+            }
             // The kernel disables the tap when our callback runs
             // longer than ~1s on a single event — typical causes
             // are heavy load, scheduler contention, or this
@@ -538,6 +621,20 @@ fn create_event_tap<'a>(
             return CallbackResult::Keep;
         }
 
+        if is_from_file_helper(cg_ev) {
+            if matches!(event_type, CGEventType::LeftMouseUp) {
+                state.hand.released_by_helper();
+            }
+            return CallbackResult::Keep;
+        }
+        if let Some((button, down)) = button_of(event_type, cg_ev).filter(|_| !is_emulated(cg_ev)) {
+            let let_go = state.hand.button(button, down);
+            // while captured, the release is input like any other
+            if let Some(pos) = let_go.filter(|_| state.current_pos.is_none()) {
+                let _ = event_tx.blocking_send((pos, CaptureEvent::LetGo));
+            }
+        }
+
         // Are we in a client?
         if let Some(current_pos) = state.current_pos {
             capture_position = Some(current_pos);
@@ -561,9 +658,19 @@ fn create_event_tap<'a>(
             ) {
                 state.reset_cursor().unwrap_or_else(|e| log::warn!("{e}"));
             }
-        } else if matches!(event_type, CGEventType::MouseMoved) {
+        } else if state.hold {
+            // the pointer has to stay here
+        } else if matches!(event_type, CGEventType::LeftMouseDragged) && state.hand.drags() {
+            let pushed = state.crossed(cg_ev);
+            let state = &mut *state;
+            let is_near = |pos| state.bounds.is_near(cg_ev.location(), pos);
+            if let Some(pos) = state.hand.moved(pushed, is_near) {
+                let _ = event_tx.blocking_send((pos, CaptureEvent::Pushed));
+            }
+        } else if matches!(event_type, CGEventType::MouseMoved) && state.hand.may_cross() {
             // Did we cross a barrier?
             if let Some(new_pos) = state.crossed(cg_ev) {
+                log::debug!("Crossed barrier into position: {new_pos:?}");
                 capture_position = Some(new_pos);
                 state
                     .start_capture(cg_ev, new_pos)
@@ -718,6 +825,7 @@ impl MacOSInputCapture {
         log::info!("Enabling CGEvent tap");
         let event_tap_thread_state = state.clone();
         let event_tap_notify = notify_tx.clone();
+        let crossed_tx = event_tx.clone();
         thread::spawn(move || {
             event_tap_thread(
                 event_tap_thread_state,
@@ -739,7 +847,7 @@ impl MacOSInputCapture {
                             break;
                         };
                         let mut state = state.lock().await;
-                        state.handle_producer_event(producer_event).await.unwrap_or_else(|e| {
+                        state.handle_producer_event(producer_event, &crossed_tx).await.unwrap_or_else(|e| {
                             log::error!("Failed to handle producer event: {e}");
                         })
                     }
@@ -825,6 +933,20 @@ impl Capture for MacOSInputCapture {
             let _ = notify_tx.send(ProducerEvent::Release).await;
         });
         Ok(())
+    }
+
+    fn cross(&mut self, pos: Position) {
+        let notify_tx = self.notify_tx.clone();
+        tokio::task::spawn_local(async move {
+            let _ = notify_tx.send(ProducerEvent::Cross(pos)).await;
+        });
+    }
+
+    fn hold(&mut self, hold: bool) {
+        let notify_tx = self.notify_tx.clone();
+        tokio::task::spawn_local(async move {
+            let _ = notify_tx.send(ProducerEvent::Hold(hold)).await;
+        });
     }
 
     async fn terminate(&mut self) -> Result<(), CaptureError> {

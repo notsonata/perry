@@ -9,6 +9,7 @@ mod device_names;
 mod dns;
 mod emulation;
 pub mod emulation_test;
+mod files;
 mod listen;
 pub mod service;
 mod settings_sync;

@@ -14,7 +14,10 @@ use local_channel::mpsc::{Receiver, Sender, channel};
 use tokio::task::{JoinHandle, spawn_local};
 use tokio_util::sync::CancellationToken;
 
-use crate::connect::LanMouseConnection;
+use crate::{
+    connect::LanMouseConnection,
+    files::source::{Crossed, Source},
+};
 
 pub(crate) struct Capture {
     cancellation_token: CancellationToken,
@@ -44,6 +47,11 @@ pub(crate) enum ICaptureEvent {
     /// remote `Leave`, explicit `Release` request, send
     /// failure, or destroy of the active capture).
     ClientLeft(u64),
+    /// the user pushes something they drag against the edge to this device, see
+    /// [`crate::files`]
+    DragAtEdge { drag: u64, fingerprint: String },
+    /// The file helper took this drag over, but it does not get there any more.
+    DragCancelled(u64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,6 +76,12 @@ enum CaptureRequest {
     Reenable,
     /// set release bind
     SetReleaseBind(Vec<scancode::Linux>),
+    /// the file helper has taken this drag over: go to the client with it
+    TakeDrag(u64),
+    /// it is none of files
+    LeaveDrag(u64),
+    /// keep the pointer here, or not any more
+    Hold(bool),
 }
 
 impl Capture {
@@ -81,6 +95,8 @@ impl Capture {
         let cancellation_token = CancellationToken::new();
         let capture_task = CaptureTask {
             session: Session::default(),
+            source: Source::default(),
+            hold: false,
             backend,
             cancellation_token: cancellation_token.clone(),
             captures: Default::default(),
@@ -136,6 +152,19 @@ impl Capture {
             .expect("channel closed");
     }
 
+    pub(crate) fn take_drag(&self, drag: u64) {
+        let _ = self.request_tx.send(CaptureRequest::TakeDrag(drag));
+    }
+
+    pub(crate) fn leave_drag(&self, drag: u64) {
+        let _ = self.request_tx.send(CaptureRequest::LeaveDrag(drag));
+    }
+
+    /// Keep the pointer on this computer, until this is called with `false`.
+    pub(crate) fn hold(&self, hold: bool) {
+        let _ = self.request_tx.send(CaptureRequest::Hold(hold));
+    }
+
     pub(crate) async fn event(&mut self) -> ICaptureEvent {
         self.event_rx.recv().await.expect("channel closed")
     }
@@ -165,6 +194,10 @@ macro_rules! debounce {
 struct CaptureTask {
     /// the capture session in progress, if any
     session: Session,
+    /// what the user drags to a client
+    source: Source,
+    /// the pointer has to stay here
+    hold: bool,
     backend: Option<input_capture::Backend>,
     cancellation_token: CancellationToken,
     captures: Vec<(CaptureHandle, Position, CaptureType)>,
@@ -210,6 +243,8 @@ impl CaptureTask {
             if let Err(e) = self.do_capture().await {
                 log::warn!("input capture exited: {e}");
             }
+            let drag = self.source.reset(None);
+            self.drag_cancelled(drag);
             loop {
                 tokio::select! {
                     r = self.request_rx.recv() => match r.expect("channel closed") {
@@ -220,6 +255,9 @@ impl CaptureTask {
                         CaptureRequest::SetReleaseBind(bind) => {
                             self.release_bind.borrow_mut().clone_from(&bind);
                         }
+                        CaptureRequest::TakeDrag(drag) => self.drag_cancelled(Some(drag)),
+                        CaptureRequest::LeaveDrag(_) => { /* nothing to do */ }
+                        CaptureRequest::Hold(hold) => self.hold = hold,
                     },
                     _ = self.cancellation_token.cancelled() => return,
                 }
@@ -239,6 +277,8 @@ impl CaptureTask {
             ICaptureEvent::CaptureEnabled,
             ICaptureEvent::CaptureDisabled,
         );
+
+        capture.hold(self.hold);
 
         /* create barriers for active clients */
         let r = self.create_captures(&mut capture).await;
@@ -329,17 +369,66 @@ impl CaptureTask {
                         if self.session.active == Some(h) {
                             self.release_capture(capture).await?;
                         }
+                        let drag = self.source.reset(Some(h));
+                        self.drag_cancelled(drag);
                         self.remove_capture(h);
                         capture.destroy(h).await?;
                     }
                     CaptureRequest::SetReleaseBind(bind) => {
                         self.release_bind.borrow_mut().clone_from(&bind);
                     }
+                    CaptureRequest::TakeDrag(drag) => self.take_drag(capture, drag).await,
+                    CaptureRequest::LeaveDrag(drag) => self.source.leave(drag),
+                    CaptureRequest::Hold(hold) => {
+                        self.hold = hold;
+                        capture.hold(hold);
+                    }
                 },
                 _ = self.cancellation_token.cancelled() => break,
             }
         }
         Ok(())
+    }
+
+    /// The user pushes what they drag against the edge to `handle`.
+    async fn pushed(&mut self, handle: CaptureHandle) {
+        if self.session.active.is_some()
+            || self.find_type(handle) != Some(CaptureType::Default)
+            || !self.conn.files().is_helper_ready()
+        {
+            return;
+        }
+        let Some(fingerprint) = self.conn.takes_files(handle).await else {
+            // perhaps it only is not connected yet; then the next push works
+            return self.conn.connector().connect(handle).await;
+        };
+        if let Some(drag) = self.source.pushed(handle, Instant::now()) {
+            log::debug!("({handle}): something is dragged against the edge");
+            self.event_tx
+                .send(ICaptureEvent::DragAtEdge { drag, fingerprint })
+                .expect("channel closed");
+        }
+    }
+
+    /// The file helper has taken the drag over.
+    async fn take_drag(&mut self, capture: &mut InputCapture, drag: u64) {
+        let Some(handle) = self.source.take(drag, Instant::now()) else {
+            return self.drag_cancelled(Some(drag));
+        };
+        if self.session.active.is_some() || self.conn.takes_files(handle).await.is_none() {
+            let drag = self.source.reset(None);
+            return self.drag_cancelled(drag);
+        }
+        // answered with `Begin` or `LetGo`
+        capture.cross(handle);
+    }
+
+    fn drag_cancelled(&self, drag: Option<u64>) {
+        if let Some(drag) = drag {
+            self.event_tx
+                .send(ICaptureEvent::DragCancelled(drag))
+                .expect("channel closed");
+        }
     }
 
     async fn handle_capture_event(
@@ -349,6 +438,19 @@ impl CaptureTask {
     ) -> Result<(), CaptureError> {
         let (handle, event) = event;
         log::trace!("({handle}): {event:?}");
+
+        match event {
+            CaptureEvent::Pushed => {
+                self.pushed(handle).await;
+                return Ok(());
+            }
+            CaptureEvent::LetGo => {
+                let drag = self.source.let_go();
+                self.drag_cancelled(drag);
+                return Ok(());
+            }
+            CaptureEvent::Begin | CaptureEvent::Input(_) => {}
+        }
 
         if capture.keys_pressed(&self.release_bind.borrow()) {
             log::info!("releasing capture: release-bind pressed");
@@ -382,6 +484,14 @@ impl CaptureTask {
             return Ok(());
         }
 
+        let drag = match event {
+            CaptureEvent::Begin => self.source.crossed(handle),
+            _ => Crossed::WithoutDrag,
+        };
+        if drag == Crossed::Aborted {
+            return capture.release().await;
+        }
+
         // activated a new client
         let activated = event == CaptureEvent::Begin && self.session.begin(handle);
         if activated {
@@ -395,12 +505,12 @@ impl CaptureTask {
         // Events still queued from a capture that has ended (released locally, left
         // by the peer, ...) must not reach the peer after its Leave.
         let streaming = !activated && self.conn.is_streaming(handle);
-        let Some(event) = self.session.outgoing(event, opposite_pos, streaming) else {
+        let Some(outgoing) = self.session.outgoing(event, opposite_pos, streaming) else {
             log::trace!("({handle}): nothing to send, e.g. the capture session has ended");
             return Ok(());
         };
 
-        if let Err(e) = self.conn.send(event, handle).await {
+        if let Err(e) = self.conn.send(outgoing, handle).await {
             const DUR: Duration = Duration::from_millis(500);
             debounce!(PREV_LOG, DUR, log::warn!("releasing capture: {e}"));
             // Funnel through release_capture so the leave_hook
@@ -408,11 +518,21 @@ impl CaptureTask {
             // active_client field would stay stale until the next
             // Begin from a different handle).
             self.release_capture(capture).await?;
+        } else if let Crossed::With(drag) = drag {
+            // without the drag, the peer would get a release it cannot make sense of
+            if !activated || !self.conn.send_drag(handle, drag) {
+                log::warn!("releasing capture: client {handle} does not take dragged files");
+                self.release_capture(capture).await?;
+            }
+        } else if let CaptureEvent::Input(event) = event {
+            self.source.sent(&event);
         }
         Ok(())
     }
 
     async fn release_capture(&mut self, capture: &mut InputCapture) -> Result<(), CaptureError> {
+        let drag = self.source.released();
+        self.drag_cancelled(drag);
         // If we have an active client, notify them we're leaving
         if let Some(handle) = self.session.end() {
             // Surface the leave to the service layer so it can fire
@@ -536,6 +656,8 @@ impl Session {
         match event {
             CaptureEvent::Begin if streaming => None,
             CaptureEvent::Begin => Some(ProtoEvent::Enter(opposite_pos)),
+            // nothing is captured
+            CaptureEvent::Pushed | CaptureEvent::LetGo => None,
             CaptureEvent::Input(_) if self.active.is_none() => None,
             CaptureEvent::Input(e) if streaming => Some(ProtoEvent::Input(e)),
             CaptureEvent::Input(e) => Some(match self.state {
@@ -597,9 +719,15 @@ impl<T> Drop for DropGuard<T> {
 mod tests {
     use super::*;
     use crate::{
-        connect::tests::{Local, Lose, is_input},
-        emulation::tests::{connected, connected_via, key_event},
+        clipboard::Clipboard,
+        connect::tests::{Local, Lose, certificate, is_input, keys, lossy_relay, until},
+        emulation::{
+            FileHelper,
+            tests::{Remote, connect, connected, connected_via, key_event},
+        },
+        settings_sync::SettingsSync,
     };
+    use futures::FutureExt;
     use input_event::{BTN_LEFT, PointerEvent};
     use lan_mouse_proto::Position as ProtoPosition;
 
@@ -624,7 +752,7 @@ mod tests {
     fn event_of(event: CaptureEvent) -> Event {
         match event {
             CaptureEvent::Input(e) => e,
-            CaptureEvent::Begin => unreachable!(),
+            _ => unreachable!(),
         }
     }
 
@@ -740,6 +868,8 @@ mod tests {
         let (event_tx, event_rx) = channel();
         let task = CaptureTask {
             session: Session::default(),
+            source: Source::default(),
+            hold: false,
             backend: None,
             cancellation_token: CancellationToken::new(),
             captures: vec![(local.handle, Position::Left, CaptureType::Default)],
@@ -922,6 +1052,142 @@ mod tests {
                 assert!(matches!(event, ProtoEvent::Ack(0)) && from == handle);
                 task.captured(&mut capture, click(1)).await;
                 assert_eq!(remote.inputs(1).await, [event_of(click(1))]);
+            })
+            .await
+    }
+
+    /// a client with a file helper, which is also ready here, over a link that loses packets
+    async fn dragging() -> (CaptureTask, InputCapture, Receiver<ICaptureEvent>, Remote) {
+        let (here, there) = (certificate(), certificate());
+        let (here_keys, there_keys) = (keys([&there]), keys([&here]));
+        let (here_sync, _) = SettingsSync::new(here_keys.clone());
+        let (there_sync, _) = SettingsSync::new(there_keys.clone());
+        here_sync.files().set_helper(Some(0));
+        there_sync.files().set_helper(Some(1));
+        let clipboard = Clipboard::unsupported();
+        let remote = Remote::start_syncing(there, there_keys, clipboard.clone(), there_sync).await;
+        remote.file_helper(FileHelper::Ready(true));
+        let (relay, _) = lossy_relay(remote.addr, 30).await;
+        let local = Local::syncing(here, here_keys, relay, clipboard, here_sync);
+        connect(&local).await;
+        until(async || (local.connection.takes_files(local.handle).await).is_some()).await;
+        let (task, capture, events) = capturing(local).await;
+        (task, capture, events, remote)
+    }
+
+    /// what is reported about drags
+    async fn drag_event(events: &mut Receiver<ICaptureEvent>) -> (u64, bool) {
+        loop {
+            match events.recv().await.expect("channel closed") {
+                ICaptureEvent::DragAtEdge { drag, .. } => return (drag, true),
+                ICaptureEvent::DragCancelled(drag) => return (drag, false),
+                _ => {}
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn dragged_files_go_along_and_are_dropped_once() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (mut task, mut capture, mut events, mut remote) = dragging().await;
+                for _ in 0..3 {
+                    task.captured(&mut capture, CaptureEvent::Pushed).await;
+                    let (drag, true) = drag_event(&mut events).await else {
+                        panic!("cancelled");
+                    };
+                    // nothing happens before the helper has taken it over
+                    assert_eq!(task.session.active, None);
+                    task.take_drag(&mut capture, drag).await;
+                    for event in [CaptureEvent::Begin, motion(), click(0)] {
+                        task.captured(&mut capture, event).await;
+                    }
+                    assert_eq!(remote.drag().await, (drag, true));
+                    assert_eq!(remote.inputs(1).await, [event_of(motion())]);
+                    remote.file_helper(FileHelper::Card(drag));
+                    assert_eq!(remote.inputs(1).await, [event_of(click(1))]);
+                    remote.assert_no_input().await;
+                    remote.file_helper(FileHelper::Runs(drag));
+                    assert_eq!(remote.inputs(1).await, [event_of(click(0))]);
+                    remote.file_helper(FileHelper::Ended(drag));
+                    task.release_capture(&mut capture).await.unwrap();
+                    // only the modifier reset: the button is up
+                    remote.inputs(1).await;
+                    remote.removed().await;
+                }
+            })
+            .await
+    }
+
+    #[tokio::test]
+    async fn coming_back_with_the_button_down_cancels_before_it_is_released() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (mut task, mut capture, mut events, mut remote) = dragging().await;
+                task.captured(&mut capture, CaptureEvent::Pushed).await;
+                let (drag, _) = drag_event(&mut events).await;
+                task.take_drag(&mut capture, drag).await;
+                task.captured(&mut capture, CaptureEvent::Begin).await;
+                assert_eq!(remote.drag().await, (drag, true));
+                remote.file_helper(FileHelper::Card(drag));
+                remote.file_helper(FileHelper::Runs(drag));
+                assert_eq!(remote.inputs(1).await, [event_of(click(1))]);
+                task.release_capture(&mut capture).await.unwrap();
+                assert_eq!(drag_event(&mut events).await, (drag, false));
+                assert_eq!(remote.drag().await, (drag, false));
+                let cancelled = Instant::now();
+                // after the modifier reset, which came before the end
+                assert_eq!(remote.inputs(2).await[1], event_of(click(0)));
+                assert!(cancelled.elapsed() > Duration::from_millis(100));
+                remote.removed().await;
+            })
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_drag_that_is_not_taken_over_in_time_stays_here() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (mut task, mut capture, mut events, mut remote) = dragging().await;
+                task.take_drag(&mut capture, 5).await;
+                assert_eq!(drag_event(&mut events).await, (5, false));
+                // the user lets go before the helper is done, or while the pointer is to cross
+                for crossing in [false, true] {
+                    task.captured(&mut capture, CaptureEvent::Pushed).await;
+                    let (drag, true) = drag_event(&mut events).await else {
+                        panic!("cancelled");
+                    };
+                    if crossing {
+                        task.take_drag(&mut capture, drag).await;
+                    }
+                    task.captured(&mut capture, CaptureEvent::LetGo).await;
+                    if !crossing {
+                        task.take_drag(&mut capture, drag).await;
+                    }
+                    assert_eq!(drag_event(&mut events).await, (drag, false));
+                }
+                assert_eq!(task.session.active, None);
+                remote.assert_no_input().await;
+            })
+            .await
+    }
+
+    #[tokio::test]
+    async fn without_a_helper_on_both_sides_a_push_means_nothing() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (mut task, mut capture, mut events, _remote) = dragging().await;
+                while events.recv().now_or_never().is_some() {}
+                task.conn.files().set_helper(None);
+                task.captured(&mut capture, CaptureEvent::Pushed).await;
+                assert!(events.recv().now_or_never().is_none());
+
+                let (local, _remote, _) = connected(0).await;
+                let (mut task, mut capture, mut events) = capturing(local).await;
+                task.conn.files().set_helper(Some(1));
+                task.captured(&mut capture, CaptureEvent::Pushed).await;
+                assert!(events.recv().now_or_never().is_none());
+                assert_eq!(task.session.active, None);
             })
             .await
     }

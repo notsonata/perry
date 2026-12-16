@@ -250,6 +250,31 @@ pub enum FrontendEvent {
     },
     /// the last sync, after it and whenever a frontend asks for everything
     LastSync(LastSync),
+    /// where the file helpers of connected, allowed devices can be reached, after every change
+    /// and whenever a frontend asks for everything
+    FilesPeers(Vec<FilesPeer>),
+    /// The left button is held at the edge to this device. If files are being dragged, the file
+    /// helper takes them over and answers with [`FrontendRequest::TakeDrag`] within 2 s.
+    DragAtEdge { drag: u64, fingerprint: String },
+    /// a device comes over with a drag
+    DragArrived { drag: u64, fingerprint: String },
+    /// The drag is over. On the device it arrived at, the file helper cancels it and answers with
+    /// [`FrontendRequest::DragEnded`] within 200 ms, or it may be dropped. Where it came from, this
+    /// says that a [`FrontendRequest::TakeDrag`] came too late, or that the pointer came back
+    /// before the button was released.
+    DragCancelled { drag: u64 },
+}
+
+/// a device whose file helper is ready
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct FilesPeer {
+    pub fingerprint: String,
+    /// the address it is connected from or at
+    pub addr: IpAddr,
+    /// where its helper listens, 0 if it only connects to others
+    pub port: u16,
+    /// what the user calls it
+    pub name: String,
 }
 
 /// The last time input settings were synced with other devices, in either direction.
@@ -373,6 +398,21 @@ pub enum FrontendRequest {
         settings: IncomingSettings,
         targets: Vec<SyncTarget>,
     },
+    /// Perry's file helper is ready, or (`None`) not any more. `port` is where it listens for
+    /// other devices, 0 if they cannot connect to it. The end of the connection this came over
+    /// counts as `None`.
+    FilesReady(Option<u16>),
+    /// Files are dragged and have been taken over, and the button has been released for the
+    /// system: go to the other device with them.
+    TakeDrag { drag: u64 },
+    /// it is none of files: nothing happens
+    LeaveDrag { drag: u64 },
+    /// the card is under the pointer: press the button
+    DragReady { drag: u64 },
+    /// the native drag runs
+    DragRuns { drag: u64 },
+    /// dropped or cancelled: nothing is held back for it any more
+    DragEnded { drag: u64 },
 }
 
 /// A client, as the user saw it when they chose it. If its handle belongs to another device

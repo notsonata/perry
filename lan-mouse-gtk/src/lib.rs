@@ -308,7 +308,11 @@ fn build_ui(app: &Application) {
                     | FrontendEvent::DeviceNames { .. }
                     | FrontendEvent::Incoming(_)
                     | FrontendEvent::IncomingSynced { .. }
-                    | FrontendEvent::LastSync(_) => {}
+                    | FrontendEvent::LastSync(_)
+                    | FrontendEvent::FilesPeers(_)
+                    | FrontendEvent::DragAtEdge { .. }
+                    | FrontendEvent::DragArrived { .. }
+                    | FrontendEvent::DragCancelled { .. } => {}
                     FrontendEvent::AuthorizedUpdated(keys) => window.set_authorized_keys(keys),
                     FrontendEvent::PublicKeyFingerprint(fp) => window.set_pk_fp(&fp),
                     FrontendEvent::ConnectionAttempt { fingerprint } => {

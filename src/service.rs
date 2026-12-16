@@ -7,14 +7,15 @@ use crate::{
     crypto,
     device_names::link_clients,
     dns::{DnsEvent, DnsResolver},
-    emulation::{Emulation, EmulationEvent},
+    emulation::{Emulation, EmulationEvent, FileHelper},
+    files::target::CANCEL,
     listen::{LanMouseListener, ListenerCreationError},
     settings_sync::{Received, SettingsSync, SyncEvent, is_same_device},
 };
 use ::device_names::{self, Names};
 use futures::StreamExt;
 use lan_mouse_ipc::{
-    AsyncFrontendListener, ClientConfig, ClientHandle, FrontendEvent, FrontendRequest,
+    AsyncFrontendListener, ClientConfig, ClientHandle, FilesPeer, FrontendEvent, FrontendRequest,
     IncomingSettings, IpcError, IpcListenerCreationError, LastSync, Position, Status, SyncResult,
 };
 use local_channel::mpsc::{Receiver, channel};
@@ -89,6 +90,8 @@ pub struct Service {
     connector: Connector,
     /// when to save what was found out about the devices
     remember_at: Option<Instant>,
+    /// a device brought dragged files, and the drag goes on here
+    dragging: bool,
 }
 
 /// Found out about several devices at once, it is saved once. Nothing is lost if it is not
@@ -192,6 +195,7 @@ impl Service {
             last_sent: None,
             connector,
             remember_at: None,
+            dragging: false,
         };
         Ok(service)
     }
@@ -213,6 +217,7 @@ impl Service {
         // a branch is being handled, so a SIGINT arriving then would be lost.
         let ctrl_c = signal::ctrl_c();
         tokio::pin!(ctrl_c);
+        let files = self.settings_sync.files().clone();
         loop {
             tokio::select! {
                 request = self.frontend_listener.next() => self.handle_frontend_request(request),
@@ -224,6 +229,7 @@ impl Service {
                     self.notify_frontend(FrontendEvent::ConnectionAttempt { fingerprint });
                 }
                 Some(event) = self.sync_events.recv() => self.handle_sync_event(event),
+                _ = files.changed() => self.notify_files_peers(),
                 _ = self.clipboard.status_changed() => self.notify_clipboard(),
                 Some(()) = until(self.remember_at) => self.remember(),
                 reload = self.config.changed() => match reload {
@@ -241,6 +247,7 @@ impl Service {
             self.remember();
         }
         log::info!("terminating service ...");
+        self.end_drag().await;
         log::debug!("terminating capture ...");
         self.capture.terminate().await;
         log::debug!("terminating emulation ...");
@@ -249,6 +256,27 @@ impl Service {
         self.resolver.terminate().await;
 
         Ok(())
+    }
+
+    /// The end of the emulation releases all buttons. Nothing must be dropped by that.
+    async fn end_drag(&mut self) {
+        if !self.dragging {
+            return;
+        }
+        self.emulation.cancel_drag();
+        let end = Instant::now() + CANCEL + CANCEL / 2;
+        while self.dragging {
+            tokio::select! {
+                event = self.emulation.event() => self.handle_emulation_event(event),
+                request = self.frontend_listener.next() => {
+                    if let Some(Ok(FrontendRequest::DragEnded { drag })) = request {
+                        self.emulation.file_helper(FileHelper::Ended(drag));
+                    }
+                }
+                _ = tokio::time::sleep_until(end) => break,
+            }
+            self.handle_frontend_pending().await;
+        }
     }
 
     fn handle_frontend_request(&mut self, request: Option<Result<FrontendRequest, IpcError>>) {
@@ -331,6 +359,26 @@ impl Service {
                     Err(e) => self.notify_frontend(FrontendEvent::Error(e)),
                 }
                 self.notify_incoming();
+            }
+            FrontendRequest::FilesReady(port) => {
+                log::info!(
+                    "the file helper is {}",
+                    if port.is_some() { "ready" } else { "gone" }
+                );
+                self.settings_sync.files().set_helper(port);
+                self.emulation
+                    .file_helper(FileHelper::Ready(port.is_some()));
+            }
+            FrontendRequest::TakeDrag { drag } => self.capture.take_drag(drag),
+            FrontendRequest::LeaveDrag { drag } => self.capture.leave_drag(drag),
+            FrontendRequest::DragReady { drag } => {
+                self.emulation.file_helper(FileHelper::Card(drag))
+            }
+            FrontendRequest::DragRuns { drag } => {
+                self.emulation.file_helper(FileHelper::Runs(drag))
+            }
+            FrontendRequest::DragEnded { drag } => {
+                self.emulation.file_helper(FileHelper::Ended(drag))
             }
             FrontendRequest::SyncIncoming {
                 id,
@@ -542,6 +590,7 @@ impl Service {
             .write()
             .unwrap()
             .clone_from(&authorized_keys);
+        self.settings_sync.files().check();
         let names = self.settings_sync.names();
         names.set_own(self.config.name());
         names.set_given(self.config.device_names());
@@ -599,6 +648,16 @@ impl Service {
                 self.notify_frontend(FrontendEvent::EmulationStatus(self.emulation_status));
             }
             EmulationEvent::ReleaseNotify => self.capture.release(),
+            EmulationEvent::DragArrived { drag, fingerprint } => {
+                self.notify_frontend(FrontendEvent::DragArrived { drag, fingerprint });
+            }
+            EmulationEvent::DragCancelled { drag } => {
+                self.notify_frontend(FrontendEvent::DragCancelled { drag });
+            }
+            EmulationEvent::Dragging(dragging) => {
+                self.dragging = dragging;
+                self.capture.hold(dragging);
+            }
             EmulationEvent::Connected { addr, fingerprint } => {
                 self.notify_frontend(FrontendEvent::DeviceConnected { addr, fingerprint });
             }
@@ -624,6 +683,12 @@ impl Service {
                 if let Some(incoming) = self.incoming_conn_info.get(&handle) {
                     self.emulation.send_leave_event(incoming.addr);
                 }
+            }
+            ICaptureEvent::DragAtEdge { drag, fingerprint } => {
+                self.notify_frontend(FrontendEvent::DragAtEdge { drag, fingerprint });
+            }
+            ICaptureEvent::DragCancelled(drag) => {
+                self.notify_frontend(FrontendEvent::DragCancelled { drag });
             }
             ICaptureEvent::CaptureDisabled => {
                 self.capture_status = Status::Disabled;
@@ -696,6 +761,7 @@ impl Service {
         self.notify_incoming();
         self.notify_frontend(FrontendEvent::PortChanged(self.port, None));
         self.notify_last_sync();
+        self.notify_files_peers();
         if let Some(problem) = self.config.problem() {
             self.notify_frontend(FrontendEvent::Error(problem.to_owned()));
         }
@@ -763,12 +829,28 @@ impl Service {
         self.notify_frontend(FrontendEvent::Controlling(self.controlling.is_some()));
     }
 
+    fn notify_files_peers(&mut self) {
+        let names = self.names();
+        let peers = self.settings_sync.files().reported();
+        let peers = peers.into_iter().map(|peer| FilesPeer {
+            name: names.of(&peer.fingerprint),
+            fingerprint: peer.fingerprint,
+            addr: peer.addr,
+            port: peer.port,
+        });
+        let peers = peers.collect();
+        self.notify_frontend(FrontendEvent::FilesPeers(peers));
+    }
+
     fn notify_names(&mut self) {
         let event = FrontendEvent::DeviceNames {
             own: self.config.name(),
             given: self.settings_sync.names().given(),
         };
         self.notify_frontend(event);
+        if !self.settings_sync.files().reported().is_empty() {
+            self.notify_files_peers();
+        }
     }
 
     fn notify_incoming(&mut self) {
@@ -793,12 +875,14 @@ impl Service {
 
     fn add_authorized_key(&mut self, desc: String, fp: String) {
         self.authorized_keys.write().expect("lock").insert(fp, desc);
+        self.settings_sync.files().check();
         let keys = self.authorized_keys.read().expect("lock").clone();
         self.notify_frontend(FrontendEvent::AuthorizedUpdated(keys));
     }
 
     fn remove_authorized_key(&mut self, fp: String) {
         self.authorized_keys.write().expect("lock").remove(&fp);
+        self.settings_sync.files().check();
         // should it ask again, it is a stranger
         self.settings_sync.names().forget(&fp);
         self.notify_names();
