@@ -747,8 +747,7 @@ fn settings_are_synced_to_the_only_device_that_is_on() {
     // what was shown, and who it was shown for
     assert_eq!(settings.scroll_speed, 1.5);
     let pc = device("office-pc", Position::Right, true).config;
-    let fingerprint = targets[0].fingerprint.clone();
-    assert_eq!(targets, [SyncTarget::new(1, &pc, fingerprint)]);
+    assert_eq!(targets, [SyncTarget::new(1, &pc, None)]);
     assert!(shows(&window, "Applying…"));
     assert!(is_off(&window, "Apply"));
 
@@ -760,6 +759,25 @@ fn settings_are_synced_to_the_only_device_that_is_on() {
     assert_eq!(window.state_mut().view.model.take_synced(id, 1), None);
     assert!(!shows(&window, "Applying…") && !shows(&window, "Close"));
     assert!(sent(&mut window).is_empty());
+}
+
+#[test]
+fn settings_go_to_the_device_that_is_shown_and_not_to_its_successor() {
+    let mut window = syncing(ready(Os::Mac));
+    let answers = |window: &mut Window, fingerprint: &str| {
+        let mut pc = device("office-pc", Position::Right, true);
+        pc.state.fingerprint = Some(fingerprint.to_owned());
+        event(window, FrontendEvent::State(1, pc.config, pc.state));
+    };
+    // only known since the dialog is open
+    answers(&mut window, FP_PC);
+    click(&mut window, "Apply");
+    let (id, _, targets) = synced_settings(&mut window);
+    assert_eq!(targets[0].fingerprint.as_deref(), Some(FP_PC));
+    answer(&mut window, id, 1, SyncResult::NotReachable);
+    // another one answers at the address: it has to be chosen anew
+    answers(&mut window, FP_LAPTOP);
+    assert!(is_off(&window, "Apply"));
 }
 
 fn last_sync(received: bool, synced: &[&str], failed: &[&str], ago: Duration) -> FrontendEvent {

@@ -80,8 +80,11 @@ impl SyncDialog {
         for (handle, device) in devices(model) {
             let same = |c: &Choice| c.target.is(handle, device);
             let known = old.iter().position(same).map(|i| old.swap_remove(i));
-            self.devices
-                .push(known.unwrap_or_else(|| Choice::new(handle, device)));
+            let mut choice = known.unwrap_or_else(|| Choice::new(handle, device));
+            // from now on it is shown as this device, and chosen as it
+            let fingerprint = &mut choice.target.fingerprint;
+            *fingerprint = fingerprint.take().or(device.state.fingerprint.clone());
+            self.devices.push(choice);
         }
         // nobody will ask for these any more
         for gone in old {
