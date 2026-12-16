@@ -24,7 +24,7 @@ Steam's virtual microphone works cleanly only in WASAPI exclusive mode and in th
 5. **Consent.** The machine a microphone, camera, sound or file comes from or goes to decides, for each device, and everything is off until the user turns it on there. These switches are kept by the app. They are never taken over `lan-mouse-ipc` (any program on the PC can use that port) nor from another device's "Sync settings".
 6. **Visible.** While a microphone or camera is in use, both machines show it. Capture stops on disconnect, lock, sleep and when the approval is taken back, and a microphone does not start again silently.
 7. **No loops.** Each side leaves out what it plays itself for the other one when it captures sound. Headphones are recommended when a microphone and the speakers are shared at the same time. BlackHole must not be the Mac's output while it is used as a microphone.
-8. **Files:** copies only. They land in Downloads first; dragging across the edge builds on that. Names are cleaned, links are not followed, files are written under a temporary name, get the system's "from the internet" mark and are never opened.
+8. **Files are dragged across the edge, without a "Send files" step** (the user, 2026-12-16: "drag and drop thru the windows. we can have a placeholder first and when the user drops we can initiate the upload"). Crossing sends only an offer: names, kinds and sizes. The other machine shows it under the pointer at once and drags it on as its own. Only a drop asks for the contents, and the files appear where they were dropped and fill up. Programs that insist on finished files get them by way of Downloads. Copies only. Names are cleaned, links are not followed, files are written under a temporary name, get the system's "from the internet" mark and are never opened.
 9. **Camera:** hardware H.264 from the start. Single pictures (MJPEG) would lose about three of four at 2% loss.
 
 ## Order
@@ -32,19 +32,19 @@ Steam's virtual microphone works cleanly only in WASAPI exclusive mode and in th
 | Step | Size |
 |---|---|
 | 0. Windows: the pointer stays while a button is held, so no drag is left stuck (done) | S |
-| 1. Link, `perry --files`, "Send files…" and dropping on Perry's window, into Downloads | M |
-| 2. Speakers PC → Mac, with jitter buffer and drift correction | L |
-| 3. Speakers Mac → PC | M |
-| 4. Microphone PC → Mac | M |
-| 5. Microphone Mac → PC | M |
-| 6. Dragging files across the edge | XL |
+| 1. Link and file transfer (offer, then pull after the drop) | M |
+| 2. Dragging files across the edge: probes on both machines, then taking over and going on with the drag on each system | XL |
+| 3. Speakers PC → Mac, with jitter buffer and drift correction | L |
+| 4. Speakers Mac → PC | M |
+| 5. Microphone PC → Mac | M |
+| 6. Microphone Mac → PC | M |
 | 7. Camera Mac → PC | XL |
 
 ## To find out on the way
 
-- Before 1: the pointer's delay on the real Wi-Fi next to a full-speed transfer and next to a sound stream, with and without priorities.
-- Before 2 and 3: whether the permission questions name Perry, and whether the grants survive an update; whether the PC's sound can still be captured while its output is muted; a muted tap on the Mac, and what a crash of the helper leaves behind.
-- Before 4 and 5: whether Perry can tell that a program listens to the virtual microphone, so that the real one is only open while it is needed.
+- Before 2: how a drag can be taken over and gone on with (`tools/drag-probe-*`), and the pointer's delay on the real Wi-Fi next to a full-speed transfer and next to a sound stream, with and without priorities.
+- Before 3 and 4: whether the permission questions name Perry, and whether the grants survive an update; whether the PC's sound can still be captured while its output is muted; a muted tap on the Mac, and what a crash of the helper leaves behind.
+- Before 5 and 6: whether Perry can tell that a program listens to the virtual microphone, so that the real one is only open while it is needed.
 - Before 7: a still picture as a virtual camera from an unsigned file, in Zoom, Discord and a browser. If that fails, the camera is dropped.
 
 ## Left out
