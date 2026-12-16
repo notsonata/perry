@@ -118,8 +118,9 @@ impl<M: Mover> Drag<M> {
         }
         let half = distance.map(|d| d / 2.);
         let other = [0, 1].map(|i| distance[i] - half[i]);
-        self.step(now, half);
-        if self.refused {
+        let has_moved = self.step(now, half);
+        // half a pixel is none, and then the whole one must not wait
+        if self.refused || !has_moved {
             self.step(now, other);
             return;
         }
@@ -176,17 +177,19 @@ impl<M: Mover> Drag<M> {
     }
 
     /// Move `step` of the drag, and note whether the rest of it is better moved as it arrives.
-    fn step(&mut self, now: Instant, step: Distance) {
+    /// Returns whether that was enough for the pointer to move.
+    fn step(&mut self, now: Instant, step: Distance) -> bool {
         let Some(owner) = self.owner.filter(|_| step != [0.; 2]) else {
-            return;
+            return false;
         };
         let Some(outcome) = self.mover.move_by(owner, now, step) else {
-            return;
+            return false;
         };
         self.refused |= outcome == Outcome::Refused || self.mover.is_diverted();
         if outcome == Outcome::Sent && log::log_enabled!(log::Level::Debug) {
             log_steps(self.steps.note(now, true));
         }
+        true
     }
 }
 
@@ -307,6 +310,15 @@ mod tests {
         assert_eq!(d.mover.moved.len(), 1);
         d.advance(start + HALF);
         assert_eq!(d.mover.moved[1], (start + HALF, 1, (16, -8)));
+        assert_eq!(d.next_wake(), None);
+    }
+
+    #[test]
+    fn movement_too_small_to_split_is_immediate() {
+        let (mut d, now) = drag();
+        // 1.6 units: the half alone would move nothing
+        d.motion(1, now, [1., 0.], true);
+        assert_eq!(d.mover.moved, [(now, 1, (1, 0))]);
         assert_eq!(d.next_wake(), None);
     }
 

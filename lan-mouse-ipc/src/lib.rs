@@ -278,7 +278,11 @@ pub enum SyncResult {
 }
 
 /// How input from other devices is treated on this computer: `[incoming.default]`.
+///
+/// The app and a service of another version may list different settings: those missing are the
+/// default, so that the two can still talk.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct IncomingSettings {
     /// the sender's modifier => the one pressed here; those not listed stay as they are
     pub remap: BTreeMap<ModifierKey, ModifierKey>,
@@ -462,4 +466,26 @@ pub fn is_service_running() -> bool {
 #[cfg(windows)]
 pub fn is_service_running() -> bool {
     std::net::TcpStream::connect("127.0.0.1:5252").is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_of_a_version_with_fewer_of_them() {
+        let settings = IncomingSettings {
+            pointer_speed: 2.,
+            ..Default::default()
+        };
+        let mut json = serde_json::to_value(&settings).unwrap();
+        assert!(
+            json.as_object_mut()
+                .unwrap()
+                .remove("smooth_drag")
+                .is_some()
+        );
+        let read: IncomingSettings = serde_json::from_value(json).unwrap();
+        assert_eq!(read, settings);
+    }
 }
