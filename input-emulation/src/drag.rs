@@ -90,6 +90,10 @@ impl<M: Mover> Drag<M> {
             self.step(now, distance);
             return;
         }
+        if time == 0 && self.playout.turns_back(distance) {
+            let rest = self.playout.flush_path();
+            self.deliver(now, rest);
+        }
         let was_idle = self.playout.is_idle();
         let step = self.playout.push(now, time, distance);
         if was_idle {
@@ -379,18 +383,20 @@ mod tests {
     /// the edge, the second is not.
     #[test]
     fn a_turn_is_not_cancelled_out() {
-        let (mut d, start) = drag();
-        d.motion(1, start, 1000, [1., 0.], true);
-        for (i, dx) in [(1, 20.), (2, 20.), (3, -24.), (4, -16.)] {
-            d.motion(1, start + MS * i, 1000 + 8 * i, [dx, 0.], true);
+        // with and without times from the sender
+        for timed in [1, 0] {
+            let (mut d, start) = drag();
+            d.motion(1, start, 1000 * timed, [1., 0.], true);
+            for (i, dx) in [(1, 20.), (2, 20.), (3, -24.), (4, -16.)] {
+                d.motion(1, start + MS * i, (1000 + 8 * i) * timed, [dx, 0.], true);
+            }
+            d.flush(start + MS * 5);
+            assert_eq!(d.units(1), 2);
+            let back = d.mover.moved.iter().map(|m| m.2.0).filter(|&dx| dx < 0);
+            // up to the fraction that is kept
+            let back: i32 = back.sum();
+            assert!((back + 64).abs() <= 1, "{back}");
         }
-        d.flush(start + MS * 5);
-        assert_eq!(d.units(1), 2);
-        let back: i32 = (d.mover.moved.iter().map(|m| m.2.0))
-            .filter(|&dx| dx < 0)
-            .sum();
-        // up to the fraction that is kept
-        assert!((back + 64).abs() <= 1, "{back}");
     }
 
     /// In an elevated window each step may take long.
