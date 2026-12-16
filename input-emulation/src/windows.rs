@@ -41,6 +41,10 @@ use crate::windows_touchpad::Touchpad;
 const DEFAULT_REPEAT_DELAY: Duration = Duration::from_millis(500);
 const DEFAULT_REPEAT_INTERVAL: Duration = Duration::from_millis(32);
 
+/// Whether dragging is played out evenly. Off: on the real machines it felt worse, as the delay
+/// is noticed more than the uneven steps (ADR 0003, decision 2).
+const EVEN_DRAGS: bool = false;
+
 type WinInjector = Injector<fn(Action) -> Outcome>;
 type Shared = Arc<Mutex<WinInjector>>;
 
@@ -181,7 +185,7 @@ impl Emulation for WindowsEmulation {
         match event {
             Event::Pointer(pointer_event) => match pointer_event {
                 PointerEvent::Motion { time, dx, dy } => {
-                    let dragging = lock(&self.injector).holds_button(handle);
+                    let dragging = EVEN_DRAGS && lock(&self.injector).holds_button(handle);
                     self.pointer.motion(handle, time, [dx, dy], dragging);
                 }
                 PointerEvent::Button {

@@ -40,6 +40,8 @@ Windows multiplies injected relative movement by the PC's pointer speed. The Mac
 
 ### Even dragging
 
+**Switched off again on 2026-12-16** (`EVEN_DRAGS`): the user found it "choppier/laggier than before". The log of the Mac showed what had been missed: with a button held it captures movement every 17 ms, without one every 8 ms. The extra delay came on top of that. What follows describes the attempt.
+
 Added on 2026-12-16. Movement arrives as bunched as scrolling. For the bare pointer the user does not mind, but a dragged window or a growing selection visibly jumps. No difference between movement with and without a button was found anywhere on the way, so uneven arrival is the most likely cause, not a proven one. On Windows, movement now goes through the playout of decision 3 while the sender holds a mouse button (`input-emulation/src/drag.rs`):
 
 - **Delay:** 28 ms behind the fastest way instead of the 36 ms of scrolling, because the hand steers by what it sees. That is 22 to 25 ms on average. 24 ms would save 3 ms, but the deviation below rises from 22 to 26% and from 28 to 32%. With 32 ms the average exceeds 25 ms. Catching up, landing and the 8 ms step are those of scrolling.
