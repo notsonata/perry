@@ -1,0 +1,40 @@
+[package]
+name = "peer-link"
+description = "authenticated QUIC connections between allowed devices"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/notsonata/perry"
+publish = false
+
+[dependencies]
+log = "0.4"
+pem = "3"
+quinn = { version = "0.11.12", default-features = false, features = [
+    "runtime-tokio",
+    "rustls-ring",
+] }
+rustls = { version = "0.23.12", default-features = false, features = [
+    "std",
+    "ring",
+] }
+sha2 = "0.10.8"
+socket2 = "0.6"
+thiserror = "2.0.0"
+tokio = { version = "1.32.0", features = ["macros", "net", "rt", "sync", "time"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2.148"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_QoS",
+    "Win32_Networking_WinSock",
+    "Win32_System_LibraryLoader",
+] }
+
+[dev-dependencies]
+tokio = { version = "1.32.0", features = ["rt-multi-thread"] }
+# writes the certificate files that this crate reads
+webrtc-dtls = { version = "0.12.0", features = ["pem"] }

@@ -1,0 +1,32 @@
+[package]
+name = "file-transfer"
+description = "sends files and folders to another device over a peer-link connection"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/notsonata/perry"
+publish = false
+
+[dependencies]
+cap-fs-ext = { version = "4", default-features = false, features = ["std"] }
+cap-std = "4"
+log = "0.4"
+peer-link = { path = "../peer-link", version = "0.1.0" }
+thiserror = "2.0.0"
+tokio = { version = "1.32.0", features = ["macros", "rt", "sync", "time"] }
+tokio-util = "0.7.11"
+unicode-normalization = "0.1.24"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1.32.0", features = ["rt-multi-thread"] }
+webrtc-dtls = { version = "0.12.0", features = ["pem"] }
