@@ -547,7 +547,7 @@ pub struct Config {
     // filesystem watcher
     watcher: notify::RecommendedWatcher,
     // channel for filesystem events
-    watch_rx: tokio::sync::mpsc::Receiver<Result<notify::Event, notify::Error>>,
+    watch_rx: tokio::sync::mpsc::UnboundedReceiver<Result<notify::Event, notify::Error>>,
     /// When a change to the config file was seen, the time at which it is read.
     /// Kept here (not in `changed`) so that dropping the `changed` future in a
     /// `select!` does not lose a pending reload.
@@ -706,10 +706,13 @@ impl Config {
             .or(config_toml.as_ref().and_then(|c| c.cert_path.clone()))
             .unwrap_or(default_path()?.join(CERT_FILE_NAME));
 
-        let (tx, watch_rx) = tokio::sync::mpsc::channel(16);
+        // Unbounded: on macOS, `unwatch` waits until the watcher's thread is idle. If that
+        // thread waited for room in a channel which only the caller of `unwatch` empties, both
+        // would wait forever, and with them all input.
+        let (tx, watch_rx) = tokio::sync::mpsc::unbounded_channel();
         let watcher = RecommendedWatcher::new(
             move |res| {
-                let _ = tx.blocking_send(res);
+                let _ = tx.send(res);
             },
             notify::Config::default(),
         )?;
@@ -1450,6 +1453,25 @@ pub(crate) mod tests {
         config.write_back().unwrap();
         fs::write(dir.path("config.toml"), "port = 2001\n").unwrap();
         assert_reloaded(&mut config, 2001).await;
+    }
+
+    /// Saving stops the watcher for a moment, which must not wait for anybody to read what it
+    /// has seen.
+    #[tokio::test]
+    async fn many_changes_do_not_block_a_save() {
+        let dir = TempDir::new("many");
+        let mut config = watched_config(&dir);
+        for i in 0..60 {
+            fs::write(dir.path(&format!("{i}")), "x").unwrap();
+        }
+        // until they have been seen
+        std::thread::sleep(QUIET);
+        let (done_tx, done) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            config.write_back().unwrap();
+            let _ = done_tx.send(());
+        });
+        done.recv_timeout(SEEN).expect("the save is stuck");
     }
 
     #[tokio::test]
