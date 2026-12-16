@@ -164,7 +164,8 @@ impl SyncDialog {
                     if i > 0 {
                         theme::line(ui);
                     }
-                    ui.push_id(choice.target.handle, |ui| row(ui, choice, device));
+                    let name = model.name(device);
+                    ui.push_id(choice.target.handle, |ui| row(ui, choice, device, &name));
                 }
             });
         });
@@ -229,7 +230,7 @@ fn devices_mut<'a>(
     choices.filter_map(move |c| Some((devices?.get(&c.target.handle)?, c)).map(|(d, c)| (c, d)))
 }
 
-fn row(ui: &mut Ui, choice: &mut Choice, device: &Device) {
+fn row(ui: &mut Ui, choice: &mut Choice, device: &Device, name: &str) {
     let p = palette(ui);
     let (text, colour) = match choice.result {
         _ if choice.is_waiting() => ("Applying…", None),
@@ -253,7 +254,7 @@ fn row(ui: &mut Ui, choice: &mut Choice, device: &Device) {
     };
     let usable = device.state.active && !choice.is_waiting();
     let state = (usable, choice.checked);
-    if theme::check_row(ui, state, &device.name(), text, colour).clicked() {
+    if theme::check_row(ui, state, name, text, colour).clicked() {
         choice.checked = !choice.checked;
     }
 }

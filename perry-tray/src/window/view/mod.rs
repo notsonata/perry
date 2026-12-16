@@ -43,8 +43,6 @@ pub struct View {
     logs: logs::State,
     dialog: Option<Dialog>,
     dialog_size: Vec2,
-    /// names entered for devices waiting for approval, by fingerprint
-    names: HashMap<String, String>,
     /// where a device waiting for approval is on the page, and since when
     cards: HashMap<String, (f32, Instant)>,
     /// how long its buttons stay off after it appeared or moved, so that a click meant for
@@ -69,7 +67,6 @@ impl View {
             logs: logs::State::default(),
             dialog: None,
             dialog_size: Vec2::ZERO,
-            names: HashMap::new(),
             cards: HashMap::new(),
             settle: Duration::from_secs(1),
             sync_wait: sync::ANSWER_WAIT,

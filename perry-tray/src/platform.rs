@@ -4,6 +4,8 @@
 
 use std::{path::Path, process::Command, thread};
 
+use perry_tray::state::two_lines;
+
 #[cfg(target_os = "macos")]
 use rfd::{AsyncMessageDialog, MessageButtons, MessageDialogResult, MessageLevel};
 
@@ -61,15 +63,18 @@ pub enum Decision {
     Ignore,
 }
 
-const DIALOG_TITLE: &str = "Allow this device?";
+fn approval_title(name: &str) -> String {
+    format!("Allow “{name}”?")
+}
 
 fn approval_text(fingerprint: &str) -> String {
     format!(
-        "A device with this fingerprint is not approved yet:\n\n{fingerprint}\n\n\
-         Allow it only if this matches your other computer. To check, open Perry's settings \
-         there, which show the fingerprint of that device.\n\n\
+        "This device wants to connect. Its security code is:\n\n{}\n\n\
+         Allow it only if this is your device: open Perry’s settings there and compare the code \
+         shown under Devices. Any device can have this name, but not this code.\n\n\
          An allowed device can control this computer, and can receive what you type here and \
-         text you copy here."
+         text you copy here.",
+        two_lines(fingerprint)
     )
 }
 
@@ -78,7 +83,7 @@ fn approval_text(fingerprint: &str) -> String {
 ///
 /// Return and Escape must never allow.
 #[cfg(target_os = "macos")]
-pub fn ask_approval(fingerprint: &str, done: impl FnOnce(Decision) + Send + 'static) {
+pub fn ask_approval(name: &str, fingerprint: &str, done: impl FnOnce(Decision) + Send + 'static) {
     activate_app();
 
     // The first button is the default (Return). The second is the slot system
@@ -90,7 +95,7 @@ pub fn ask_approval(fingerprint: &str, done: impl FnOnce(Decision) + Send + 'sta
     );
     let dialog = AsyncMessageDialog::new()
         .set_level(MessageLevel::Warning)
-        .set_title(DIALOG_TITLE)
+        .set_title(approval_title(name))
         .set_description(approval_text(fingerprint))
         .set_buttons(buttons)
         .show();
@@ -113,12 +118,12 @@ fn alert_decision(result: &MessageDialogResult) -> Decision {
 /// `rfd` cannot choose the default button, and its Yes/No box defaults to
 /// "Yes", so the message box is shown directly.
 #[cfg(windows)]
-pub fn ask_approval(fingerprint: &str, done: impl FnOnce(Decision) + Send + 'static) {
+pub fn ask_approval(name: &str, fingerprint: &str, done: impl FnOnce(Decision) + Send + 'static) {
     let text = format!(
         "{}\n\nYes = allow this device.\nNo or Cancel = ignore it.",
         approval_text(fingerprint)
     );
-    ask_confirmation(DIALOG_TITLE, &text, done);
+    ask_confirmation(&approval_title(name), &text, done);
 }
 
 /// Ask whether to go on; only "Yes" does. Returns immediately; `done` is called
@@ -267,10 +272,16 @@ mod tests {
 
     #[test]
     fn the_approval_names_what_is_allowed() {
-        let text = approval_text("aa:bb");
-        for part in ["aa:bb", "control this computer", "type here", "copy here"] {
+        let text = approval_text("aa:bb:cc:dd");
+        for part in [
+            "aa:bb\ncc:dd",
+            "control this computer",
+            "type here",
+            "copy here",
+        ] {
             assert!(text.contains(part), "{part}");
         }
+        assert!(approval_title("Brave Otter").contains("Brave Otter"));
     }
 
     #[test]

@@ -18,17 +18,26 @@ impl Address {
                     address.ips.push(ip);
                 }
             } else if !is_hostname(part) {
-                return Err(format!("“{part}” is not a name or an IP address."));
+                return Err(format!("“{part}” is not a network name or an IP address."));
             } else if address.hostname.is_some() {
-                return Err("Enter only one name. Separate IP addresses with commas.".to_owned());
+                return Err(
+                    "Enter only one network name. Separate IP addresses with commas.".to_owned(),
+                );
             } else {
                 address.hostname = Some(part.to_owned());
             }
         }
         if address == Self::default() {
-            return Err("Enter the other device’s name or IP address.".to_owned());
+            return Err("Enter the other device’s network name or IP address.".to_owned());
         }
         Ok(address)
+    }
+
+    /// what a device is called before it is known which one it is
+    pub fn name(&self) -> String {
+        let ip = || self.ips.first().map(ToString::to_string);
+        let name = self.hostname.clone().or_else(ip);
+        name.unwrap_or_else(|| "Unnamed device".to_owned())
     }
 
     /// the text that [`Address::parse`] reads back

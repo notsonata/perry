@@ -116,14 +116,15 @@ fn an_answered_request_stays_away_until_it_is_made_again() {
     let waiting = || with_status(Os::Mac, |s| s.pending = vec![FP_NEW.to_owned()]);
     model.app(waiting());
     assert_eq!(model.pending(), [FP_NEW]);
-    model.allow(FP_NEW, " Office PC ", &mut out);
-    assert_eq!(
-        requests(&mut out),
-        [FrontendRequest::AuthorizeKey(
-            "Office PC".into(),
-            FP_NEW.into()
-        )]
-    );
+    model.allow(FP_NEW, &mut out);
+    // a description that is not taken for a name
+    match &requests(&mut out)[..] {
+        [FrontendRequest::AuthorizeKey(text, fp)] => {
+            assert!(text.starts_with("approved via Perry 20"), "{text}");
+            assert_eq!(fp, FP_NEW);
+        }
+        other => panic!("{other:?}"),
+    }
     model.app(waiting());
     assert!(model.pending().is_empty());
     // the app has noticed; later the device was removed and asks again
@@ -135,12 +136,6 @@ fn an_answered_request_stays_away_until_it_is_made_again() {
     assert_eq!(out, [Effect::App(ToApp::IgnoreDevice(FP_NEW.to_owned()))]);
     model.disconnected();
     assert_eq!(model.pending(), [FP_NEW]);
-    // without a name there is still something to recognize it by
-    out.clear();
-    model.allow(FP_NEW, " ", &mut out);
-    assert!(
-        matches!(&requests(&mut out)[..], [FrontendRequest::AuthorizeKey(name, _)] if !name.trim().is_empty())
-    );
 }
 
 #[test]
@@ -239,7 +234,9 @@ fn a_new_device_is_suggested_where_there_is_room() {
     // the one on the right is on
     assert_eq!(model.free_position(), Position::Left);
     assert_eq!(
-        model.device_at(Position::Right, None).map(Device::name),
+        model
+            .device_at(Position::Right, None)
+            .map(|d| model.name(d)),
         Some("office-pc".to_owned())
     );
     assert!(model.device_at(Position::Right, Some(1)).is_none());
@@ -269,14 +266,7 @@ fn allowed_devices_are_sorted_by_name() {
         .into();
     let event = FrontendEvent::AuthorizedUpdated(keys);
     model.event(event, Instant::now(), &mut vec![]);
-    let allowed = model.ready().unwrap().allowed.as_ref().unwrap();
+    let allowed = model.ready().unwrap().allowed().unwrap();
     let order: Vec<_> = allowed.iter().map(|(_, fp)| fp.as_str()).collect();
     assert_eq!(order, ["a", "c", "b"]);
-}
-
-#[test]
-fn fingerprints_in_two_lines() {
-    assert_eq!(two_lines("aa:bb:cc:dd"), "aa:bb\ncc:dd");
-    assert_eq!(two_lines("aa:bb:cc"), "aa:bb\ncc");
-    assert_eq!(two_lines("aa"), "aa");
 }

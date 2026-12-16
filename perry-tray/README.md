@@ -56,7 +56,8 @@ The same on both systems, from one model (`src/menu.rs`); see
   when its own connections begin or end, so it is asked for the device list every 5 s.
 - When needed: the last problem, missing permissions, "Relaunch Perry", access to the
   clipboard, "Approve new device …", and "Try again" for a daemon Perry cannot restart.
-- A switch per device, and "Share clipboard text". Without a device: "Set up a device…".
+- A switch per device, by its name ([ADR 0006](../docs/decisions/0006-device-names.md)), and
+  "Share clipboard text". Without a device: "Set up a device…".
 - "Start", or "Stop" and "Restart"; none of them for a daemon Perry did not start.
 - "Settings…", "Logs…", "Quit Perry".
 
@@ -100,7 +101,7 @@ ended after 1 s. Its stderr goes to `perry.log`.
   the mutex `Global\io.github.notsonata.perry`).
 - Only "Allow" (Windows: "Yes") in the approval dialog authorizes; it is not the
   default button. "Ignore"/"No", "Cancel" or closing the dialog hides that
-  fingerprint until Perry restarts.
+  device until Perry restarts. The dialog shows its whole fingerprint, called "security code".
 - An "Allow" given after the daemon connection changed is dropped; the peer
   retries and the entry comes back.
 - A config file that is edited into something invalid is ignored: the daemon keeps its

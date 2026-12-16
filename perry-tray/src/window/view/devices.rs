@@ -2,17 +2,19 @@
 
 use std::{collections::BTreeSet, time::Instant};
 
+use device_names::Names;
+
 use eframe::egui::{
     Align, Color32, Context, Frame, Id, Key, Label, Layout, Modal, Rect, Response, RichText, Sense,
     Stroke, StrokeKind, TextEdit, Ui, pos2, vec2,
 };
 use lan_mouse_ipc::{ClientHandle, FrontendRequest, Position};
-use perry_tray::state::short_fingerprint;
+use perry_tray::state::two_lines;
 
 use super::{View, set_focus, sync::SyncDialog, title};
 use crate::window::{
     address::Address,
-    model::{Connection, Device, Effect, Identity, Os, two_lines},
+    model::{Connection, Device, Effect, Identity, Os},
     theme::{self, Row, palette},
 };
 
@@ -44,6 +46,12 @@ pub enum Dialog {
     Remove {
         target: Target,
         name: String,
+    },
+    /// this computer
+    Rename {
+        name: String,
+        error: Option<&'static str>,
+        focus: bool,
     },
     Disallow {
         fingerprint: String,
@@ -85,8 +93,9 @@ impl View {
             return;
         };
         let devices = remote.devices.clone().unwrap_or_default();
-        let allowed = remote.allowed.clone();
-        let fingerprint = remote.fingerprint.clone();
+        let allowed = remote.allowed();
+        let names = remote.names.clone();
+        let can_rename = remote.can_rename;
         let os = self.model.os;
         let here = os.computer();
 
@@ -95,7 +104,10 @@ impl View {
         let top = ui.cursor().min.y;
         for fingerprint in &pending {
             let offset = ui.cursor().min.y - top;
-            ui.push_id(fingerprint, |ui| self.pending(ui, fingerprint, offset));
+            let name = names.of(fingerprint);
+            ui.push_id(fingerprint, |ui| {
+                self.pending(ui, fingerprint, &name, offset)
+            });
         }
         self.cards
             .retain(|fingerprint, _| pending.contains(fingerprint));
@@ -130,36 +142,77 @@ impl View {
                 Os::Windows => "This PC",
             },
         );
-        theme::group(ui, |ui| {
-            theme::cell(ui, |ui| {
-                let text =
-                    format!("Another device shows this code when it asks whether to allow {here}.");
-                ui.add(Label::new(RichText::new(text).small().weak()).wrap());
-                let copy = theme::button_width(ui, "Copied");
-                ui.horizontal(|ui| {
-                    let width = ui.available_width() - copy - 16.;
-                    ui.allocate_ui(vec2(width, 32.), |ui| {
-                        ui.set_width(width);
-                        let lines = fingerprint.as_deref().map(two_lines);
-                        code(ui, lines.as_deref().unwrap_or("…"));
-                    });
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if let Some(fingerprint) = fingerprint {
-                            if self.copy_button(ui, "fingerprint") {
-                                self.out.push(Effect::Copy(fingerprint));
-                            }
-                        }
-                    });
-                });
-            });
-        });
+        theme::group(ui, |ui| self.this_computer(ui, &names, can_rename));
 
         theme::caption(ui, &format!("Devices that can control {here}"));
         theme::group(ui, |ui| self.allowed(ui, allowed.as_ref()));
     }
 
+    /// What it is called, and the code that proves it.
+    fn this_computer(&mut self, ui: &mut Ui, names: &Names, can_rename: bool) {
+        let here = self.model.os.computer();
+        let name = names.this();
+        // a service that has no names yet
+        let generated = names.own_generated().filter(|_| can_rename);
+        theme::cell(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 4.;
+            let button = theme::button_width(ui, "Rename…");
+            ui.horizontal(|ui| {
+                let width = ui.available_width() - button - 16.;
+                ui.vertical(|ui| {
+                    ui.set_width(width);
+                    let text = RichText::new(name.as_deref().unwrap_or("…"));
+                    ui.add(Label::new(text.font(theme::semibold(20.))).wrap());
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if generated.is_some() && theme::button(ui, "Rename…").clicked() {
+                        self.dialog = Some(Dialog::Rename {
+                            name: name.clone().unwrap_or_default(),
+                            error: None,
+                            focus: true,
+                        });
+                    }
+                });
+            });
+            let note = match &generated {
+                Some(generated) if name.as_ref() != Some(generated) => format!(
+                    "Your other devices show this name. One that has not allowed {here} yet shows \
+                     “{generated}”."
+                ),
+                _ => "Your other devices show this name.".to_owned(),
+            };
+            theme::note(ui, &note);
+        });
+        theme::line(ui);
+        theme::cell(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 4.;
+            let copy = theme::button_width(ui, "Copied");
+            ui.horizontal(|ui| {
+                let width = ui.available_width() - copy - 16.;
+                ui.vertical(|ui| {
+                    ui.set_width(width);
+                    ui.label(RichText::new("Security code").small());
+                    let lines = names.own_fingerprint.as_deref().map(two_lines);
+                    code(ui, lines.as_deref().unwrap_or("…"), 11., true);
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if let Some(fingerprint) = &names.own_fingerprint {
+                        if self.copy_button(ui, "fingerprint") {
+                            self.out.push(Effect::Copy(fingerprint.clone()));
+                        }
+                    }
+                });
+            });
+            let text = format!(
+                "Another device shows this code when it asks whether to allow {here}. Compare \
+                 the two, because any device can have the same name."
+            );
+            theme::note(ui, &text);
+        });
+    }
+
     /// `offset`: how far down the page the card is
-    fn pending(&mut self, ui: &mut Ui, fingerprint: &str, offset: f32) {
+    fn pending(&mut self, ui: &mut Ui, fingerprint: &str, name: &str, offset: f32) {
         let now = Instant::now();
         let (at, since) = self
             .cards
@@ -175,17 +228,18 @@ impl View {
         ui.add_space(8.);
         theme::group(ui, |ui| {
             theme::cell(ui, |ui| {
-                ui.label(
-                    RichText::new("A new device wants to connect").font(theme::semibold(13.5)),
-                );
+                let title = format!("“{name}” wants to connect");
+                let title = RichText::new(title).font(theme::semibold(15.));
+                ui.add(Label::new(title).wrap());
                 ui.add(
                     Label::new(
-                        "Allow it only if this is your device: compare this code with the one \
-                         shown on the other device, in Perry under Devices.",
+                        "Allow it only if this is your device: compare this security code with \
+                         the one shown there, in Perry under Devices. Any device can have this \
+                         name, but not this code.",
                     )
                     .wrap(),
                 );
-                code(ui, &two_lines(fingerprint));
+                code(ui, &two_lines(fingerprint), 12., false);
                 ui.add(
                     Label::new(
                         RichText::new(
@@ -197,37 +251,23 @@ impl View {
                     )
                     .wrap(),
                 );
-                let name = self.names.entry(fingerprint.to_owned()).or_default();
                 let mut answer = None;
-                ui.horizontal(|ui| {
-                    let buttons = theme::button_width(ui, "Ignore")
-                        + theme::button_width(ui, "Allow")
-                        + 2. * ui.spacing().item_spacing.x;
-                    let field = TextEdit::singleline(name)
-                        .hint_text("Name, for example Office PC")
-                        .char_limit(60)
-                        .margin(vec2(8., 5.))
-                        .desired_width((ui.available_width() - buttons - 18.).min(260.));
-                    let field = theme::field(ui, field);
-                    theme::name(ui, &field, "Name of the new device");
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.add_enabled_ui(wait.is_zero(), |ui| {
-                            if theme::primary_button(ui, "Allow").clicked() {
-                                answer = Some(true);
-                            }
-                            if theme::button(ui, "Ignore").clicked() {
-                                answer = Some(false);
-                            }
-                        });
+                let layout = Layout::right_to_left(Align::Center);
+                let size = vec2(ui.available_width(), 26.);
+                ui.allocate_ui_with_layout(size, layout, |ui| {
+                    ui.add_enabled_ui(wait.is_zero(), |ui| {
+                        if theme::primary_button(ui, "Allow").clicked() {
+                            answer = Some(true);
+                        }
+                        if theme::button(ui, "Ignore").clicked() {
+                            answer = Some(false);
+                        }
                     });
                 });
-                if let Some(allow) = answer {
-                    let name = self.names.remove(fingerprint).unwrap_or_default();
-                    if allow {
-                        self.model.allow(fingerprint, &name, &mut self.out);
-                    } else {
-                        self.model.ignore(fingerprint, &mut self.out);
-                    }
+                match answer {
+                    Some(true) => self.model.allow(fingerprint, &mut self.out),
+                    Some(false) => self.model.ignore(fingerprint, &mut self.out),
+                    None => {}
                 }
             });
         });
@@ -249,9 +289,13 @@ impl View {
 
     fn device(&mut self, ui: &mut Ui, handle: ClientHandle, device: &Device) {
         let (status, colour) = status(ui, device);
-        let name = device.name();
+        let name = self.model.name(device);
         let position = device.config.pos;
-        let place = format!("{} {}", side(position), self.model.os.computer());
+        let mut place = format!("{} {}", side(position), self.model.os.computer());
+        // how it is reached, unless that is its name for want of a better one
+        if device.state.fingerprint.is_some() {
+            place = format!("{place} · {}", device.address().text());
+        }
         let picker = picker_size(1.);
         let more = 30.;
         let row = Row::new(&name)
@@ -358,7 +402,10 @@ impl View {
             let response = theme::choice(ui, id, part, selected, &label);
             let tip = match self.model.device_at(position, device) {
                 Some(other) if !selected => {
-                    format!("{label}\nTurns off {}, which is there now", other.name())
+                    format!(
+                        "{label}\nTurns off {}, which is there now",
+                        self.model.name(other)
+                    )
                 }
                 _ => label,
             };
@@ -387,12 +434,8 @@ impl View {
             if i > 0 {
                 theme::line(ui);
             }
-            let name = if name.trim().is_empty() {
-                "Unnamed device"
-            } else {
-                name
-            };
-            let code = format!("Code starts with {}", short_fingerprint(fingerprint));
+            let code = device_names::short(fingerprint);
+            let code = format!("Security code starts with {code}");
             ui.push_id(fingerprint, |ui| {
                 let width = theme::button_width(ui, "Remove…");
                 Row::new(name).note(&code).width(width).show(ui, |ui| {
@@ -457,6 +500,7 @@ impl View {
                     error,
                     focus,
                 } => self.device_dialog(ui, target.is_some(), address, position, error, focus),
+                Dialog::Rename { name, error, focus } => self.rename_dialog(ui, name, error, focus),
                 Dialog::Remove { name, .. } => confirm(
                     ui,
                     &format!("Remove {name}?"),
@@ -515,6 +559,14 @@ impl View {
                     return false;
                 }
             },
+            Dialog::Rename { name, error, focus } => {
+                let Some(name) = device_names::clean(name) else {
+                    *error = Some("Enter a name.");
+                    *focus = true;
+                    return false;
+                };
+                self.model.rename(&name, &mut self.out);
+            }
             Dialog::Remove { target, .. } => {
                 let request = FrontendRequest::Delete(target.handle);
                 self.out.push(Effect::Service(request));
@@ -531,6 +583,47 @@ impl View {
         true
     }
 
+    fn rename_dialog(
+        &self,
+        ui: &mut Ui,
+        name: &mut String,
+        error: &mut Option<&'static str>,
+        focus: &mut bool,
+    ) -> Next {
+        let here = self.model.os.computer();
+        dialog_title(ui, &format!("Rename {here}"));
+        let label = ui.label("Name");
+        let field = TextEdit::singleline(name)
+            .char_limit(device_names::MAX_CHARS)
+            .margin(vec2(8., 5.))
+            .desired_width(f32::INFINITY);
+        let field = theme::field(ui, field).labelled_by(label.id);
+        set_focus(ui, &field, focus);
+        if field.changed() {
+            *error = None;
+        }
+        if let Some(error) = error {
+            let text = RichText::new(*error).small().color(palette(ui).bad);
+            ui.add(Label::new(text).wrap());
+        }
+        let text = "Your other devices show this name too, as soon as they are connected.";
+        ui.add(Label::new(RichText::new(text).small().weak()).wrap());
+        let remote = self.model.ready();
+        let generated = remote.and_then(|r| r.names.own_generated());
+        if let Some(generated) = generated.filter(|g| g != name) {
+            let text = format!("Use “{generated}”");
+            if theme::button(ui, &text).clicked() {
+                *name = generated;
+                *error = None;
+            }
+        }
+        let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        match buttons(ui, |ui| theme::primary_button(ui, "Save")) {
+            Next::Stay if enter => Next::Confirm,
+            next => next,
+        }
+    }
+
     fn device_dialog(
         &self,
         ui: &mut Ui,
@@ -545,7 +638,7 @@ impl View {
             true => ("Change address", "Save"),
         };
         dialog_title(ui, title);
-        let label = ui.label("Name or IP address of the other device");
+        let label = ui.label("Network name or IP address of the other device");
         let field = TextEdit::singleline(address)
             .hint_text("office-pc or 192.168.1.20")
             .margin(vec2(8., 5.))
@@ -571,7 +664,10 @@ impl View {
                     ui.add_space(14.);
                     ui.label(format!("{} {}", side(*position), self.model.os.computer()));
                     if let Some(other) = self.model.device_at(*position, None) {
-                        let text = format!("{} is there now and will be turned off.", other.name());
+                        let text = format!(
+                            "{} is there now and will be turned off.",
+                            self.model.name(other)
+                        );
                         ui.add(Label::new(RichText::new(text).small().weak()).wrap());
                     }
                 });
@@ -602,8 +698,11 @@ pub fn status(ui: &Ui, device: &Device) -> (&'static str, Option<Color32>) {
 }
 
 /// a fingerprint
-fn code(ui: &mut Ui, text: &str) {
-    let text = RichText::new(text).font(theme::mono(12.));
+fn code(ui: &mut Ui, text: &str, size: f32, weak: bool) {
+    let mut text = RichText::new(text).font(theme::mono(size));
+    if weak {
+        text = text.weak();
+    }
     ui.add(Label::new(text).selectable(true).extend());
 }
 

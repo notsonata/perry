@@ -305,6 +305,7 @@ fn build_ui(app: &Application) {
                     FrontendEvent::EmulationStatus(s) => window.set_emulation(s.into()),
                     FrontendEvent::Controlling(_) => {}
                     FrontendEvent::ClipboardStatus(_)
+                    | FrontendEvent::DeviceNames { .. }
                     | FrontendEvent::Incoming(_)
                     | FrontendEvent::IncomingSynced { .. }
                     | FrontendEvent::LastSync(_) => {}

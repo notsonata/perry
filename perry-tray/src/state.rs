@@ -2,12 +2,13 @@
 //! supervisor.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashSet},
     net::{IpAddr, SocketAddr},
     path::Path,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use device_names::Names;
 use lan_mouse_ipc::{
     ClientConfig, ClientHandle, ClientState, ClipboardStatus, FrontendEvent, Status,
 };
@@ -126,8 +127,8 @@ pub struct Peer {
 }
 
 impl Peer {
-    /// hostname, else the first IP address
-    pub fn name(&self) -> String {
+    /// hostname, else the first IP address: for a device nobody has connected to yet
+    fn address(&self) -> String {
         self.config
             .hostname
             .clone()
@@ -167,8 +168,7 @@ pub struct State {
     incoming_complete: bool,
     /// a child was spawned since the last IPC connection
     fresh: bool,
-    /// descriptions of the approved fingerprints
-    keys: HashMap<String, String>,
+    names: Names,
     /// fingerprints waiting for approval, oldest first
     pending: Vec<String>,
     /// fingerprints the user chose to ignore for the lifetime of the tray
@@ -210,8 +210,12 @@ impl State {
             // for the settings window
             FrontendEvent::Incoming(_)
             | FrontendEvent::IncomingSynced { .. }
-            | FrontendEvent::LastSync(_)
-            | FrontendEvent::PublicKeyFingerprint(_) => {}
+            | FrontendEvent::LastSync(_) => {}
+            FrontendEvent::PublicKeyFingerprint(fp) => self.names.own_fingerprint = Some(fp),
+            FrontendEvent::DeviceNames { own, given } => {
+                self.names.own = own;
+                self.names.given = given;
+            }
             // the peer keeps retrying, so the same fingerprint arrives repeatedly
             FrontendEvent::ConnectionAttempt { fingerprint } => {
                 if !self.ignored.contains(&fingerprint) && !self.pending.contains(&fingerprint) {
@@ -220,7 +224,7 @@ impl State {
             }
             FrontendEvent::AuthorizedUpdated(keys) => {
                 self.pending.retain(|fp| !keys.contains_key(fp));
-                self.keys = keys;
+                self.names.typed = keys;
             }
             FrontendEvent::PortChanged(_, Some(error)) => {
                 self.error = Some(format!("could not change port: {error}"));
@@ -284,7 +288,7 @@ impl State {
         self.peers.clear();
         self.incoming.clear();
         self.incoming_complete = false;
-        self.keys.clear();
+        self.names = Names::default();
         self.pending.clear();
     }
 
@@ -465,7 +469,7 @@ impl State {
             // the service does not say which one
             let mut active = self.peers.values().filter(|p| p.state.active);
             let name = match (active.next(), active.next()) {
-                (Some(peer), None) => Some(peer.name()),
+                (Some(peer), None) => Some(self.peer_name(peer)),
                 _ => None,
             };
             return Some(Connection::Controlling(name));
@@ -477,7 +481,7 @@ impl State {
             .filter(|p| p.state.active_addr.is_some());
         let incoming = self.incoming.iter().filter(|(_, i)| i.entered);
         for name in outgoing
-            .map(Peer::name)
+            .map(|p| self.peer_name(p))
             .chain(incoming.map(|(addr, i)| self.incoming_name(addr, i)))
         {
             if !names.contains(&name) {
@@ -496,15 +500,21 @@ impl State {
     fn incoming_name(&self, addr: &SocketAddr, incoming: &Incoming) -> String {
         let ip = addr.ip().to_canonical();
         let mut peers = self.peers.values();
-        if let Some(peer) = peers.find(|p| p.has_ip(ip)) {
-            return peer.name();
+        // not yet known to be that device, but surely the same one
+        if let Some(peer) = peers.find(|p| p.state.fingerprint.is_none() && p.has_ip(ip)) {
+            return peer.address();
         }
-        self.keys
-            .get(&incoming.fingerprint)
-            // that one names no device
-            .filter(|d| !d.is_empty() && !d.starts_with(APPROVED_VIA))
-            .cloned()
-            .unwrap_or_else(|| "another device".to_owned())
+        self.name_of(&incoming.fingerprint)
+    }
+
+    /// what the device with this fingerprint is called
+    pub fn name_of(&self, fingerprint: &str) -> String {
+        self.names.of(fingerprint)
+    }
+
+    pub fn peer_name(&self, peer: &Peer) -> String {
+        let fingerprint = peer.state.fingerprint.as_deref();
+        fingerprint.map_or_else(|| peer.address(), |fp| self.name_of(fp))
     }
 
     /// the most relevant error message, if any
@@ -585,12 +595,13 @@ impl State {
     }
 }
 
-/// first four bytes of a `aa:bb:..` fingerprint
-pub fn short_fingerprint(fingerprint: &str) -> String {
-    fingerprint.split(':').take(4).collect::<Vec<_>>().join(":")
+/// A fingerprint in two lines, which are easier to compare than one. The user knows it as the
+/// security code.
+pub fn two_lines(fingerprint: &str) -> String {
+    let parts: Vec<_> = fingerprint.split(':').collect();
+    let (a, b) = parts.split_at(parts.len().div_ceil(2));
+    [a.join(":"), b.join(":")].join("\n").trim_end().to_owned()
 }
-
-const APPROVED_VIA: &str = "approved via Perry";
 
 /// description stored next to an approved fingerprint in `config.toml`
 pub fn approval_description(now: SystemTime) -> String {
@@ -599,7 +610,7 @@ pub fn approval_description(now: SystemTime) -> String {
         .map(|d| d.as_secs() / 86_400)
         .unwrap_or(0);
     let (year, month, day) = civil_from_days(days as i64);
-    format!("{APPROVED_VIA} {year:04}-{month:02}-{day:02}")
+    device_names::approval_description(&format!("{year:04}-{month:02}-{day:02}"))
 }
 
 /// (year, month, day) in UTC from days since 1970-01-01
@@ -619,6 +630,8 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use lan_mouse_ipc::Position;
 
     use super::*;
@@ -640,7 +653,10 @@ mod tests {
     }
 
     fn names(state: &State) -> Vec<(ClientHandle, String)> {
-        state.peers().map(|(h, p)| (h, p.name())).collect()
+        state
+            .peers()
+            .map(|(h, p)| (h, state.peer_name(p)))
+            .collect()
     }
 
     fn attempt(fp: &str) -> FrontendEvent {
@@ -897,16 +913,27 @@ mod tests {
         state.apply(incoming(false, "10.0.0.2:50000", "aa"));
         assert_eq!(state.connection(), None, "its end would not be reported");
         state.apply(incoming(true, "10.0.0.2:50000", "aa"));
-        assert_eq!(state.connection(), connected_to(&["another device"]));
+        let generated = device_names::generated("aa");
+        assert_eq!(state.connection(), connected_to(&[&generated]));
         let mut keys = HashMap::from([("aa".to_owned(), "desk".to_owned())]);
         state.apply(FrontendEvent::AuthorizedUpdated(keys.clone()));
         assert_eq!(state.connection(), connected_to(&["desk"]));
         keys.insert("aa".to_owned(), approval_description(UNIX_EPOCH));
         state.apply(FrontendEvent::AuthorizedUpdated(keys));
-        assert_eq!(state.connection(), connected_to(&["another device"]));
+        assert_eq!(state.connection(), connected_to(&[&generated]));
         // recognized by its address, and only named once
         named_peer(&mut state, 1, "pc", true);
         assert_eq!(state.connection(), connected_to(&["pc"]));
+        // also when it is known to be this device
+        let mut peer = state.peer(1).unwrap().clone();
+        peer.state.fingerprint = Some("aa".to_owned());
+        state.apply(FrontendEvent::State(1, peer.config, peer.state));
+        assert_eq!(state.connection(), connected_to(&[&generated]));
+        state.apply(FrontendEvent::DeviceNames {
+            own: None,
+            given: HashMap::from([("aa".to_owned(), "Studio".to_owned())]),
+        });
+        assert_eq!(state.connection(), connected_to(&["Studio"]));
 
         named_peer(&mut state, 1, "pc", false);
         let gone = "10.0.0.2:50000".parse().unwrap();
@@ -986,23 +1013,29 @@ mod tests {
     }
 
     #[test]
-    fn peer_name_falls_back_to_ip() {
+    fn a_device_nobody_has_connected_to_is_called_by_its_address() {
         let mut peer = Peer {
             config: ClientConfig::default(),
             state: ClientState::default(),
         };
-        assert_eq!(peer.name(), "Unnamed device");
+        assert_eq!(peer.address(), "Unnamed device");
         peer.state.ips.insert("10.0.0.2".parse().unwrap());
-        assert_eq!(peer.name(), "10.0.0.2");
+        assert_eq!(peer.address(), "10.0.0.2");
         peer.config.fix_ips = vec!["192.168.1.20".parse().unwrap()];
-        assert_eq!(peer.name(), "192.168.1.20");
+        assert_eq!(peer.address(), "192.168.1.20");
         peer.config.hostname = Some("pc".to_owned());
-        assert_eq!(peer.name(), "pc");
+        assert_eq!(peer.address(), "pc");
     }
 
     #[test]
-    fn fingerprint_helpers() {
-        assert_eq!(short_fingerprint("aa:bb:cc:dd:ee:ff"), "aa:bb:cc:dd");
+    fn codes_in_two_lines() {
+        assert_eq!(two_lines("aa:bb:cc:dd"), "aa:bb\ncc:dd");
+        assert_eq!(two_lines("aa:bb:cc"), "aa:bb\ncc");
+        assert_eq!(two_lines("aa"), "aa");
+    }
+
+    #[test]
+    fn approvals_have_a_date() {
         let at = |secs| approval_description(UNIX_EPOCH + Duration::from_secs(secs));
         assert_eq!(at(0), "approved via Perry 1970-01-01");
         assert_eq!(at(951_782_400), "approved via Perry 2000-02-29");

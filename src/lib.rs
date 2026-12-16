@@ -5,6 +5,7 @@ mod clipboard;
 pub mod config;
 mod connect;
 mod crypto;
+mod device_names;
 mod dns;
 mod emulation;
 pub mod emulation_test;

@@ -1,0 +1,8 @@
+[package]
+name = "device-names"
+description = "what devices are called, from their certificate fingerprints and what they call themselves"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/notsonata/perry"
+publish = false

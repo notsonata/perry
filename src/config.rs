@@ -16,7 +16,6 @@ use std::time::Duration;
 use std::{collections::HashSet, io};
 use thiserror::Error;
 use toml;
-#[cfg(test)]
 use toml_edit::DocumentMut;
 
 use input_emulation::{Modifier, PeerSettings};
@@ -71,6 +70,8 @@ struct ConfigToml {
     port: Option<u16>,
     release_bind: Option<Vec<scancode::Linux>>,
     cert_path: Option<PathBuf>,
+    /// Perry: what this device is called, instead of the generated name
+    name: Option<String>,
     /// Perry: share clipboard text with authorized peers (default: true)
     clipboard: Option<bool>,
     clients: Option<Vec<TomlClient>>,
@@ -81,6 +82,9 @@ struct ConfigToml {
     /// know.
     #[serde(default, deserialize_with = "deserialize_incoming")]
     incoming: Option<BTreeMap<String, TomlIncomingPeer>>,
+    /// Perry: what the allowed devices call themselves, by certificate fingerprint. Written
+    /// by the service; a name typed by the user goes to `authorized_fingerprints`.
+    device_names: Option<BTreeMap<String, String>>,
 }
 
 /// settings table name used for peers without an entry of their own
@@ -340,6 +344,24 @@ struct TomlClient {
     activate_on_startup: Option<bool>,
     enter_hook: Option<String>,
     leave_hook: Option<String>,
+    /// Perry: which device it is, as found when connecting to it
+    fingerprint: Option<String>,
+}
+
+impl TomlClient {
+    fn is_same_device(&self, other: &Self) -> bool {
+        let address = |c: &Self| {
+            let ConfigClient {
+                ips,
+                hostname,
+                port,
+                pos,
+                ..
+            } = c.clone().into();
+            (ips, hostname, port, pos)
+        };
+        address(self) == address(other)
+    }
 }
 
 impl ConfigToml {
@@ -535,6 +557,8 @@ pub struct Config {
     reported_invalid: Option<Vec<u8>>,
     /// see [`Config::problem`]
     problem: Option<String>,
+    /// the content of the file as it was last read or written
+    on_disk: Vec<u8>,
 }
 
 /// What [`Config::changed`] found.
@@ -558,6 +582,7 @@ pub struct ConfigClient {
     pub active: bool,
     pub enter_hook: Option<String>,
     pub leave_hook: Option<String>,
+    pub fingerprint: Option<String>,
 }
 
 impl From<TomlClient> for ConfigClient {
@@ -569,6 +594,7 @@ impl From<TomlClient> for ConfigClient {
         let ips = HashSet::from_iter(toml.ips.into_iter().flatten());
         let port = toml.port.unwrap_or(DEFAULT_PORT);
         let pos = toml.position.unwrap_or_default();
+        let fingerprint = toml.fingerprint.and_then(|f| normalize_fingerprint(&f));
         Self {
             ips,
             hostname,
@@ -577,6 +603,7 @@ impl From<TomlClient> for ConfigClient {
             active,
             enter_hook,
             leave_hook,
+            fingerprint,
         }
     }
 }
@@ -606,6 +633,7 @@ impl From<ConfigClient> for TomlClient {
             activate_on_startup,
             enter_hook,
             leave_hook,
+            fingerprint: client.fingerprint,
         }
     }
 }
@@ -655,6 +683,7 @@ impl Config {
         }
 
         let (mut reported_invalid, mut problem) = (None, None);
+        let on_disk = fs::read(&config_path).unwrap_or_default();
         let config_toml = match ConfigToml::new(&config_path) {
             Err(e) => {
                 log::warn!("{config_path:?}: {e}");
@@ -695,6 +724,7 @@ impl Config {
             reload_at: None,
             reported_invalid,
             problem,
+            on_disk,
         };
         config.watch()?;
         Ok(config)
@@ -897,6 +927,37 @@ impl Config {
             .clipboard = Some(enabled);
     }
 
+    /// what the user calls this device
+    pub fn name(&self) -> Option<String> {
+        let name = self.config_toml.as_ref().and_then(|c| c.name.as_deref());
+        name.and_then(device_names::clean)
+    }
+
+    pub fn set_name(&mut self, name: Option<String>) {
+        self.config_toml.get_or_insert_with(Default::default).name = name;
+    }
+
+    /// what the allowed devices call themselves, by fingerprint
+    pub fn device_names(&self) -> HashMap<String, String> {
+        let allowed = self.authorized_fingerprints();
+        let names = self
+            .config_toml
+            .as_ref()
+            .and_then(|c| c.device_names.as_ref());
+        let names = names.into_iter().flatten();
+        names
+            .filter(|(fingerprint, _)| allowed.contains_key(*fingerprint))
+            .filter_map(|(fp, name)| Some((fp.clone(), device_names::clean(name)?)))
+            .collect()
+    }
+
+    pub fn set_device_names(&mut self, names: HashMap<String, String>) {
+        let names = (!names.is_empty()).then(|| names.into_iter().collect());
+        self.config_toml
+            .get_or_insert_with(Default::default)
+            .device_names = names;
+    }
+
     /// set configured clients
     pub fn set_clients(&mut self, clients: Vec<ConfigClient>) {
         if self.config_toml.is_none() {
@@ -930,6 +991,7 @@ impl Config {
     /// user is told.
     fn load(&mut self, config: &[u8]) -> Option<Reload> {
         log::info!("reading config from {:?}", self.config_path);
+        self.on_disk = config.to_owned();
 
         let parsed = str::from_utf8(config)
             .map_err(|e| e.to_string())
@@ -993,13 +1055,81 @@ impl Config {
                 replaced = Some(describe_mistake(&file, WAS_REPLACED, copy.as_deref()));
             }
         }
-        let _ = self.unwatch();
-        let written = write_file(&self.config_path, &new_config);
-        let _ = self.watch();
-        written?;
+        self.write(&new_config)?;
         self.reported_invalid = None;
         self.problem = None;
         Ok(replaced)
+    }
+
+    fn write(&mut self, text: &str) -> io::Result<()> {
+        let _ = self.unwatch();
+        let written = write_file(&self.config_path, text);
+        let _ = self.watch();
+        written?;
+        self.on_disk = text.as_bytes().to_vec();
+        Ok(())
+    }
+
+    /// Save who the clients are and what the devices call themselves, which the service
+    /// finds out by itself. As the user did not ask for it, the rest of the file stays as it
+    /// is, with its comments. Returns `false` if the file has a mistake, or was changed and
+    /// not read yet: then it is the user's turn.
+    pub fn write_found(&mut self) -> Result<bool, io::Error> {
+        let file = fs::read(&self.config_path)?;
+        if file != self.on_disk || self.problem.is_some() {
+            return Ok(false);
+        }
+        let Some(new) = str::from_utf8(&file).ok().and_then(|t| self.with_found(t)) else {
+            return Ok(false);
+        };
+        if new.as_bytes() != file {
+            log::info!("remembering devices in {:?}", self.config_path);
+            self.write(&new)?;
+        }
+        Ok(true)
+    }
+
+    /// `text`, a valid config file, with what [`Self::write_found`] saves
+    fn with_found(&self, text: &str) -> Option<String> {
+        let mut document = text.parse::<DocumentMut>().ok()?;
+        let saved = toml_edit::de::from_str::<ConfigToml>(text).ok()?;
+        let config = self.config_toml.as_ref()?;
+
+        let saved = saved.clients.unwrap_or_default();
+        let clients = config.clients.as_deref().unwrap_or_default();
+        for (i, client) in saved.iter().enumerate() {
+            let known = clients.iter().find(|c| c.is_same_device(client));
+            let Some(fingerprint) = known.and_then(|c| c.fingerprint.as_deref()) else {
+                continue;
+            };
+            // `[[clients]]` or a list
+            let table = document["clients"].get_mut(i)?.as_table_like_mut()?;
+            if client.fingerprint.as_deref() != Some(fingerprint) {
+                table.insert("fingerprint", toml_edit::value(fingerprint));
+            }
+        }
+
+        let names = config.device_names.clone().unwrap_or_default();
+        if names.is_empty() {
+            document.remove("device_names");
+            return Some(document.to_string());
+        }
+        let table = document.entry("device_names").or_insert(toml_edit::table());
+        let table = table.as_table_like_mut()?;
+        let gone = table.iter().map(|(fp, _)| fp.to_owned());
+        for fingerprint in gone
+            .filter(|fp| !names.contains_key(fp))
+            .collect::<Vec<_>>()
+        {
+            table.remove(&fingerprint);
+        }
+        for (fingerprint, name) in &names {
+            let saved = table.get(fingerprint).and_then(|name| name.as_str());
+            if saved != Some(name) {
+                table.insert(fingerprint, toml_edit::value(name));
+            }
+        }
+        Some(document.to_string())
     }
 }
 
@@ -1652,9 +1782,15 @@ port = 4343
 clipboard = false
 authorized_fingerprints = {{ "{FP_B}" = "pc" }}
 
+name = "Studio"
+
 [[clients]]
 hostname = "pc"
 position = "left"
+fingerprint = "{FP_B}"
+
+[device_names]
+"{FP_B}" = "Büro"
 
 [incoming.default]
 remap = {{ meta = "ctrl", ctrl = "meta", alt = "alt" }}
@@ -1734,6 +1870,101 @@ pointer_speed = 0.8
             assert!(config.set_incoming_default(settings).is_err());
         }
         assert_eq!(config.incoming_default(), settings);
+    }
+
+    #[test]
+    fn names_are_cleaned_and_only_those_of_allowed_devices_are_kept() {
+        let dir = TempDir::new("names");
+        let text = format!(
+            "name = \" Studio\\nMac \"\n[authorized_fingerprints]\n\"{FP_A}\" = \"\"\n\
+             [device_names]\n\"{FP_A}\" = \"a\\u202Eb\"\n\"{FP_B}\" = \"gone\"\n"
+        );
+        let mut config = config_with(&dir, text);
+        assert_eq!(config.name().as_deref(), Some("Studio Mac"));
+        let names = HashMap::from([(FP_A.to_owned(), "ab".to_owned())]);
+        assert_eq!(config.device_names(), names);
+        config.set_name(Some("Desk".to_owned()));
+        config.write_back().unwrap();
+        let written = ConfigToml::new(&dir.path("config.toml")).unwrap();
+        assert_eq!(written.name.as_deref(), Some("Desk"));
+        config.set_name(None);
+        config.set_device_names(HashMap::new());
+        config.write_back().unwrap();
+        let written = ConfigToml::new(&dir.path("config.toml")).unwrap();
+        assert_eq!((written.name, written.device_names), (None, None));
+    }
+
+    /// what the service does when it has found out who the clients are
+    fn found(config: &mut Config, fingerprint: &str, names: &[(&str, &str)]) {
+        let mut clients = config.clients();
+        clients[0].fingerprint = Some(fingerprint.to_owned());
+        config.set_clients(clients);
+        let names = names
+            .iter()
+            .map(|(a, b)| ((*a).to_owned(), (*b).to_owned()));
+        config.set_device_names(names.collect());
+    }
+
+    #[tokio::test]
+    async fn what_is_found_out_leaves_the_rest_of_the_file_alone() {
+        let dir = TempDir::new("found");
+        let file = || fs::read_to_string(dir.path("config.toml")).unwrap();
+        let keys = format!("[authorized_fingerprints]\n\"{FP_A}\" = \"x\" # mine\n");
+        for clients in [
+            "[[clients]] # the pc\nips = [\"192.0.2.1\"]\n\n[[clients]]\nhostname = \"b\"\n",
+            "clients = [{ ips = [\"192.0.2.1\"] }, { hostname = \"b\" }]\n",
+        ] {
+            let text = format!("# hand-made\nport   = 1000\nnew = 1\n{clients}{keys}");
+            let mut config = config_with(&dir, &text);
+            found(&mut config, FP_A, &[(FP_A, "Büro"), (FP_B, "b")]);
+            assert!(config.write_found().unwrap());
+            let written = file();
+            for part in ["# hand-made\nport   = 1000\nnew = 1\n", "# mine"] {
+                assert!(written.contains(part), "{written}");
+            }
+            assert_eq!(written.contains("# the pc"), clients.contains("# the pc"));
+            let saved = config_with(&dir, &written);
+            assert_eq!(saved.clients()[0].fingerprint.as_deref(), Some(FP_A));
+            assert_eq!(saved.clients()[1].fingerprint, None);
+            assert_eq!(saved.device_names()[FP_A], "Büro");
+
+            // nothing new, and then another device and other names
+            assert!(config.write_found().unwrap());
+            assert_eq!(file(), written);
+            found(&mut config, FP_B, &[(FP_A, "Desk")]);
+            assert!(config.write_found().unwrap());
+            let written = ConfigToml::new(&dir.path("config.toml")).unwrap();
+            let client = &written.clients.unwrap()[0];
+            assert_eq!(client.fingerprint.as_deref(), Some(FP_B));
+            let names = BTreeMap::from([(FP_A.to_owned(), "Desk".to_owned())]);
+            assert_eq!(written.device_names, Some(names));
+            found(&mut config, FP_B, &[]);
+            assert!(config.write_found().unwrap());
+            assert!(!file().contains("device_names"));
+        }
+    }
+
+    #[tokio::test]
+    async fn what_is_found_out_does_not_overwrite_an_edit() {
+        let dir = TempDir::new("found-edit");
+        let mut config = config_with(&dir, "[[clients]]\nhostname = \"a\"\n");
+        assert_quiet(&mut config).await;
+        for edit in ["[[clients]]\nhostname = \"b\"\n", "[[clients]\n"] {
+            fs::write(dir.path("config.toml"), edit).unwrap();
+            found(&mut config, FP_A, &[]);
+            assert!(!config.write_found().unwrap());
+            let file = fs::read_to_string(dir.path("config.toml")).unwrap();
+            assert_eq!(file, edit);
+            let reload = tokio::time::timeout(SEEN, config.changed()).await;
+            match reload.expect("change not noticed").unwrap() {
+                // it can be written again
+                Reload::Changed => {
+                    found(&mut config, FP_A, &[]);
+                    assert!(config.write_found().unwrap());
+                }
+                Reload::Invalid(_) => assert!(!config.write_found().unwrap()),
+            }
+        }
     }
 
     #[test]

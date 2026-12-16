@@ -14,6 +14,7 @@ use lan_mouse_ipc::{
 use perry_tray::{
     control::{LaunchAtLogin, Page, Service, ToApp, Trouble, UacHelper},
     permissions::Permissions,
+    state::two_lines,
 };
 
 use super::{
@@ -245,14 +246,14 @@ fn devices_are_switched_and_moved() {
 fn a_device_is_added() {
     let mut window = on_page(Os::Mac, Page::Devices);
     click(&mut window, "Add device…");
-    let field = "Name or IP address of the other device";
+    let field = "Network name or IP address of the other device";
     assert!(control(&window, field).is_focused());
     control(&window, field).type_text("http://pc");
     window.run();
     click(&mut window, "Add");
     assert!(shows(
         &window,
-        "“http://pc” is not a name or an IP address."
+        "“http://pc” is not a network name or an IP address."
     ));
     assert!(sent(&mut window).is_empty());
 
@@ -274,10 +275,10 @@ fn an_address_is_changed() {
     let mut window = on_page(Os::Mac, Page::Devices);
     click(&mut window, "More for office-pc");
     click(&mut window, "Change address…");
-    let field = control(&window, "Name or IP address of the other device");
+    let field = control(&window, "Network name or IP address of the other device");
     assert_eq!(field.value().as_deref(), Some("office-pc"));
     window.key_press_modifiers(Modifiers::COMMAND, Key::A);
-    let field = control(&window, "Name or IP address of the other device");
+    let field = control(&window, "Network name or IP address of the other device");
     field.type_text("192.0.2.40");
     window.run();
     click(&mut window, "Save");
@@ -382,20 +383,125 @@ fn a_question_ends_with_the_connection_it_is_about() {
 }
 
 #[test]
-fn a_new_device_is_allowed_with_a_name() {
+fn a_new_device_is_allowed_by_its_code() {
     let mut model = ready(Os::Mac);
     model.app(with_status(Os::Mac, |s| s.pending = vec![FP_NEW.into()]));
     let mut window = open(model);
-    control(&window, "Name of the new device").focus();
-    window.run();
-    let field = control(&window, "Name of the new device");
-    field.type_text("Laptop");
-    window.run();
-    event(&mut window, snapshot(Os::Mac).remove(0));
+    let name = device_names::generated(FP_NEW);
+    assert!(shows(&window, &format!("“{name}” wants to connect")));
+    // all of it, as anybody can have the name
+    assert!(shows(&window, &two_lines(FP_NEW)));
     click(&mut window, "Allow");
-    let request = FrontendRequest::AuthorizeKey("Laptop".into(), FP_NEW.into());
-    assert_eq!(sent(&mut window), [service(request)]);
+    match &sent(&mut window)[..] {
+        [Effect::Service(FrontendRequest::AuthorizeKey(_, fp))] => assert_eq!(fp, FP_NEW),
+        other => panic!("{other:?}"),
+    }
     assert!(!shows(&window, "Allow"));
+}
+
+#[test]
+fn a_new_device_with_the_name_of_another_one_is_told_apart() {
+    let name = device_names::generated(FP_NEW);
+    let mut model = known(Os::Mac, None, &[(FP_PC, &name)]);
+    model.app(with_status(Os::Mac, |s| s.pending = vec![FP_NEW.into()]));
+    let window = open(model);
+    let title = format!("“{name} (5c:e2:19:8f)” wants to connect");
+    assert!(shows(&window, &title));
+    assert!(shows(&window, &format!("Use {name}")));
+}
+
+#[test]
+fn a_device_has_one_name_everywhere() {
+    let mut window = open(known(Os::Mac, None, &[]));
+    let [pc, laptop] = [FP_PC, FP_LAPTOP].map(device_names::generated);
+    for name in [&pc, &laptop] {
+        assert!(shows(&window, &format!("Use {name}")));
+        assert!(shows(&window, &format!("Remove {name}…")));
+    }
+    // how it is reached can still be seen
+    assert!(shows(&window, "Right of this Mac · office-pc"));
+    assert!(shows(&window, "Left of this Mac · 192.0.2.31"));
+    assert!(shows(&window, &device_names::generated(FP_OWN)));
+
+    let names = |name: &str| FrontendEvent::DeviceNames {
+        own: None,
+        given: [(FP_PC.to_owned(), name.to_owned())].into(),
+    };
+    event(&mut window, names("Studio"));
+    assert!(shows(&window, "Use Studio") && shows(&window, "Remove Studio…"));
+    // two that call themselves the same
+    event(&mut window, names(&laptop));
+    let both = format!("{laptop} ({pc})");
+    assert!(shows(&window, &format!("Use {both}")));
+    // the dialogs as well
+    event(&mut window, names("Studio"));
+    click(&mut window, "More for Studio");
+    click(&mut window, "Remove…");
+    assert!(shows(&window, "Remove Studio?"));
+    click(&mut window, "Cancel");
+    click(&mut window, "Mouse & keyboard");
+    click(&mut window, "Sync settings…");
+    assert!(is_checked(&window, "Studio"));
+}
+
+#[test]
+fn this_computer_is_renamed() {
+    let mut window = on_page(Os::Windows, Page::Devices);
+    let generated = device_names::generated(FP_OWN);
+    let reset = format!("Use “{generated}”");
+    let edit = |window: &mut Window, text: &str| {
+        window.key_press_modifiers(Modifiers::COMMAND, Key::A);
+        window.key_press(Key::Backspace);
+        control(window, "Name").type_text(text);
+        window.run();
+    };
+    let set = |name: Option<&str>| service(FrontendRequest::SetName(name.map(str::to_owned)));
+    click(&mut window, "Rename…");
+    assert!(control(&window, "Name").is_focused());
+    let name = control(&window, "Name").value();
+    assert_eq!(name.as_deref(), Some(generated.as_str()));
+    assert!(!shows(&window, &reset), "it has this name");
+
+    edit(&mut window, " ");
+    click(&mut window, "Save");
+    assert!(shows(&window, "Enter a name."));
+    assert!(sent(&mut window).is_empty());
+    edit(&mut window, "  Büro \u{202E} PC ");
+    window.key_press(Key::Enter);
+    window.run();
+    assert_eq!(sent(&mut window), [set(Some("Büro PC"))]);
+    assert!(!shows(&window, "Save"));
+
+    let renamed = FrontendEvent::DeviceNames {
+        own: Some("Büro PC".to_owned()),
+        given: Default::default(),
+    };
+    event(&mut window, renamed);
+    assert!(shows(&window, "Büro PC"));
+    // which those who do not know it yet cannot know
+    let note = format!(
+        "Your other devices show this name. One that has not allowed this PC yet shows \
+         “{generated}”."
+    );
+    assert!(shows(&window, &note));
+    click(&mut window, "Rename…");
+    click(&mut window, &reset);
+    click(&mut window, "Save");
+    assert_eq!(sent(&mut window), [set(None)]);
+}
+
+#[test]
+fn a_service_without_names_does_not_offer_to_change_them() {
+    let mut model = ready(Os::Mac);
+    model.connected();
+    for event in snapshot(Os::Mac) {
+        if !matches!(event, FrontendEvent::DeviceNames { .. }) {
+            model.event(event, Instant::now(), &mut vec![]);
+        }
+    }
+    let window = open(model);
+    assert!(shows(&window, &device_names::generated(FP_OWN)));
+    assert!(!shows(&window, "Rename…"));
 }
 
 #[test]
@@ -1037,6 +1143,14 @@ fn window_shots() {
                 .to_owned(),
         ])
         .collect();
+    // one that was renamed, one that was not, and one nobody has connected to
+    let devices = |os| {
+        let mut model = known(os, None, &[(FP_PC, "Studio")]);
+        let new = device("living-room.local", Position::Top, true);
+        let event = FrontendEvent::State(3, new.config, new.state);
+        model.event(event, Instant::now(), &mut vec![]);
+        model
+    };
     let pages = [
         ("devices", Page::Devices),
         ("input", Page::Input),
@@ -1062,19 +1176,75 @@ fn window_shots() {
                 scale: 2.,
                 ..Default::default()
             };
-            shoot(&format!("{system}-{name}-light"), ready(os), page, &light);
-            shoot(&format!("{system}-{name}-dark"), ready(os), page, &dark(1.));
+            shoot(&format!("{system}-{name}-light"), devices(os), page, &light);
+            shoot(
+                &format!("{system}-{name}-dark"),
+                devices(os),
+                page,
+                &dark(1.),
+            );
             let tall = Look {
                 size: [760., 1000.],
                 ..dark(2.)
             };
-            shoot(&format!("{system}-{name}-tall"), ready(os), page, &tall);
+            shoot(&format!("{system}-{name}-tall"), devices(os), page, &tall);
             let narrow = Look {
                 size: [700., 440.],
                 scale: 2.,
                 ..Default::default()
             };
-            shoot(&format!("{system}-{name}-narrow"), ready(os), page, &narrow);
+            shoot(
+                &format!("{system}-{name}-narrow"),
+                devices(os),
+                page,
+                &narrow,
+            );
+        }
+    }
+    for (os, system) in [(Os::Mac, "mac"), (Os::Windows, "windows")] {
+        for (suffix, theme) in [("light", Theme::Light), ("dark", Theme::Dark)] {
+            let sized = |size| Look {
+                theme,
+                scale: 2.,
+                size,
+            };
+            let name = |what: &str| format!("{system}-names-{what}-{suffix}");
+            let page = Page::Devices;
+            let tall = sized([760., 900.]);
+            let waiting = |mut model: Model| {
+                model.app(with_status(os, |s| s.pending = vec![FP_NEW.into()]));
+                model
+            };
+            shoot(&name("page"), devices(os), page, &tall);
+            shoot(&name("approve"), waiting(devices(os)), page, &tall);
+            let own = "The computer under the big table";
+            let wide = "WWWWWWWW WWWWWWWW MMMMMMMM MMMMM";
+            // both call themselves the same
+            let given = [(FP_PC, wide), (FP_LAPTOP, wide)];
+            let long = || known(os, Some(own), &given);
+            shoot(&name("long"), long(), page, &tall);
+            let narrow = sized([700., 440.]);
+            shoot(&name("narrow"), waiting(devices(os)), page, &narrow);
+            let narrow = sized([700., 1000.]);
+            shoot(&name("long-narrow"), waiting(long()), page, &narrow);
+            for (what, own) in [("rename", None), ("rename-back", Some(own))] {
+                let look = sized([760., 540.]);
+                let mut window = open_as(known(os, own, &[(FP_PC, "Studio")]), &look);
+                control(&window, "Rename…").click_accesskit();
+                window.run();
+                save(&mut window, &name(what));
+            }
+            let mut model = long();
+            model.page = Page::Input;
+            let mut window = open_as(model, &sized([760., 540.]));
+            event(
+                &mut window,
+                last_sync(false, &[wide], &[own], Duration::from_secs(60)),
+            );
+            save(&mut window, &name("notice"));
+            control(&window, "Sync settings…").click_accesskit();
+            window.run();
+            save(&mut window, &name("sync"));
         }
     }
     let changed = |os, change: &dyn Fn(&mut perry_tray::control::Status)| {

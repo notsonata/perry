@@ -2,6 +2,7 @@
 
 use std::{collections::BTreeMap, time::Instant};
 
+use device_names::approval_description;
 use lan_mouse_ipc::{
     ClientConfig, ClientState, ClipboardStatus, FrontendEvent, IncomingSettings, ModifierKey,
     Position,
@@ -97,6 +98,10 @@ pub fn snapshot(os: Os) -> Vec<FrontendEvent> {
             ..Default::default()
         }),
         FrontendEvent::PublicKeyFingerprint(FP_OWN.to_owned()),
+        FrontendEvent::DeviceNames {
+            own: None,
+            given: Default::default(),
+        },
         FrontendEvent::AuthorizedUpdated(
             keys.map(|(fp, name)| (fp.to_owned(), name.to_owned()))
                 .into(),
@@ -110,6 +115,33 @@ pub fn ready(os: Os) -> Model {
     model.app(status(os));
     model.connected();
     for event in snapshot(os) {
+        model.event(event, Instant::now(), &mut vec![]);
+    }
+    model
+}
+
+/// The same, some time later: both devices have been connected to, and call themselves
+/// something or nothing.
+pub fn known(os: Os, own: Option<&str>, given: &[(&str, &str)]) -> Model {
+    let mut model = ready(os);
+    let mut events = snapshot(os);
+    if let FrontendEvent::Enumerate(devices) = &mut events[0] {
+        for ((_, _, state), fingerprint) in devices.iter_mut().zip([FP_PC, FP_LAPTOP]) {
+            state.fingerprint = Some(fingerprint.to_owned());
+        }
+    }
+    let approved = [FP_PC, FP_LAPTOP].map(|fp| (fp.to_owned(), approval_description("2026-12-07")));
+    let given = given.iter();
+    events.extend([
+        FrontendEvent::AuthorizedUpdated(approved.into()),
+        FrontendEvent::DeviceNames {
+            own: own.map(str::to_owned),
+            given: given
+                .map(|(fp, name)| ((*fp).to_owned(), (*name).to_owned()))
+                .collect(),
+        },
+    ]);
+    for event in events {
         model.event(event, Instant::now(), &mut vec![]);
     }
     model

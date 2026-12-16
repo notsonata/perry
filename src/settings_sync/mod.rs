@@ -28,6 +28,8 @@
 //! the device is accepted, because it was overtaken on another connection or applied before. Nor
 //! is anything of a run that another one came after.
 //!
+//! The same connections carry the names of the devices, see [`crate::device_names`].
+//!
 //! An allowed device can control this computer anyway, so nobody is asked. The sender must
 //! be allowed at the moment the request arrives, and can change nothing but
 //! `[incoming.default]`.
@@ -37,6 +39,7 @@ mod wire;
 use crate::{
     connect::Connector,
     crypto::{self, AuthorizedKeys},
+    device_names::{DeviceNames, Outcome},
 };
 use lan_mouse_ipc::{ClientConfig, ClientHandle, ClientState, IncomingSettings, SyncResult};
 use local_channel::mpsc::{Receiver, Sender, channel};
@@ -74,6 +77,10 @@ const TICK: Duration = Duration::from_millis(40);
 const REMEMBERED: usize = 16;
 
 pub(crate) enum SyncEvent {
+    /// There is a new connection, see [`SettingsSync::peer_of`].
+    Opened,
+    /// a device calls itself something else now, see [`SettingsSync::names`]
+    Renamed,
     /// a device wants its settings to be used here; to be passed to [`SettingsSync::answer`]
     Received(Received),
     /// the end of [`SettingsSync::send`]
@@ -89,7 +96,6 @@ pub(crate) enum SyncEvent {
 pub(crate) struct Received {
     pub(crate) settings: IncomingSettings,
     pub(crate) fingerprint: String,
-    pub(crate) addr: SocketAddr,
     id: Id,
     conn: ArcConn,
 }
@@ -158,6 +164,8 @@ pub(crate) struct SettingsSync(Rc<Inner>);
 
 struct Inner {
     authorized_keys: AuthorizedKeys,
+    /// exchanged over the same connections
+    names: DeviceNames,
     events: Sender<SyncEvent>,
     conns: RefCell<Vec<Rc<Connection>>>,
     /// see [`Id`]
@@ -186,6 +194,7 @@ impl SettingsSync {
         let (events, events_rx) = channel();
         let inner = Inner {
             authorized_keys,
+            names: Default::default(),
             events,
             conns: Default::default(),
             // every `RandomState` is seeded by the system
@@ -219,10 +228,29 @@ impl SettingsSync {
             heard: Cell::new(now),
         });
         self.0.conns.borrow_mut().push(connection.clone());
+        // the receiver is only gone during shutdown
+        let _ = self.0.events.send(SyncEvent::Opened);
         SettingsConnection {
             sync: self.clone(),
             connection,
         }
+    }
+
+    pub(crate) fn names(&self) -> &DeviceNames {
+        &self.0.names
+    }
+
+    /// The fingerprint of the device this client has turned out to be, and whether this side
+    /// has connected to it. Otherwise the device has connected from the client's address.
+    pub(crate) fn peer_of(
+        &self,
+        client: ClientHandle,
+        clients: &[(ClientHandle, ClientConfig, ClientState)],
+    ) -> Option<(String, bool)> {
+        let (_, config, state) = clients.iter().find(|(h, ..)| *h == client)?;
+        let conns = self.connections_to((client, config, state), clients);
+        let fingerprint = conns.first()?.fingerprint.clone();
+        Some((fingerprint, conns.iter().any(|c| c.is_outgoing())))
     }
 
     /// Have `client` use `settings`, if it is `device`, which is what makes it that, see
@@ -425,12 +453,20 @@ pub(crate) struct SettingsConnection {
 }
 
 impl SettingsConnection {
-    /// Returns whether `datagram` was a message about settings.
+    /// Returns whether `datagram` was a message about settings or names.
     pub(crate) fn received(&self, datagram: &[u8]) -> bool {
         self.connection.heard.set(Instant::now());
         match Message::decode(datagram) {
-            None => return false,
-            Some(Message::Announcement) => self.connection.supported.set(true),
+            None => return self.received_name(datagram),
+            Some(Message::Announcement) => {
+                self.connection.supported.set(true);
+                let Connection {
+                    conn, fingerprint, ..
+                } = &*self.connection;
+                if self.is_allowed() {
+                    send(conn.clone(), self.sync.0.names.announcement(fingerprint));
+                }
+            }
             Some(Message::Answer { id, applied }) => {
                 let mut waiting = self.sync.0.waiting.borrow_mut();
                 let waiting = waiting.get_mut(&id);
@@ -444,16 +480,34 @@ impl SettingsConnection {
         true
     }
 
+    /// Whether the peer is still allowed. The approval may have been removed since the handshake.
+    fn is_allowed(&self) -> bool {
+        crypto::is_authorized(&self.sync.0.authorized_keys, &self.connection.fingerprint)
+    }
+
+    /// Returns whether `datagram` was a message about names.
+    fn received_name(&self, datagram: &[u8]) -> bool {
+        let inner = &*self.sync.0;
+        let fingerprint = &self.connection.fingerprint;
+        let outcome = (inner.names).received(datagram, fingerprint, self.is_allowed());
+        match outcome {
+            Outcome::NotOurs => return false,
+            Outcome::Nothing => {}
+            Outcome::Send(name) => send(self.connection.conn.clone(), name),
+            Outcome::Renamed => {
+                // the receiver is only gone during shutdown
+                let _ = inner.events.send(SyncEvent::Renamed);
+            }
+        }
+        true
+    }
+
     fn requested(&self, id: Id, settings: Result<IncomingSettings, String>) {
         let Connection {
-            conn,
-            fingerprint,
-            addr,
-            ..
+            conn, fingerprint, ..
         } = &*self.connection;
         let inner = &*self.sync.0;
-        // the approval may have been removed since the handshake
-        if !crypto::is_authorized(&inner.authorized_keys, fingerprint) {
+        if !self.is_allowed() {
             log::warn!("refusing settings from {}: not allowed", short(fingerprint));
             return reply(conn.clone(), id, false);
         }
@@ -499,7 +553,6 @@ impl SettingsConnection {
         let _ = inner.events.send(SyncEvent::Received(Received {
             settings,
             fingerprint: fingerprint.clone(),
-            addr: *addr,
             id,
             conn: conn.clone(),
         }));
@@ -522,8 +575,12 @@ impl Drop for SettingsConnection {
 
 /// If it gets lost, the request comes again.
 fn reply(conn: ArcConn, id: Id, applied: bool) {
+    send(conn, wire::answer(id, applied));
+}
+
+fn send(conn: ArcConn, datagram: Vec<u8>) {
     spawn_local(async move {
-        let _ = conn.send(&wire::answer(id, applied)).await;
+        let _ = conn.send(&datagram).await;
     });
 }
 

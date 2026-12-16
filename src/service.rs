@@ -5,11 +5,13 @@ use crate::{
     config::{Config, ConfigClient, Reload},
     connect::{Connector, LanMouseConnection},
     crypto,
+    device_names::link_clients,
     dns::{DnsEvent, DnsResolver},
     emulation::{Emulation, EmulationEvent},
     listen::{LanMouseListener, ListenerCreationError},
-    settings_sync::{Received, SettingsSync, SyncEvent},
+    settings_sync::{Received, SettingsSync, SyncEvent, is_same_device},
 };
+use ::device_names::{self, Names};
 use futures::StreamExt;
 use lan_mouse_ipc::{
     AsyncFrontendListener, ClientConfig, ClientHandle, FrontendEvent, FrontendRequest,
@@ -22,10 +24,10 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     sync::{Arc, RwLock},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use thiserror::Error;
-use tokio::{process::Command, signal, sync::Notify};
+use tokio::{process::Command, signal, sync::Notify, time::Instant};
 
 #[derive(Debug, Error)]
 pub enum ServiceError {
@@ -85,10 +87,18 @@ pub struct Service {
     /// by one, and settings may be received in between
     last_sent: Option<(u64, LastSync)>,
     connector: Connector,
+    /// when to save what was found out about the devices
+    remember_at: Option<Instant>,
 }
 
-/// what the settings window calls it as well
-fn client_name(config: &ClientConfig) -> String {
+/// Found out about several devices at once, it is saved once. Nothing is lost if it is not
+/// saved at all: it would be found out again.
+const REMEMBER: Duration = Duration::from_secs(1);
+/// how long to wait for a config file that the user is editing
+const REMEMBER_AGAIN: Duration = Duration::from_secs(10);
+
+/// what a device is called before it is known which one it is
+fn client_address(config: &ClientConfig) -> String {
     let hostname = config.hostname.clone().filter(|h| !h.is_empty());
     let ip = || config.fix_ips.iter().min().map(ToString::to_string);
     hostname
@@ -124,6 +134,8 @@ impl Service {
             clipboard_sync::system(),
         );
         let (settings_sync, sync_events) = SettingsSync::new(authorized_keys.clone());
+        settings_sync.names().set_own(config.name());
+        settings_sync.names().set_given(config.device_names());
         // listener + connection
         let listener = LanMouseListener::new(
             config.port(),
@@ -179,6 +191,7 @@ impl Service {
             last_sync: None,
             last_sent: None,
             connector,
+            remember_at: None,
         };
         Ok(service)
     }
@@ -212,6 +225,7 @@ impl Service {
                 }
                 Some(event) = self.sync_events.recv() => self.handle_sync_event(event),
                 _ = self.clipboard.status_changed() => self.notify_clipboard(),
+                Some(()) = until(self.remember_at) => self.remember(),
                 reload = self.config.changed() => match reload {
                     Ok(Reload::Changed) => self.handle_config_change(),
                     Ok(Reload::Invalid(message)) => {
@@ -223,6 +237,9 @@ impl Service {
             }
         }
 
+        if self.remember_at.is_some() {
+            self.remember();
+        }
         log::info!("terminating service ...");
         log::debug!("terminating capture ...");
         self.capture.terminate().await;
@@ -296,6 +313,15 @@ impl Service {
                 self.clipboard.set_enabled(enabled);
                 self.save_config();
             }
+            FrontendRequest::SetName(name) => {
+                let name = name.as_deref().and_then(device_names::clean);
+                let generated = device_names::generated(&self.public_key_fingerprint);
+                let name = name.filter(|name| *name != generated);
+                self.config.set_name(name.clone());
+                self.settings_sync.names().set_own(name);
+                self.save_config();
+                self.notify_names();
+            }
             FrontendRequest::SetIncoming(settings) => {
                 match self.config.set_incoming_default(settings) {
                     Ok(()) => {
@@ -335,10 +361,16 @@ impl Service {
 
     fn handle_sync_event(&mut self, event: SyncEvent) {
         match event {
+            SyncEvent::Opened => self.link_clients(),
+            SyncEvent::Renamed => {
+                log::info!("a device has another name now");
+                self.notify_names();
+                self.remember_soon();
+            }
             SyncEvent::Received(received) => {
                 let applied = self.receive_incoming(&received);
                 if applied {
-                    let name = self.name_of(&received);
+                    let name = self.names().of(&received.fingerprint);
                     self.synced(None, name, true);
                 }
                 self.settings_sync.answer(received, applied);
@@ -350,11 +382,8 @@ impl Service {
                 result,
             } => {
                 self.notify_frontend(FrontendEvent::IncomingSynced { id, client, result });
-                self.synced(
-                    Some(id),
-                    client_name(&device),
-                    result == SyncResult::Applied,
-                );
+                let name = self.client_name(client, &device);
+                self.synced(Some(id), name, result == SyncResult::Applied);
             }
         }
     }
@@ -378,20 +407,6 @@ impl Service {
         }
         self.last_sync = Some(sync);
         self.notify_last_sync();
-    }
-
-    /// what the user calls the device: as the client it is, else as it was allowed
-    fn name_of(&self, received: &Received) -> String {
-        let ip = received.addr.ip();
-        let clients = self.client_manager.get_client_states();
-        let mut clients = clients.iter().filter(|(_, _, s)| s.ips.contains(&ip));
-        // no name is better than that of another device at this address
-        let client = clients.next().filter(|_| clients.next().is_none());
-        let keys = self.authorized_keys.read().expect("lock");
-        client
-            .map(|(_, config, _)| client_name(config))
-            .or_else(|| keys.get(&received.fingerprint).cloned())
-            .unwrap_or_else(|| ip.to_string())
     }
 
     /// Like [`FrontendRequest::SetIncoming`], but if the settings cannot be saved, nothing
@@ -418,8 +433,70 @@ impl Service {
         saved
     }
 
+    fn names(&self) -> Names {
+        Names {
+            own_fingerprint: Some(self.public_key_fingerprint.clone()),
+            own: self.config.name(),
+            typed: self.authorized_keys.read().expect("lock").clone(),
+            given: self.settings_sync.names().given(),
+        }
+    }
+
+    /// what the user calls `device`, which had this handle
+    fn client_name(&self, handle: ClientHandle, device: &ClientConfig) -> String {
+        let client = self.client_manager.get_state(handle);
+        let client = client.filter(|(config, _)| is_same_device(config, device));
+        match client.and_then(|(_, state)| state.fingerprint) {
+            Some(fingerprint) => self.names().of(&fingerprint),
+            None => client_address(device),
+        }
+    }
+
+    /// Find out which devices the clients are, by the connections there are.
+    fn link_clients(&mut self) {
+        for handle in link_clients(&self.client_manager, &self.settings_sync) {
+            log::info!("client {handle} is a known device now");
+            self.broadcast_client(handle);
+            self.remember_soon();
+        }
+    }
+
+    fn remember_soon(&mut self) {
+        self.remember_at
+            .get_or_insert_with(|| Instant::now() + REMEMBER);
+    }
+
+    fn remember(&mut self) {
+        self.remember_at = None;
+        self.update_config();
+        match self.config.write_found() {
+            Ok(true) => {}
+            // the user is editing the file
+            Ok(false) => self.remember_at = Some(Instant::now() + REMEMBER_AGAIN),
+            Err(e) => log::warn!("cannot remember the devices: {e}"),
+        }
+    }
+
     /// Returns whether it was saved.
     fn save_config(&mut self) -> bool {
+        self.update_config();
+        let written = self.config.write_back();
+        let saved = written.is_ok();
+        let problem = written.unwrap_or_else(|e| {
+            log::warn!("failed to write config: {e}");
+            Some(format!("The settings could not be saved: {e}"))
+        });
+        if let Some(problem) = problem {
+            self.notify_frontend(FrontendEvent::Error(problem));
+        }
+        if saved {
+            self.remember_at = None;
+        }
+        saved
+    }
+
+    /// what the config does not know yet
+    fn update_config(&mut self) {
         let clients = self.client_manager.clients();
         let clients = clients
             .into_iter()
@@ -431,21 +508,14 @@ impl Service {
                 active: s.active,
                 enter_hook: c.cmd,
                 leave_hook: c.leave_cmd,
+                fingerprint: s.fingerprint,
             })
             .collect();
         self.config.set_clients(clients);
         let authorized_keys = self.authorized_keys.read().expect("lock").clone();
         self.config.set_authorized_keys(authorized_keys);
-        let written = self.config.write_back();
-        let saved = written.is_ok();
-        let problem = written.unwrap_or_else(|e| {
-            log::warn!("failed to write config: {e}");
-            Some(format!("The settings could not be saved: {e}"))
-        });
-        if let Some(problem) = problem {
-            self.notify_frontend(FrontendEvent::Error(problem));
-        }
-        saved
+        let names = self.settings_sync.names().given();
+        self.config.set_device_names(names);
     }
 
     fn handle_config_change(&mut self) {
@@ -471,6 +541,10 @@ impl Service {
             .write()
             .unwrap()
             .clone_from(&authorized_keys);
+        let names = self.settings_sync.names();
+        names.set_own(self.config.name());
+        names.set_given(self.config.device_names());
+        self.link_clients();
         self.sync_frontend();
     }
 
@@ -592,6 +666,7 @@ impl Service {
                 }
                 let ips = ips.unwrap_or_default();
                 self.client_manager.set_dns_ips(handle, ips);
+                self.link_clients();
                 handle
             }
         };
@@ -605,6 +680,13 @@ impl Service {
     }
 
     fn sync_frontend(&mut self) {
+        // first, or the devices would be shown without their names for a moment
+        self.notify_frontend(FrontendEvent::PublicKeyFingerprint(
+            self.public_key_fingerprint.clone(),
+        ));
+        self.notify_names();
+        let keys = self.authorized_keys.read().expect("lock").clone();
+        self.notify_frontend(FrontendEvent::AuthorizedUpdated(keys));
         self.enumerate();
         self.notify_frontend(FrontendEvent::EmulationStatus(self.emulation_status));
         self.notify_frontend(FrontendEvent::CaptureStatus(self.capture_status));
@@ -612,11 +694,6 @@ impl Service {
         self.notify_clipboard();
         self.notify_incoming();
         self.notify_frontend(FrontendEvent::PortChanged(self.port, None));
-        self.notify_frontend(FrontendEvent::PublicKeyFingerprint(
-            self.public_key_fingerprint.clone(),
-        ));
-        let keys = self.authorized_keys.read().expect("lock").clone();
-        self.notify_frontend(FrontendEvent::AuthorizedUpdated(keys));
         self.notify_last_sync();
         if let Some(problem) = self.config.problem() {
             self.notify_frontend(FrontendEvent::Error(problem.to_owned()));
@@ -685,6 +762,14 @@ impl Service {
         self.notify_frontend(FrontendEvent::Controlling(self.controlling.is_some()));
     }
 
+    fn notify_names(&mut self) {
+        let event = FrontendEvent::DeviceNames {
+            own: self.config.name(),
+            given: self.settings_sync.names().given(),
+        };
+        self.notify_frontend(event);
+    }
+
     fn notify_incoming(&mut self) {
         self.notify_frontend(FrontendEvent::Incoming(self.config.incoming_default()));
     }
@@ -713,6 +798,9 @@ impl Service {
 
     fn remove_authorized_key(&mut self, fp: String) {
         self.authorized_keys.write().expect("lock").remove(&fp);
+        // should it ask again, it is a stranger
+        self.settings_sync.names().forget(&fp);
+        self.notify_names();
         let keys = self.authorized_keys.read().expect("lock").clone();
         self.notify_frontend(FrontendEvent::AuthorizedUpdated(keys));
     }
@@ -794,6 +882,7 @@ impl Service {
 
     fn update_fix_ips(&mut self, handle: ClientHandle, fix_ips: Vec<IpAddr>) {
         self.client_manager.set_fix_ips(handle, fix_ips);
+        self.link_clients();
         self.broadcast_client(handle);
     }
 
@@ -865,6 +954,12 @@ impl Service {
             }
         });
     }
+}
+
+/// never, if there is no time
+async fn until(at: Option<Instant>) -> Option<()> {
+    tokio::time::sleep_until(at?).await;
+    Some(())
 }
 
 #[derive(Clone, Copy, Debug)]

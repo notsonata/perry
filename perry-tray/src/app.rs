@@ -19,7 +19,7 @@ use perry_tray::{
     paths,
     permissions::{Permissions, Reaction, reactions},
     settings::Settings,
-    state::{LoginItem, Process, State, UacHelper, approval_description, short_fingerprint},
+    state::{LoginItem, Process, State, UacHelper, approval_description},
     uac_helper::{Command, Outcome},
 };
 use tao::{
@@ -461,7 +461,7 @@ impl App {
     /// returns `true` to quit
     fn window_request(&mut self, message: ToApp) -> bool {
         match &message {
-            ToApp::IgnoreDevice(fp) => log::info!("window: ignore {}", short_fingerprint(fp)),
+            ToApp::IgnoreDevice(fp) => log::info!("window: ignore {}", device_names::short(fp)),
             other => {
                 log::info!("window: {other:?}");
                 self.state.clear_error();
@@ -690,7 +690,7 @@ impl App {
 
     fn decide(&mut self, session: u64, fingerprint: String, decision: Decision) {
         self.asking = false;
-        let short = short_fingerprint(&fingerprint);
+        let short = device_names::short(&fingerprint);
         log::info!("approval of {short}: {decision:?}");
         match decision {
             Decision::Allow if !self.state.can_approve(session, &fingerprint) => {
@@ -772,7 +772,8 @@ impl App {
                     let proxy = self.proxy.clone();
                     let session = self.state.session();
                     let fp = fingerprint.clone();
-                    platform::ask_approval(&fingerprint, move |decision| {
+                    let name = self.state.name_of(&fingerprint);
+                    platform::ask_approval(&name, &fingerprint, move |decision| {
                         let _ = proxy.send_event(UserEvent::Approval {
                             session,
                             fingerprint: fp,
@@ -877,7 +878,10 @@ fn log_event(event: &FrontendEvent) {
         FrontendEvent::Controlling(controlling) => log::info!("controlling: {controlling}"),
         FrontendEvent::PublicKeyFingerprint(_) => log::info!("received this device's fingerprint"),
         FrontendEvent::ConnectionAttempt { fingerprint } => {
-            log::debug!("connection attempt from {}", short_fingerprint(fingerprint))
+            log::debug!(
+                "connection attempt from {}",
+                device_names::short(fingerprint)
+            )
         }
         FrontendEvent::Error(e) => log::warn!("daemon error: {e}"),
         _ => {}

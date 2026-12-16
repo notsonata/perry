@@ -5,6 +5,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use device_names::Names;
 use lan_mouse_ipc::{
     ClientConfig, ClientHandle, ClientState, ClipboardStatus, FrontendEvent, FrontendRequest,
     IncomingSettings, LastSync, Position, SyncResult, SyncTarget,
@@ -46,15 +47,31 @@ pub enum Effect {
 pub struct Remote {
     /// `None` until it has sent the list
     pub devices: Option<BTreeMap<ClientHandle, Device>>,
-    /// (name, fingerprint), in the order shown
-    pub allowed: Option<BTreeSet<(String, String)>>,
-    pub fingerprint: Option<String>,
+    pub names: Names,
+    /// the service has told the names, so it is of a version that can change them
+    pub can_rename: bool,
+    /// the service has told which devices are allowed
+    knows_allowed: bool,
     pub clipboard: Option<ClipboardStatus>,
     pub input: InputSettings,
     /// what became of each [`Model::sync`], `None` until the service has said it
     syncs: BTreeMap<(u64, ClientHandle), Option<SyncResult>>,
     /// the last sync since the service started, whoever asked for it
     pub last_sync: Option<LastSync>,
+}
+
+impl Remote {
+    pub fn name(&self, device: &Device) -> String {
+        let fingerprint = device.state.fingerprint.as_deref();
+        fingerprint.map_or_else(|| device.address().name(), |fp| self.names.of(fp))
+    }
+
+    /// (name, fingerprint), in the order shown
+    pub fn allowed(&self) -> Option<BTreeSet<(String, String)>> {
+        let fingerprints = self.names.typed.keys();
+        let allowed = fingerprints.map(|fp| (self.names.of(fp), fp.clone()));
+        self.knows_allowed.then(|| allowed.collect())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -85,13 +102,6 @@ impl Device {
             hostname: self.config.hostname.clone().filter(|h| !h.is_empty()),
             ips,
         }
-    }
-
-    pub fn name(&self) -> String {
-        let Address { hostname, ips } = self.address();
-        hostname
-            .or_else(|| ips.first().map(ToString::to_string))
-            .unwrap_or_else(|| "Unnamed device".to_owned())
     }
 
     /// What makes it this device and not another one that got the same handle.
@@ -235,10 +245,15 @@ impl Model {
                 remote.devices.get_or_insert_default().remove(&handle);
             }
             FrontendEvent::AuthorizedUpdated(keys) => {
-                let allowed = keys.into_iter().map(|(fp, name)| (name, fp));
-                remote.allowed = Some(allowed.collect());
+                remote.names.typed = keys;
+                remote.knows_allowed = true;
             }
-            FrontendEvent::PublicKeyFingerprint(fp) => remote.fingerprint = Some(fp),
+            FrontendEvent::PublicKeyFingerprint(fp) => remote.names.own_fingerprint = Some(fp),
+            FrontendEvent::DeviceNames { own, given } => {
+                remote.names.own = own;
+                remote.names.given = given;
+                remote.can_rename = true;
+            }
             FrontendEvent::ClipboardStatus(status) => remote.clipboard = Some(status),
             FrontendEvent::Incoming(settings) => remote.input.received(settings, now),
             FrontendEvent::IncomingSynced { id, client, result } => {
@@ -401,11 +416,21 @@ impl Model {
         open.cloned().collect()
     }
 
-    pub fn allow(&mut self, fingerprint: &str, name: &str, out: &mut Vec<Effect>) {
-        let name = match name.trim() {
-            "" => approval_description(SystemTime::now()),
-            name => name.to_owned(),
-        };
+    pub fn name(&self, device: &Device) -> String {
+        let remote = self.remote.as_ref();
+        remote.map_or_else(|| device.address().name(), |r| r.name(device))
+    }
+
+    /// Call this computer so on all devices.
+    pub fn rename(&self, name: &str, out: &mut Vec<Effect>) {
+        let generated = self.remote.as_ref().and_then(|r| r.names.own_generated());
+        let name = (generated.as_deref() != Some(name)).then(|| name.to_owned());
+        out.push(Effect::Service(FrontendRequest::SetName(name)));
+    }
+
+    pub fn allow(&mut self, fingerprint: &str, out: &mut Vec<Effect>) {
+        // it has a name already
+        let name = approval_description(SystemTime::now());
         self.answered.insert(fingerprint.to_owned());
         let request = FrontendRequest::AuthorizeKey(name, fingerprint.to_owned());
         out.push(Effect::Service(request));
@@ -510,11 +535,4 @@ fn address_requests(handle: ClientHandle, old: &Address, new: &Address) -> Vec<E
         out.push(Effect::Service(request));
     }
     out
-}
-
-/// a fingerprint in two lines, which are easier to compare than one
-pub fn two_lines(fingerprint: &str) -> String {
-    let parts: Vec<_> = fingerprint.split(':').collect();
-    let (a, b) = parts.split_at(parts.len().div_ceil(2));
-    [a.join(":"), b.join(":")].join("\n").trim_end().to_owned()
 }

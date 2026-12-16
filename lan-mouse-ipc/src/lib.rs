@@ -185,6 +185,9 @@ pub struct ClientState {
     /// that predates the Hello event. The frontend uses this to
     /// soft-warn on version mismatch.
     pub peer_commit: Option<[u8; 8]>,
+    /// Certificate fingerprint of the device that was last found at the client's address,
+    /// saved with the client. `None` if there never was one.
+    pub fingerprint: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -213,6 +216,13 @@ pub enum FrontendEvent {
     AuthorizedUpdated(HashMap<String, String>),
     /// public key fingerprint of this device
     PublicKeyFingerprint(String),
+    /// what the devices call themselves
+    DeviceNames {
+        /// `None` if the user has not renamed this device
+        own: Option<String>,
+        /// Names of allowed devices, by fingerprint. Those without one are not listed.
+        given: HashMap<String, String>,
+    },
     /// new device connected
     DeviceConnected {
         addr: SocketAddr,
@@ -346,6 +356,8 @@ pub enum FrontendRequest {
     ShareClipboard(bool),
     /// change `[incoming.default]`; values out of range are refused with an `Error`
     SetIncoming(IncomingSettings),
+    /// Call this device so on all devices, or with `None` by its generated name.
+    SetName(Option<String>),
     /// Replace `[incoming.default]` of these clients by `settings`, which are what the user
     /// confirmed. `id` is chosen by the frontend and comes back with each
     /// [`FrontendEvent::IncomingSynced`].

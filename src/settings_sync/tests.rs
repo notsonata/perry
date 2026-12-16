@@ -53,6 +53,7 @@ impl Machine {
                     } => {
                         let _ = results_tx.send((id, client, result));
                     }
+                    SyncEvent::Opened | SyncEvent::Renamed => {}
                 }
             }
         });
@@ -577,6 +578,7 @@ async fn an_older_request_is_refused_within_a_run_and_a_new_run_is_not() {
         let socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let addr = socket.local_addr().unwrap();
         let conn = sync.opened(socket, addr, None, "x".to_owned());
+        assert!(matches!(events.recv().await, Some(SyncEvent::Opened)));
         let mut received = async |datagram: Vec<u8>| {
             assert!(conn.received(&datagram));
             let event = timeout(Duration::from_millis(100), events.recv()).await;

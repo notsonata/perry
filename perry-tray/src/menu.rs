@@ -5,7 +5,7 @@ use lan_mouse_ipc::{ClientHandle, ClipboardStatus, Status};
 
 use crate::{
     control::Page,
-    state::{Connection, Health, Process, State, short_fingerprint},
+    state::{Connection, Health, Process, State},
 };
 
 const MAX_ERROR_CHARS: usize = 90;
@@ -228,7 +228,7 @@ pub fn menu_model(state: &State, settled: bool) -> Vec<Entry> {
     first.extend(remedies(state, &health));
     for fp in state.pending() {
         first.push(item(
-            format!("Approve new device {}…", short_fingerprint(fp)),
+            format!("Approve new device {}…", state.name_of(fp)),
             Action::Approve(fp.clone()),
         ));
     }
@@ -236,7 +236,7 @@ pub fn menu_model(state: &State, settled: bool) -> Vec<Entry> {
     let mut devices: Vec<Entry> = state
         .peers()
         .map(|(handle, peer)| Entry::Check {
-            label: format!("{} ({})", peer.name(), peer.config.pos),
+            label: format!("{} ({})", state.peer_name(peer), peer.config.pos),
             checked: peer.state.active,
             enabled: true,
             action: Action::SetActive(handle, !peer.state.active),
@@ -488,6 +488,35 @@ mod tests {
     }
 
     #[test]
+    fn a_known_device_has_its_name_everywhere() {
+        let mut state = running();
+        let fp = "aa:bb:cc:dd:ee:ff".to_owned();
+        let FrontendEvent::Created(handle, config, mut client) = peer(3, true) else {
+            unreachable!()
+        };
+        client.fingerprint = Some(fp.clone());
+        state.apply(FrontendEvent::Created(handle, config, client));
+        let before = menu_model(&state, true);
+        let generated = format!("{} (right)", device_names::generated(&fp));
+        assert!(labels(&before).contains(&generated.as_str()));
+
+        state.apply(FrontendEvent::DeviceNames {
+            own: None,
+            given: [(fp.clone(), "Studio".to_owned())].into(),
+        });
+        state.apply(FrontendEvent::Controlling(true));
+        let menu = menu_model(&state, true);
+        assert!(labels(&menu).contains(&"Studio (right)"));
+        assert!(labels(&menu).contains(&"Controlling Studio"));
+        // an open menu is not replaced
+        assert_eq!(menu_update(Some(&before), &menu), Update::InPlace);
+        // typed on this computer
+        let keys = [(fp, "Desk".to_owned())].into();
+        state.apply(FrontendEvent::AuthorizedUpdated(keys));
+        assert!(labels(&menu_model(&state, true)).contains(&"Desk (right)"));
+    }
+
+    #[test]
     fn approval_entries() {
         let mut state = running();
         let fp = "aa:bb:cc:dd:ee:ff".to_owned();
@@ -501,7 +530,8 @@ mod tests {
             .into_iter()
             .filter(|l| l.starts_with("Approve"))
             .collect();
-        assert_eq!(approvals, ["Approve new device aa:bb:cc:dd…"]);
+        let name = device_names::generated(&fp);
+        assert_eq!(approvals, [format!("Approve new device {name}…")]);
         assert!(actions(&menu).contains(&Action::Approve(fp.clone())));
 
         state.approve(&fp);

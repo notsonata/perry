@@ -1280,6 +1280,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "device-names"
+version = "0.1.0"
+
+[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3215,6 +3219,7 @@ version = "0.11.0"
 dependencies = [
  "clap",
  "clipboard-sync",
+ "device-names",
  "env_logger",
  "futures",
  "input-capture",
@@ -4363,6 +4368,7 @@ dependencies = [
 name = "perry-tray"
 version = "0.1.0"
 dependencies = [
+ "device-names",
  "eframe",
  "egui-wgpu",
  "egui_kittest",

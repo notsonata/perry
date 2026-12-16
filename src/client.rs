@@ -38,6 +38,7 @@ impl ClientManager {
         let state = ClientState {
             active: config_client.active,
             ips: HashSet::from_iter(config.fix_ips.iter().cloned()),
+            fingerprint: config_client.fingerprint,
             ..Default::default()
         };
         let handle = self.add_client();
@@ -290,6 +291,25 @@ impl ClientManager {
         if let Some((_, s)) = self.clients.borrow_mut().get_mut(handle as usize) {
             s.active_addr = addr;
         }
+    }
+
+    /// Remember which device this client is. Returns whether that is news.
+    pub(crate) fn set_fingerprint(&self, handle: ClientHandle, fingerprint: String) -> bool {
+        match self.clients.borrow_mut().get_mut(handle as usize) {
+            Some((_, s)) if s.fingerprint.as_ref() != Some(&fingerprint) => {
+                s.fingerprint = Some(fingerprint);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// find a client by the device it is
+    pub(crate) fn with_fingerprint(&self, fingerprint: &str) -> Option<ClientHandle> {
+        let clients = self.clients.borrow();
+        let mut clients = clients.iter();
+        let client = clients.find(|(_, (_, s))| s.fingerprint.as_deref() == Some(fingerprint));
+        client.map(|(handle, _)| handle as ClientHandle)
     }
 
     pub(crate) fn set_alive(&self, handle: ClientHandle, alive: bool) {
