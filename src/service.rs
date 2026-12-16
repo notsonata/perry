@@ -80,8 +80,10 @@ pub struct Service {
     /// gives the peers the input settings of this computer, and takes theirs
     settings_sync: SettingsSync,
     sync_events: Receiver<SyncEvent>,
-    /// the last sync, and the number of the request if it was sent
-    last_sync: Option<(Option<u64>, LastSync)>,
+    last_sync: Option<LastSync>,
+    /// the last one that was sent, with the number of the request: its devices answer one
+    /// by one, and settings may be received in between
+    last_sent: Option<(u64, LastSync)>,
     connector: Connector,
 }
 
@@ -175,6 +177,7 @@ impl Service {
             settings_sync,
             sync_events,
             last_sync: None,
+            last_sent: None,
             connector,
         };
         Ok(service)
@@ -359,10 +362,10 @@ impl Service {
     /// Settings were sent to the device with this name by `request`, or came from it.
     fn synced(&mut self, request: Option<u64>, name: String, applied: bool) {
         let at = SystemTime::now().duration_since(UNIX_EPOCH);
-        let (_, sync) = match &mut self.last_sync {
+        let mut sync = match &self.last_sent {
             // one of several devices
-            Some(last) if request.is_some() && last.0 == request => last,
-            last => last.insert((request, LastSync::default())),
+            Some((last, sync)) if request == Some(*last) => sync.clone(),
+            _ => LastSync::default(),
         };
         sync.received = request.is_none();
         sync.at = at.map_or(0, |d| d.as_secs());
@@ -370,6 +373,10 @@ impl Service {
             true => sync.synced.push(name),
             false => sync.failed.push(name),
         }
+        if let Some(request) = request {
+            self.last_sent = Some((request, sync.clone()));
+        }
+        self.last_sync = Some(sync);
         self.notify_last_sync();
     }
 
@@ -377,7 +384,9 @@ impl Service {
     fn name_of(&self, received: &Received) -> String {
         let ip = received.addr.ip();
         let clients = self.client_manager.get_client_states();
-        let client = clients.iter().find(|(_, _, s)| s.ips.contains(&ip));
+        let mut clients = clients.iter().filter(|(_, _, s)| s.ips.contains(&ip));
+        // no name is better than that of another device at this address
+        let client = clients.next().filter(|_| clients.next().is_none());
         let keys = self.authorized_keys.read().expect("lock");
         client
             .map(|(_, config, _)| client_name(config))
@@ -681,7 +690,7 @@ impl Service {
     }
 
     fn notify_last_sync(&mut self) {
-        if let Some((_, sync)) = &self.last_sync {
+        if let Some(sync) = &self.last_sync {
             let event = FrontendEvent::LastSync(sync.clone());
             self.notify_frontend(event);
         }

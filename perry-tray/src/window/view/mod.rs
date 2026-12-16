@@ -172,6 +172,8 @@ impl View {
             ui.label(text);
         });
         for text in sync_notes(sync, self.offset) {
+            // many devices must not push the buttons out of the window
+            let text = shorten(&text, 90);
             ui.add(Label::new(RichText::new(text).small().weak()).wrap());
         }
         ui.add_space(8.);
@@ -380,13 +382,13 @@ fn sync_notes(sync: &LastSync, offset: UtcOffset) -> Vec<String> {
     let at = i64::try_from(sync.at).unwrap_or_default();
     let minutes = (at + offset(at)).rem_euclid(86_400) / 60;
     let time = format!("{:02}:{:02}", minutes / 60, minutes % 60);
-    let direction = if sync.received { "From" } else { "To" };
+    let direction = if sync.received { "from" } else { "to" };
     let names = |names: &[String]| names.join(", ");
     match (&sync.synced[..], &sync.failed[..]) {
-        (synced, []) => vec![format!("{direction} {} at {time}", names(synced))],
-        ([], failed) => vec![format!("{} at {time}", names(failed))],
+        (synced, []) => vec![format!("At {time}, {direction} {}", names(synced))],
+        ([], failed) => vec![format!("At {time}, to {}", names(failed))],
         (synced, failed) => vec![
-            format!("{direction} {} at {time}", names(synced)),
+            format!("At {time}, {direction} {}", names(synced)),
             format!("Not to {}", names(failed)),
         ],
     }

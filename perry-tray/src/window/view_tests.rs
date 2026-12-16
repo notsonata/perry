@@ -668,14 +668,14 @@ fn the_sidebar_tells_about_the_last_sync() {
     let time = at(ago);
     event(&mut window, last_sync(true, &["office-pc"], &[], ago));
     assert!(shows(&window, "Settings synced"));
-    assert!(shows(&window, &format!("From office-pc at {time}")));
+    assert!(shows(&window, &format!("At {time}, from office-pc")));
     let partly = last_sync(false, &["office-pc", "laptop"], &["studio-mac"], ago);
     event(&mut window, partly);
-    assert!(shows(&window, &format!("To office-pc, laptop at {time}")));
+    assert!(shows(&window, &format!("At {time}, to office-pc, laptop")));
     assert!(shows(&window, "Not to studio-mac"));
     event(&mut window, last_sync(false, &[], &["studio-mac"], ago));
     assert!(shows(&window, "Settings not synced") && !shows(&window, "Settings synced"));
-    assert!(shows(&window, &format!("studio-mac at {time}")));
+    assert!(shows(&window, &format!("At {time}, to studio-mac")));
     // "at 10:00" would be misleading the next day
     let long = Duration::from_secs(13 * 3600);
     event(&mut window, last_sync(true, &["office-pc"], &[], long));
