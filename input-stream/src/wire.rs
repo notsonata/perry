@@ -15,16 +15,19 @@ const ANNOUNCEMENT: u8 = 0xF2;
 /// Oldest version of the frame format, which every peer that announces one understands.
 const FIRST_VERSION: u8 = 1;
 /// since this version, totals may contain the time of the scrolling
-pub(crate) const VERSION_WITH_TIMES: u8 = 2;
+pub(crate) const VERSION_WITH_SCROLL_TIME: u8 = 2;
+/// since this version, totals may contain the time of the movement
+pub(crate) const VERSION_WITH_MOTION_TIME: u8 = 3;
 
 /// datagram that tells the peer which frames are understood
-pub const CAPABILITY: [u8; 2] = [ANNOUNCEMENT, VERSION_WITH_TIMES];
+pub const CAPABILITY: [u8; 2] = [ANNOUNCEMENT, VERSION_WITH_MOTION_TIME];
 
 const HEADER_SIZE: usize = 1 + 3 * 4 + 2;
 /// all totals change at once
-const MAX_TOTALS_SIZE: usize = 1 + 4 * 8 + 2 * 4 + 4;
-/// bit of the mask that says that the time of the scrolling follows
+const MAX_TOTALS_SIZE: usize = 1 + 4 * 8 + 2 * 4 + 2 * 4;
+/// bits of the mask that say that the time of the scrolling or of the movement follows
 const SCROLL_TIME: u8 = 1 << 6;
+const MOTION_TIME: u8 = 1 << 7;
 
 const FLAG_TOTALS: u8 = 1;
 const FLAG_CONFIRM: u8 = 2;
@@ -123,6 +126,8 @@ pub(crate) struct Totals {
     wheel: [i32; 2],
     /// when `distance` was last scrolled, in ms of the sender's clock; 0 if unknown
     scroll_time: u32,
+    /// the same for the last movement
+    motion_time: u32,
 }
 
 impl Totals {
@@ -138,9 +143,12 @@ impl Totals {
             }
         };
         match event {
-            Event::Pointer(PointerEvent::Motion { dx, dy, .. }) => {
+            Event::Pointer(PointerEvent::Motion { time, dx, dy }) => {
                 distance(0, dx);
                 distance(1, dy);
+                if self.distance != before {
+                    self.motion_time = time;
+                }
             }
             Event::Pointer(PointerEvent::Axis { time, axis, value }) => {
                 distance(2 + usize::from(axis), value);
@@ -163,7 +171,11 @@ impl Totals {
         let distance = |i: usize| to.distance[i] - self.distance[i];
         let (dx, dy) = (distance(0), distance(1));
         if dx != 0. || dy != 0. {
-            emit(Event::Pointer(PointerEvent::Motion { time: 0, dx, dy }));
+            emit(Event::Pointer(PointerEvent::Motion {
+                time: to.motion_time,
+                dx,
+                dy,
+            }));
         }
         for axis in 0..2u8 {
             let value = distance(2 + usize::from(axis));
@@ -203,14 +215,15 @@ impl Totals {
             out[mask_at] |= SCROLL_TIME;
             out.extend(self.scroll_time.to_be_bytes());
         }
+        if self.motion_time != previous.motion_time {
+            out[mask_at] |= MOTION_TIME;
+            out.extend(self.motion_time.to_be_bytes());
+        }
     }
 
     fn decode(previous: &Totals, data: &mut Reader) -> Result<Self, InvalidFrame> {
         let mut totals = *previous;
         let mask = data.u8()?;
-        if mask >> 7 != 0 {
-            return Err(InvalidFrame::Malformed("unknown totals"));
-        }
         for (i, total) in totals.distance.iter_mut().enumerate() {
             if mask & 1 << i != 0 {
                 *total = f64::from_be_bytes(data.array()?);
@@ -231,6 +244,9 @@ impl Totals {
         }
         if mask & SCROLL_TIME != 0 {
             totals.scroll_time = data.u32()?;
+        }
+        if mask & MOTION_TIME != 0 {
+            totals.motion_time = data.u32()?;
         }
         Ok(totals)
     }

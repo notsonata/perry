@@ -6,8 +6,9 @@
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) const WHEEL_UNITS_PER_POINT: f64 = 120. / 100.;
 
-/// More than the rounding errors of a few additions, and far less than a visible distance.
-const ROUNDING: f64 = 1e-9;
+/// More than the rounding errors of the many small steps of a long drag, and far less than a
+/// visible distance.
+const ROUNDING: f64 = 1e-6;
 
 /// Turns a stream of fractional amounts into whole ones without losing the rest, which matters
 /// for slow scrolling: there every event is worth a unit or less.

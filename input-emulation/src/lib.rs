@@ -2,9 +2,11 @@ use async_trait::async_trait;
 use std::{
     collections::{HashMap, HashSet},
     fmt::Display,
+    time::Instant,
 };
 
-use input_event::{Event, KeyboardEvent};
+use input_event::rhythm::{Rhythm, Summary};
+use input_event::{Event, KeyboardEvent, PointerEvent};
 
 pub use self::error::{EmulationCreationError, EmulationError, InputEmulationError};
 use self::transform::PeerTransform;
@@ -26,10 +28,16 @@ mod touchpad;
 mod transform;
 
 #[cfg(any(windows, test))]
+mod drag;
+
+#[cfg(any(windows, test))]
 mod held_input;
 
 #[cfg(windows)]
 mod windows;
+
+#[cfg(windows)]
+mod windows_drag;
 
 #[cfg(windows)]
 mod windows_touchpad;
@@ -97,6 +105,14 @@ pub struct InputEmulation {
     handles: HashSet<EmulationHandle>,
     /// per peer: settings plus everything currently held down on its behalf
     peers: HashMap<EmulationHandle, PeerTransform>,
+    /// when movement arrived, only kept for the debug log
+    arrivals: HashMap<EmulationHandle, Rhythm>,
+}
+
+fn log_arrivals(handle: EmulationHandle, summary: Option<Summary>) {
+    if let Some(summary) = summary {
+        log::debug!("movement arrived from peer {handle}: {summary}");
+    }
 }
 
 impl InputEmulation {
@@ -120,6 +136,7 @@ impl InputEmulation {
             emulation,
             handles: HashSet::new(),
             peers: HashMap::new(),
+            arrivals: HashMap::new(),
         })
     }
 
@@ -169,6 +186,13 @@ impl InputEmulation {
         let Some(peer) = self.peers.get_mut(&handle) else {
             return Ok(());
         };
+        if matches!(event, Event::Pointer(PointerEvent::Motion { .. }))
+            && log::log_enabled!(log::Level::Debug)
+        {
+            let rhythm = self.arrivals.entry(handle).or_default();
+            let held = peer.has_pressed_buttons();
+            log_arrivals(handle, rhythm.note(Instant::now(), held));
+        }
         // remap, scale and invert, and drop repeated presses and unseen key releases
         if let Some(event) = peer.transform(event) {
             self.emulation.consume(event, handle).await?;
@@ -224,6 +248,9 @@ impl InputEmulation {
     /// Releases every key and mouse button emulated on behalf of the peer
     /// (the keys actually emulated, after remapping) and resets the modifiers.
     pub async fn release_keys(&mut self, handle: EmulationHandle) -> Result<(), EmulationError> {
+        if let Some(mut rhythm) = self.arrivals.remove(&handle) {
+            log_arrivals(handle, rhythm.finish());
+        }
         if let Some(peer) = self.peers.get_mut(&handle) {
             let releases = peer.release_all();
             self.emulate_releases(handle, releases).await?;
@@ -281,7 +308,7 @@ trait Emulation: Send {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use input_event::{BTN_LEFT, PointerEvent, scancode::Linux};
+    use input_event::{BTN_LEFT, scancode::Linux};
     use std::sync::{Arc, Mutex};
 
     const A: u32 = Linux::KeyA as u32;
@@ -317,6 +344,7 @@ mod tests {
             emulation: Box::new(recorder),
             handles: HashSet::new(),
             peers: HashMap::new(),
+            arrivals: HashMap::new(),
         };
         (emulation, log)
     }

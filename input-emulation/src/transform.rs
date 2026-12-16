@@ -266,6 +266,10 @@ impl PeerTransform {
         !self.keys.is_empty()
     }
 
+    pub(crate) fn has_pressed_buttons(&self) -> bool {
+        !self.buttons.is_empty()
+    }
+
     /// Replace the settings. If they differ, the releases for everything held
     /// under the old settings are returned and must be emulated first.
     pub(crate) fn set_settings(&mut self, settings: PeerSettings) -> Vec<Event> {

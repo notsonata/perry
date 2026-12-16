@@ -67,7 +67,8 @@ fn to_input_events(ei_event: EiEvent) -> Events {
         EiEvent::Frame(_) => Events::None, /* FIXME */
         EiEvent::PointerMotion(motion) => {
             let motion_event = PointerEvent::Motion {
-                time: motion.time as u32,
+                // from microseconds, all other times of movement are milliseconds
+                time: (motion.time / 1000) as u32,
                 dx: motion.dx as f64,
                 dy: motion.dy as f64,
             };

@@ -999,7 +999,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn scrolling_arrives_with_its_time_unless_the_peer_is_older() {
+    async fn events_arrive_with_their_times_unless_the_peer_is_older() {
         local(async {
             let (local, mut remote, _) = connected(0).await;
             let scroll = |time| {
@@ -1009,12 +1009,21 @@ pub(crate) mod tests {
                     value: 3.,
                 })
             };
-            // decided when entering: 1 rejects frames with times
-            for (version, received) in [(CAPABILITY[1], 1234), (1, 0)] {
+            let motion = |time| {
+                Event::Pointer(PointerEvent::Motion {
+                    time,
+                    dx: 1.,
+                    dy: 2.,
+                })
+            };
+            // decided when entering: older versions reject frames with times they don't know
+            for (version, scrolled, moved) in [(CAPABILITY[1], 12, 34), (2, 12, 0), (1, 0, 0)] {
                 local.connection.set_stream_version(version).await;
                 local.send(enter()).await.unwrap();
-                local.send(ProtoEvent::Input(scroll(1234))).await.unwrap();
-                assert_eq!(remote.inputs(1).await, [scroll(received)]);
+                local.send(ProtoEvent::Input(motion(34))).await.unwrap();
+                local.send(ProtoEvent::Input(scroll(12))).await.unwrap();
+                let wanted = [motion(moved), scroll(scrolled)];
+                assert_eq!(remote.inputs(2).await, wanted);
                 local.send(ProtoEvent::Leave(0)).await.unwrap();
                 remote.removed().await;
             }

@@ -3,13 +3,14 @@ use std::{
     fmt::Display,
     mem::swap,
     task::{Poll, ready},
+    time::Instant,
 };
 
 use async_trait::async_trait;
 use futures::StreamExt;
 use futures_core::Stream;
 
-use input_event::{Event, KeyboardEvent, PointerEvent, scancode};
+use input_event::{Event, KeyboardEvent, PointerEvent, rhythm, scancode};
 
 pub use error::{CaptureCreationError, CaptureError, InputCaptureError};
 
@@ -133,6 +134,14 @@ pub struct InputCapture {
     id_map: HashMap<CaptureHandle, Position>,
     /// pending events
     pending: VecDeque<(CaptureHandle, CaptureEvent)>,
+    /// when movement was captured, only kept for the debug log
+    rhythm: rhythm::Rhythm,
+}
+
+fn log_rhythm(summary: Option<rhythm::Summary>) {
+    if let Some(summary) = summary {
+        log::debug!("movement captured: {summary}");
+    }
 }
 
 impl InputCapture {
@@ -175,6 +184,7 @@ impl InputCapture {
     pub async fn release(&mut self) -> Result<(), CaptureError> {
         self.pressed_keys.clear();
         self.pressed_buttons.clear();
+        log_rhythm(self.rhythm.finish());
         self.capture.release().await
     }
 
@@ -210,6 +220,7 @@ impl InputCapture {
             capture,
             id_map: Default::default(),
             pending: Default::default(),
+            rhythm: Default::default(),
             position_map: Default::default(),
             pressed_keys: HashSet::new(),
             pressed_buttons: HashSet::new(),
@@ -270,6 +281,15 @@ impl Stream for InputCapture {
                 0 => self.pressed_buttons.remove(&button),
                 _ => self.pressed_buttons.insert(button),
             };
+        }
+
+        if matches!(
+            event,
+            CaptureEvent::Input(Event::Pointer(PointerEvent::Motion { .. }))
+        ) && log::log_enabled!(log::Level::Debug)
+        {
+            let held = !self.pressed_buttons.is_empty();
+            log_rhythm(self.rhythm.note(Instant::now(), held));
         }
 
         let len = self
@@ -430,6 +450,7 @@ mod tests {
             position_map: HashMap::new(),
             id_map: HashMap::new(),
             pending: VecDeque::new(),
+            rhythm: Default::default(),
         };
         capture.create(0, Position::Left).await.unwrap();
         for _ in 0..3 {
@@ -449,6 +470,7 @@ mod tests {
             position_map: HashMap::new(),
             id_map: HashMap::new(),
             pending: VecDeque::new(),
+            rhythm: Default::default(),
         };
         capture.create(0, Position::Left).await.unwrap();
         capture.next().await.unwrap().unwrap();

@@ -216,7 +216,7 @@ fn get_events(
 ) -> Result<(), CaptureError> {
     fn map_pointer_event(ev: &CGEvent) -> PointerEvent {
         PointerEvent::Motion {
-            time: 0,
+            time: time_of(ev),
             dx: ev.get_double_value_field(EventField::MOUSE_EVENT_DELTA_X),
             dy: ev.get_double_value_field(EventField::MOUSE_EVENT_DELTA_Y),
         }
@@ -372,7 +372,7 @@ fn get_events(
                     * ev.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_1);
                 let h = -sign
                     * ev.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_2);
-                let time = scroll_time(ev);
+                let time = time_of(ev);
                 if v != 0 {
                     result.push(CaptureEvent::Input(Event::Pointer(PointerEvent::Axis {
                         time,
@@ -418,9 +418,9 @@ fn get_events(
     Ok(())
 }
 
-/// When the scrolling happened, in ms since the start of this Mac. It may have waited in the
-/// event queue, so this is better than the time now.
-fn scroll_time(ev: &CGEvent) -> u32 {
+/// When the scrolling or movement happened, in ms since the start of this Mac. It may have
+/// waited in the event queue, so this is better than the time now.
+fn time_of(ev: &CGEvent) -> u32 {
     // SAFETY: `ev` is a valid event for the call, the clocks take no pointers.
     unsafe {
         event_time(

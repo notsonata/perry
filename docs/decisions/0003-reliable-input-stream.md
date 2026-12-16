@@ -26,16 +26,43 @@ A pure state machine (new crate, no I/O, no OS code) sits between capture and th
 - **Discrete events** (enter, key, modifiers, button, scroll phase, leave) are numbered. Every frame carries all of them that are not acknowledged yet, oldest first. The receiver applies each exactly once and in order, and acknowledges the next number it expects.
 - **Movement and scrolling** are sent as running totals since the start of the epoch. The receiver applies the difference to what it has applied already, so a lost frame is made up by the next one.
 - **Time of the scrolling** (version 2, 2026-12-16): with the totals goes the time of the last scroll event on the sender's clock, in milliseconds. On macOS it is the event's own timestamp. The receiver needs it to play the scrolling out evenly (decision 3); 0 means unknown.
+- **Time of the movement** (version 3, 2026-12-16): the same for the last movement, for even dragging (decision 2).
 - **Order:** each discrete event carries the totals at its moment, so a click lands where the pointer was.
 - **Resending:** unacknowledged events go out again after 20 ms, then with growing pauses up to 100 ms, and with every frame sent meanwhile. When movement stops, the last totals are repeated until the receiver confirms them.
 - **One frame per wake-up:** events captured together are sent together.
-- **Compatibility:** both sides announce support next to every ping and pong. Without it the old single events are used, so a pair keeps working while one machine is updated. Frames are never sent to a peer that did not announce support: old receivers drop the connection on longer datagrams. The announcement carries the highest version that is understood. Version 1 ignores higher numbers and rejects frames with the time, so the time is only sent to peers that announced version 2, decided once per visit. With an older peer on either side everything works as before, without the time.
+- **Compatibility:** both sides announce support next to every ping and pong. Without it the old single events are used, so a pair keeps working while one machine is updated. Frames are never sent to a peer that did not announce support: old receivers drop the connection on longer datagrams. The announcement carries the highest version that is understood. Every version ignores higher numbers and rejects frames with a time it does not know, so the scroll time is only sent to peers that announced version 2 and the movement time to those that announced version 3, decided once per visit. With an older peer on either side everything works as before, without that time.
 - **Leaving:** the receiver repeats its leave message until the sender confirms it. If a connection with an open epoch is lost or stops confirming, it is closed and both sides release everything at once.
 - **One mode per visit:** streamed and single events are never mixed within a visit.
 
 ## Decision 2: one point is one pixel
 
 Windows multiplies injected relative movement by the PC's pointer speed. The Mac's movement is already accelerated, so Perry divides by that factor and carries fractions. `pointer_speed` under `[incoming]` scales it per sender. With "Enhance pointer precision" on, Windows accelerates a second time; Perry logs a hint once.
+
+### Even dragging
+
+Added on 2026-12-16. Movement arrives as bunched as scrolling. For the bare pointer the user does not mind, but a dragged window or a growing selection visibly jumps. No difference between movement with and without a button was found anywhere on the way, so uneven arrival is the most likely cause, not a proven one. On Windows, movement now goes through the playout of decision 3 while the sender holds a mouse button (`input-emulation/src/drag.rs`):
+
+- **Delay:** 28 ms behind the fastest way instead of the 36 ms of scrolling, because the hand steers by what it sees. That is 22 to 25 ms on average. 24 ms would save 3 ms, but the deviation below rises from 22 to 26% and from 28 to 32%. With 32 ms the average exceeds 25 ms. Catching up, landing and the 8 ms step are those of scrolling.
+- **Without a button** movement is immediate, as before.
+- **Order:** a button, a key press, scrolling, the end of a visit and another sender's drag first move the rest at once. So the press and the drop land exactly where the sender's pointer was, and a click waits for nothing.
+- **Whole units:** the pointer speed and its fractions are applied to the small steps. At a steady pace each step is the average rounded up or down.
+- **Refused steps** (an elevated window, a UAC prompt): the rest of that drag is moved as it arrives, one attempt per event.
+- **Without times** (older sender): what is left is spread over 28 ms with each event.
+
+Simulated like scrolling, 20 runs of 10 s (not yet tried on the PC). The gaps on the left are those that were measured; on the right is the same link with an event every 8 ms:
+
+| | As they arrive | Played out | Without times | As they arrive | Played out | Without times |
+|---|---|---|---|---|---|---|
+| Gaps 50/95/99%, longest | 16/33/64, 97 ms | | | 8/21/46, 74 ms | | |
+| Most in 8 ms, compared to the average | 12.8 x | 2.5 x | 3.5 x | 9.3 x | 2.2 x | 2.8 x |
+| Longest stand-still | 97 ms | 63 ms | 69 ms | 74 ms | 39 ms | 47 ms |
+| Standard deviation per 8 ms | 129% | 28% | 35% | 91% | 22% | 28% |
+| Extra delay on average | 0 | 22 ms | 19 ms | 0 | 25 ms | 22 ms |
+| Distance | exact | exact | exact | exact | exact | exact |
+
+In whole pixels at pointer speed 7, with an event every 8 ms: the largest step drops from 7 to 2 pixels at 100 pixels per second, from 73 to 15 at 1000 and from 291 to 63 at 4000.
+
+With "Detailed logs", both machines log how regularly movement comes, at the end of a visit and at most every 10 s: `movement captured` (sender), `movement arrived` and, on Windows, `movement played out` (injected steps of drags). Only the number of events and the gaps between them are logged, with and without a button; pauses from 250 ms on are not gaps.
 
 ## Decision 3: scroll as a touchpad
 

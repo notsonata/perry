@@ -676,7 +676,7 @@ fn scroll_at(time: u32, axis: u8, value: f64) -> Event {
     Event::Pointer(PointerEvent::Axis { time, axis, value })
 }
 
-/// a sender and a receiver that both know the time of the scrolling, after the first frame
+/// a sender and a receiver that both know the times, after the first frame
 fn connected_with_times(now: Instant) -> (Sender, Receiver) {
     let Some(Message::Capability(version)) = Message::decode(&CAPABILITY) else {
         panic!("not a capability")
@@ -735,6 +735,102 @@ fn the_time_of_the_scrolling_arrives_with_the_distance() {
     assert_eq!(events[events.len() - 3..], wanted);
 }
 
+fn moved_at(time: u32, dx: f64) -> Event {
+    Event::Pointer(PointerEvent::Motion { time, dx, dy: 1. })
+}
+
+#[test]
+fn the_time_of_the_movement_arrives_with_the_distance() {
+    let now = Instant::now();
+    let (mut sender, mut receiver) = connected_with_times(now);
+    // a lost frame, and two events captured together: one movement up to the last time
+    sender.push(moved_at(1000, 2.));
+    sender.frame(now).expect("lost");
+    sender.push(moved_at(1008, 3.));
+    sender.push(moved_at(1016, 4.));
+    let frame = sender.frame(now).unwrap();
+    let wanted = Event::Pointer(PointerEvent::Motion {
+        time: 1016,
+        dx: 9.,
+        dy: 3.,
+    });
+    assert_eq!(inputs(&mut receiver, &frame, now), [wanted]);
+
+    // a click in between keeps the times apart, and scrolling has its own
+    sender.push(moved_at(u32::MAX, 1.));
+    sender.push(button(1));
+    sender.push(moved_at(7, 1.));
+    sender.push(scroll_at(9, 0, 1.));
+    let frame = sender.frame(now).unwrap();
+    let wanted = [
+        moved_at(u32::MAX, 1.),
+        button(1),
+        moved_at(7, 1.),
+        scroll_at(9, 0, 1.),
+    ];
+    assert_eq!(inputs(&mut receiver, &frame, now), wanted);
+    // the repetition moves nothing
+    let later = now + MS * 20;
+    let frame = sender.frame(later).expect("repetition");
+    assert_eq!(inputs(&mut receiver, &frame, later), []);
+}
+
+/// What versions 1 and 2 do with a frame: they reject unknown bits in the masks of the totals.
+fn unknown_bits(frame: &[u8], known: u8) -> bool {
+    let mut at = 15;
+    let totals = |at: &mut usize| {
+        let mask = frame[*at];
+        *at += 1;
+        let sizes = [8, 8, 8, 8, 4, 4, 4, 4];
+        *at += (0..8)
+            .filter(|bit| mask & 1 << bit != 0)
+            .map(|bit| sizes[bit])
+            .sum::<usize>();
+        mask & !known != 0
+    };
+    let mut unknown = false;
+    for _ in 0..frame[13] {
+        let length = usize::from(frame[at + 1]);
+        at += 2;
+        unknown |= totals(&mut at);
+        at += length;
+    }
+    if frame[14] & 1 != 0 {
+        unknown |= totals(&mut at);
+    }
+    assert_eq!(at, frame.len());
+    unknown
+}
+
+#[test]
+fn no_version_gets_a_frame_that_it_rejects() {
+    let now = Instant::now();
+    for (version, known, scroll, motion) in [
+        (1, 0x3F, 0, 0),
+        (2, 0x7F, 5, 0),
+        (3, 0xFF, 5, 6),
+        (4, 0xFF, 5, 6),
+    ] {
+        let mut sender = Sender::begin(1, Position::Left).for_version(version);
+        for event in [scroll_at(5, 0, 1.), moved_at(6, 1.), button(1)] {
+            sender.push(event);
+        }
+        let frame = sender.frame(now).unwrap();
+        assert!(!unknown_bits(&frame, known), "version {version}");
+        let received = Receiver::default().frame(&frame, now).unwrap();
+        let events: Vec<Event> = received
+            .events
+            .into_iter()
+            .filter_map(|event| match event {
+                StreamEvent::Input(event) => Some(event),
+                _ => None,
+            })
+            .collect();
+        let wanted = [moved_at(motion, 1.), scroll_at(scroll, 0, 1.), button(1)];
+        assert_eq!(events, wanted, "version {version}");
+    }
+}
+
 #[test]
 fn the_first_version_never_gets_a_time() {
     let now = Instant::now();
@@ -766,10 +862,10 @@ fn the_first_version_never_gets_a_time() {
 
 #[test]
 fn announcements_of_all_versions_are_understood() {
-    assert_eq!(CAPABILITY, [0xF2, 2]);
+    assert_eq!(CAPABILITY, [0xF2, 3]);
     assert_eq!(Message::decode(&[0xF2, 0]), None);
     assert_eq!(Message::decode(&[0xF2]), None);
-    for version in [1, 2, 3, u8::MAX] {
+    for version in [1, 2, 3, 4, u8::MAX] {
         assert_eq!(
             Message::decode(&[0xF2, version]),
             Some(Message::Capability(version))
@@ -782,7 +878,7 @@ fn frames_with_times_stay_below_the_size_limit() {
     let now = Instant::now();
     let (mut sender, mut receiver) = connected_with_times(now);
     for i in 1..500 {
-        sender.push(motion(1., 1.));
+        sender.push(moved_at(i, 1.));
         sender.push(scroll_at(i, 0, 1.));
         sender.push(scroll_at(i, 1, 1.));
         sender.push(wheel(0, 1));

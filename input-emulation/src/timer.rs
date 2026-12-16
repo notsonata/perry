@@ -28,7 +28,7 @@ impl Timer {
     pub(crate) fn new() -> Self {
         let (requests, pending) = mpsc::channel::<Request>();
         let thread = thread::Builder::new()
-            .name("scroll-timer".into())
+            .name("playout-timer".into())
             .spawn(move || {
                 for Request { at, done } in pending {
                     thread::sleep(at.saturating_duration_since(Instant::now()));
@@ -37,7 +37,7 @@ impl Timer {
                 }
             });
         if let Err(e) = thread {
-            log::warn!("no thread for the scroll timer: {e}");
+            log::warn!("no thread for the playout timer: {e}");
         }
         Self { requests }
     }

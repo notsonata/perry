@@ -28,11 +28,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::{Emulation, EmulationHandle};
+use crate::drag::{Mover, follows_movement};
 use crate::held_input::{Action, Injector, Outcome, RETRY_INTERVAL, retry_pending_releases};
+use crate::playout::Distance;
 use crate::pointer_speed::{Compensator, Reading, Watcher};
 use crate::scroll::{Carry, WHEEL_UNITS_PER_POINT};
 use crate::touch_scroll::follows_scrolling;
 use crate::transform::Modifier;
+use crate::windows_drag::Pointer;
 use crate::windows_touchpad::Touchpad;
 
 const DEFAULT_REPEAT_DELAY: Duration = Duration::from_millis(500);
@@ -78,6 +81,37 @@ impl Wheel {
     }
 }
 
+/// Moves the pointer by the distances of the senders.
+pub(crate) struct Motion {
+    injector: Shared,
+    /// the pointer speed of this PC, read again every second
+    speed: Watcher,
+    /// fractions of movement units, for each handle that moved
+    carry: HashMap<EmulationHandle, Compensator>,
+}
+
+impl Motion {
+    pub(crate) fn forget(&mut self, handle: EmulationHandle) {
+        self.carry.remove(&handle);
+    }
+}
+
+impl Mover for Motion {
+    fn move_by(
+        &mut self,
+        handle: EmulationHandle,
+        now: Instant,
+        [dx, dy]: Distance,
+    ) -> Option<Outcome> {
+        // Windows multiplies injected movement with the pointer speed
+        let factor = self.speed.factor(now);
+        let carry = self.carry.entry(handle).or_default();
+        let (dx, dy) = carry.whole(dx, dy, factor);
+        // refused movement is gone, only releases are tried again
+        (dx != 0 || dy != 0).then(|| lock(&self.injector).submit(handle, Action::Motion { dx, dy }))
+    }
+}
+
 pub(crate) struct WindowsEmulation {
     /// the repeating key's task, and the handle that pressed the key
     repeat_task: Option<(EmulationHandle, AbortHandle)>,
@@ -87,10 +121,8 @@ pub(crate) struct WindowsEmulation {
     injector: Shared,
     /// also used by the touchpad if it fails
     wheel: Wheel,
-    /// the pointer speed of this PC, read again every second
-    pointer: Watcher,
-    /// fractions of movement units, for each handle that moved
-    motion_carry: HashMap<EmulationHandle, Compensator>,
+    /// movement, evenly while a button is held, see `windows_drag`
+    pointer: Pointer,
     /// trackpad scrolling as a precision touchpad, see `windows_touchpad`
     touchpad: Touchpad,
 }
@@ -102,13 +134,17 @@ impl WindowsEmulation {
             injector: Arc::clone(&injector),
             carry: Default::default(),
         };
+        let motion = Motion {
+            injector: Arc::clone(&injector),
+            speed: Watcher::new(read_pointer_setting),
+            carry: HashMap::new(),
+        };
         Ok(Self {
             repeat_task: None,
             retry_task: None,
             injector,
             wheel: wheel.clone(),
-            pointer: Watcher::new(read_pointer_setting),
-            motion_carry: HashMap::new(),
+            pointer: Pointer::new(motion),
             touchpad: Touchpad::new(wheel),
         })
     }
@@ -132,22 +168,17 @@ impl Emulation for WindowsEmulation {
         if follows_scrolling(&event) {
             self.touchpad.flush();
         }
+        if follows_movement(&event) {
+            self.pointer.flush();
+        }
         // `SendInput` refusals (UIPI, secure desktop) are handled in `Injector`: one attempt
         // per event, refused releases are retried, the log is not flooded. They are not
         // reported as errors because nothing the caller could do would help.
         match event {
             Event::Pointer(pointer_event) => match pointer_event {
-                PointerEvent::Motion { time: _, dx, dy } => {
-                    // Windows multiplies injected movement with the pointer speed
-                    let factor = self.pointer.factor(Instant::now());
-                    let (dx, dy) = self
-                        .motion_carry
-                        .entry(handle)
-                        .or_default()
-                        .whole(dx, dy, factor);
-                    if dx != 0 || dy != 0 {
-                        self.submit(handle, Action::Motion { dx, dy });
-                    }
+                PointerEvent::Motion { time, dx, dy } => {
+                    let dragging = lock(&self.injector).holds_button(handle);
+                    self.pointer.motion(handle, time, [dx, dy], dragging);
                 }
                 PointerEvent::Button {
                     time: _,
@@ -218,13 +249,14 @@ impl Emulation for WindowsEmulation {
         }
         self.touchpad.lift_handle(handle);
         self.wheel.carry().remove(&handle);
-        self.motion_carry.remove(&handle);
+        self.pointer.forget(handle);
         lock(&self.injector).release_handle(handle);
         self.ensure_retry_task();
     }
 
     async fn terminate(&mut self) {
         self.touchpad.terminate();
+        self.pointer.terminate();
         self.kill_repeat_task();
         lock(&self.injector).release_all();
         // nothing will be left to retry on
@@ -304,6 +336,7 @@ impl WindowsEmulation {
 impl Drop for WindowsEmulation {
     fn drop(&mut self) {
         self.touchpad.terminate();
+        self.pointer.terminate();
         self.kill_repeat_task();
         self.kill_retry_task();
     }

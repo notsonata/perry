@@ -174,6 +174,14 @@ impl<S: Fn(Action) -> Outcome> Injector<S> {
             .any(|&key| self.down.contains_key(&Held::Key(key)))
     }
 
+    /// Does `handle` hold a mouse button? Not if only its release was refused so far.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(crate) fn holds_button(&self, handle: EmulationHandle) -> bool {
+        self.down.iter().any(|(held, &owner)| {
+            matches!(held, Held::Button(_)) && owner == handle && !self.pending.contains(held)
+        })
+    }
+
     /// is a release the OS refused still waiting to be retried
     pub(crate) fn has_pending(&self) -> bool {
         !self.pending.is_empty()
@@ -326,6 +334,26 @@ mod tests {
         assert!(!inj.any_key_held(&[LEFT]));
         inj.submit(H, key(B, false));
         assert!(!inj.any_key_held(&[A, B]));
+    }
+
+    #[test]
+    fn a_button_is_held_until_its_release_whether_accepted_or_not() {
+        let (os, mut inj) = setup();
+        let left = |down| Action::Button { button: LEFT, down };
+        inj.submit(1, key(A, true));
+        assert!(!inj.holds_button(1), "a key is not a button");
+        inj.submit(1, left(true));
+        assert!(inj.holds_button(1) && !inj.holds_button(2));
+        inj.submit(1, left(false));
+        assert!(!inj.holds_button(1));
+        // the release is refused: the sender has let go all the same
+        inj.submit(1, left(true));
+        os.blocked.set(true);
+        inj.submit(1, left(false));
+        assert!(!inj.holds_button(1));
+        // a press that Windows did not take starts no drag
+        inj.submit(2, left(true));
+        assert!(!inj.holds_button(2));
     }
 
     #[test]

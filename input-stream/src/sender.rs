@@ -1,4 +1,7 @@
-use crate::wire::{Acknowledgement, Discrete, Frame, Record, Totals, VERSION_WITH_TIMES};
+use crate::wire::{
+    Acknowledgement, Discrete, Frame, Record, Totals, VERSION_WITH_MOTION_TIME,
+    VERSION_WITH_SCROLL_TIME,
+};
 use input_event::{Event, PointerEvent};
 use lan_mouse_proto::Position;
 use std::{
@@ -41,8 +44,8 @@ pub struct Sender {
     waiting_since: Option<Instant>,
     left: bool,
     failed: bool,
-    /// the peer understands the time of the scrolling
-    with_times: bool,
+    /// the highest version the peer understands, as far as known
+    version: u8,
 }
 
 impl Sender {
@@ -64,7 +67,7 @@ impl Sender {
             waiting_since: None,
             left: false,
             failed: false,
-            with_times: false,
+            version: 1,
         };
         sender.discrete(Discrete::Enter(position));
         sender
@@ -73,7 +76,7 @@ impl Sender {
     /// The version the peer announced ([`crate::Message::Capability`]). Without it, only what
     /// the first version understands is sent: it rejects frames with anything else.
     pub fn for_version(mut self, version: u8) -> Self {
-        self.with_times = version >= VERSION_WITH_TIMES;
+        self.version = version;
         self
     }
 
@@ -86,10 +89,18 @@ impl Sender {
         if self.left || self.failed {
             return;
         }
-        if let Event::Pointer(PointerEvent::Axis { time, .. }) = &mut event {
-            if !self.with_times {
-                *time = 0;
+        match &mut event {
+            Event::Pointer(PointerEvent::Axis { time, .. })
+                if self.version < VERSION_WITH_SCROLL_TIME =>
+            {
+                *time = 0
             }
+            Event::Pointer(PointerEvent::Motion { time, .. })
+                if self.version < VERSION_WITH_MOTION_TIME =>
+            {
+                *time = 0
+            }
+            _ => {}
         }
         let before = self.totals;
         if !self.totals.add(event) {
