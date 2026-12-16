@@ -31,7 +31,7 @@ Steam's virtual microphone works cleanly only in WASAPI exclusive mode and in th
 
 | Step | Size |
 |---|---|
-| 0. Windows: leaving the screen with a drag no longer leaves it stuck | S |
+| 0. Windows: the pointer stays while a button is held, so no drag is left stuck (done) | S |
 | 1. Link, `perry --files`, "Send files…" and dropping on Perry's window, into Downloads | M |
 | 2. Speakers PC → Mac, with jitter buffer and drift correction | L |
 | 3. Speakers Mac → PC | M |

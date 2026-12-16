@@ -176,7 +176,7 @@ Asked for 2026-12-16: two-word names instead of addresses and codes, the same on
 
 Reported 2026-12-16, on the PC with the Mac's trackpad: movement arrives bunched by the Mac's Wi-Fi. It is to be played out evenly while a button is held, like scrolling (under way). In the other direction, movement was lost and double click and drag did not select words; fixed in `input-emulation/src/pointer_track.rs`, to be tested.
 
-Also: a drag that leaves the PC's screen probably stays stuck there, because its release is swallowed by the capture (`input-capture/src/windows/event_thread.rs`).
+Also fixed, to be tested on the PC: a drag could leave the PC's screen, and what was dragged was never let go there. With a button held the pointer now stays on its machine, as it always did on the Mac.
 
 - **Files**: input-stream/, input-emulation/, input-capture/
 - **Status**: Active
