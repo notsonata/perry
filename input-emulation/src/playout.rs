@@ -247,6 +247,14 @@ impl Playout {
         self.release(way)
     }
 
+    /// Whether `distance` goes back on what is left. Without times from the sender, what is
+    /// left has no steps of its own, and the two would cancel each other out.
+    pub(crate) fn turns_back(&self, distance: Distance) -> bool {
+        [0, 1]
+            .iter()
+            .any(|&i| (self.total[i] - self.released[i]) * distance[i] < 0.)
+    }
+
     /// whether nothing is left to be done
     pub(crate) fn is_idle(&self) -> bool {
         self.points.is_empty()
