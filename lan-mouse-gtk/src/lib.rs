@@ -306,7 +306,8 @@ fn build_ui(app: &Application) {
                     FrontendEvent::Controlling(_) => {}
                     FrontendEvent::ClipboardStatus(_)
                     | FrontendEvent::Incoming(_)
-                    | FrontendEvent::IncomingSynced { .. } => {}
+                    | FrontendEvent::IncomingSynced { .. }
+                    | FrontendEvent::LastSync(_) => {}
                     FrontendEvent::AuthorizedUpdated(keys) => window.set_authorized_keys(keys),
                     FrontendEvent::PublicKeyFingerprint(fp) => window.set_pk_fp(&fp),
                     FrontendEvent::ConnectionAttempt { fingerprint } => {

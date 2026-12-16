@@ -13,7 +13,7 @@ use crate::{
 use futures::StreamExt;
 use lan_mouse_ipc::{
     AsyncFrontendListener, ClientConfig, ClientHandle, FrontendEvent, FrontendRequest,
-    IncomingSettings, IpcError, IpcListenerCreationError, Position, Status,
+    IncomingSettings, IpcError, IpcListenerCreationError, LastSync, Position, Status, SyncResult,
 };
 use local_channel::mpsc::{Receiver, channel};
 use log;
@@ -22,6 +22,7 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     sync::{Arc, RwLock},
+    time::{SystemTime, UNIX_EPOCH},
 };
 use thiserror::Error;
 use tokio::{process::Command, signal, sync::Notify};
@@ -79,7 +80,18 @@ pub struct Service {
     /// gives the peers the input settings of this computer, and takes theirs
     settings_sync: SettingsSync,
     sync_events: Receiver<SyncEvent>,
+    /// the last sync, and the number of the request if it was sent
+    last_sync: Option<(Option<u64>, LastSync)>,
     connector: Connector,
+}
+
+/// what the settings window calls it as well
+fn client_name(config: &ClientConfig) -> String {
+    let hostname = config.hostname.clone().filter(|h| !h.is_empty());
+    let ip = || config.fix_ips.iter().min().map(ToString::to_string);
+    hostname
+        .or_else(ip)
+        .unwrap_or_else(|| "Unnamed device".to_owned())
 }
 
 #[derive(Debug)]
@@ -162,6 +174,7 @@ impl Service {
             clipboard,
             settings_sync,
             sync_events,
+            last_sync: None,
             connector,
         };
         Ok(service)
@@ -321,12 +334,55 @@ impl Service {
         match event {
             SyncEvent::Received(received) => {
                 let applied = self.receive_incoming(&received);
+                if applied {
+                    let name = self.name_of(&received);
+                    self.synced(None, name, true);
+                }
                 self.settings_sync.answer(received, applied);
             }
-            SyncEvent::Sent { id, client, result } => {
+            SyncEvent::Sent {
+                id,
+                client,
+                device,
+                result,
+            } => {
                 self.notify_frontend(FrontendEvent::IncomingSynced { id, client, result });
+                self.synced(
+                    Some(id),
+                    client_name(&device),
+                    result == SyncResult::Applied,
+                );
             }
         }
+    }
+
+    /// Settings were sent to the device with this name by `request`, or came from it.
+    fn synced(&mut self, request: Option<u64>, name: String, applied: bool) {
+        let at = SystemTime::now().duration_since(UNIX_EPOCH);
+        let (_, sync) = match &mut self.last_sync {
+            // one of several devices
+            Some(last) if request.is_some() && last.0 == request => last,
+            last => last.insert((request, LastSync::default())),
+        };
+        sync.received = request.is_none();
+        sync.at = at.map_or(0, |d| d.as_secs());
+        match applied {
+            true => sync.synced.push(name),
+            false => sync.failed.push(name),
+        }
+        self.notify_last_sync();
+    }
+
+    /// what the user calls the device: as the client it is, else as it was allowed
+    fn name_of(&self, received: &Received) -> String {
+        let ip = received.addr.ip();
+        let clients = self.client_manager.get_client_states();
+        let client = clients.iter().find(|(_, _, s)| s.ips.contains(&ip));
+        let keys = self.authorized_keys.read().expect("lock");
+        client
+            .map(|(_, config, _)| client_name(config))
+            .or_else(|| keys.get(&received.fingerprint).cloned())
+            .unwrap_or_else(|| ip.to_string())
     }
 
     /// Like [`FrontendRequest::SetIncoming`], but if the settings cannot be saved, nothing
@@ -552,6 +608,7 @@ impl Service {
         ));
         let keys = self.authorized_keys.read().expect("lock").clone();
         self.notify_frontend(FrontendEvent::AuthorizedUpdated(keys));
+        self.notify_last_sync();
         if let Some(problem) = self.config.problem() {
             self.notify_frontend(FrontendEvent::Error(problem.to_owned()));
         }
@@ -621,6 +678,13 @@ impl Service {
 
     fn notify_incoming(&mut self) {
         self.notify_frontend(FrontendEvent::Incoming(self.config.incoming_default()));
+    }
+
+    fn notify_last_sync(&mut self) {
+        if let Some((_, sync)) = &self.last_sync {
+            let event = FrontendEvent::LastSync(sync.clone());
+            self.notify_frontend(event);
+        }
     }
 
     fn notify_clipboard(&mut self) {

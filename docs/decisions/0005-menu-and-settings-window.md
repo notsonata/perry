@@ -24,6 +24,7 @@
    - The receiver applies a request once, and confirms it after the settings are saved. It refuses devices that are not allowed at that moment, values that are out of range, and a request that is older than one it accepted from the same run of the sender. It does not ask its user: an allowed device can control the computer anyway.
    - The window's request carries the settings it showed and, for each device, the host name, port and fixed addresses it stood for. A handle that belongs to another device by then gets nothing. A connection is the device's if this side opened it for it, or if the peer opened it from an address that no other device has; "too old" is only said of a connection that is known to be alive.
    - A device that is switched off in Perry cannot be chosen. Connecting to it would also start to share the clipboard with it.
+   The last sync (with whom, when, what failed) is shown above the service's state on both sides, also if the window is opened later (`FrontendEvent::LastSync`, kept until the service ends, shown for 12 hours). The dialog closes when all has worked.
 
 ## Consequences
 

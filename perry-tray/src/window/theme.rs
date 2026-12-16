@@ -663,6 +663,14 @@ pub fn dot(ui: &mut Ui, colour: Color32) {
     ui.painter().circle_filled(rect.center(), 4.5, colour);
 }
 
+/// a check mark in the place of a [`dot`]
+pub fn check(ui: &mut Ui, colour: Color32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(9., 16.), Sense::hover());
+    let points = [vec2(-4.2, 0.2), vec2(-1.3, 3.2), vec2(4.2, -3.4)];
+    let points = points.map(|v| rect.center() + v).to_vec();
+    ui.painter().line(points, Stroke::new(1.8, colour));
+}
+
 /// draws a 16x16 icon in lines of this kind
 pub type Icon = fn(&Painter, Rect, Stroke);
 

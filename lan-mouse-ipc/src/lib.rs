@@ -238,6 +238,21 @@ pub enum FrontendEvent {
         client: ClientHandle,
         result: SyncResult,
     },
+    /// the last sync, after it and whenever a frontend asks for everything
+    LastSync(LastSync),
+}
+
+/// The last time input settings were synced with other devices, in either direction.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct LastSync {
+    /// They came from the device. Otherwise they were sent to it.
+    pub received: bool,
+    /// seconds since 1970, UTC
+    pub at: u64,
+    /// names of the devices
+    pub synced: Vec<String>,
+    /// names of those it did not work with
+    pub failed: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

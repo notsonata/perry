@@ -210,6 +210,7 @@ impl State {
             // for the settings window
             FrontendEvent::Incoming(_)
             | FrontendEvent::IncomingSynced { .. }
+            | FrontendEvent::LastSync(_)
             | FrontendEvent::PublicKeyFingerprint(_) => {}
             // the peer keeps retrying, so the same fingerprint arrives repeatedly
             FrontendEvent::ConnectionAttempt { fingerprint } => {

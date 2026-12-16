@@ -48,7 +48,9 @@ impl Machine {
                         count.set(count.get() + u32::from(result.is_ok()));
                         service.answer(received, result.is_ok());
                     }
-                    SyncEvent::Sent { id, client, result } => {
+                    SyncEvent::Sent {
+                        id, client, result, ..
+                    } => {
                         let _ = results_tx.send((id, client, result));
                     }
                 }

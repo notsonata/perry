@@ -80,13 +80,16 @@ pub(crate) enum SyncEvent {
     Sent {
         id: u64,
         client: ClientHandle,
+        /// as the caller gave it
+        device: ClientConfig,
         result: SyncResult,
     },
 }
 
 pub(crate) struct Received {
     pub(crate) settings: IncomingSettings,
-    fingerprint: String,
+    pub(crate) fingerprint: String,
+    pub(crate) addr: SocketAddr,
     id: Id,
     conn: ArcConn,
 }
@@ -247,7 +250,12 @@ impl SettingsSync {
             sync.0.waiting.borrow_mut().remove(&request);
             log::info!("settings for client {client}: {result:?}");
             // the receiver is only gone during shutdown
-            let _ = sync.0.events.send(SyncEvent::Sent { id, client, result });
+            let _ = sync.0.events.send(SyncEvent::Sent {
+                id,
+                client,
+                device,
+                result,
+            });
         });
     }
 
@@ -438,7 +446,10 @@ impl SettingsConnection {
 
     fn requested(&self, id: Id, settings: Result<IncomingSettings, String>) {
         let Connection {
-            conn, fingerprint, ..
+            conn,
+            fingerprint,
+            addr,
+            ..
         } = &*self.connection;
         let inner = &*self.sync.0;
         // the approval may have been removed since the handshake
@@ -488,6 +499,7 @@ impl SettingsConnection {
         let _ = inner.events.send(SyncEvent::Received(Received {
             settings,
             fingerprint: fingerprint.clone(),
+            addr: *addr,
             id,
             conn: conn.clone(),
         }));

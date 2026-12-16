@@ -1,6 +1,6 @@
 //! Clicks through the window without showing one.
 
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{self, Key, Modifiers, Theme, accesskit::Role};
 use egui_kittest::{
@@ -9,7 +9,7 @@ use egui_kittest::{
 };
 use lan_mouse_ipc::{
     ClientConfig, ClientState, ClipboardStatus, FrontendEvent, FrontendRequest, IncomingSettings,
-    ModifierKey, Position, SyncResult, SyncTarget,
+    LastSync, ModifierKey, Position, SyncResult, SyncTarget,
 };
 use perry_tray::{
     control::{LaunchAtLogin, Page, Service, ToApp, Trouble, UacHelper},
@@ -637,13 +637,49 @@ fn settings_are_synced_to_the_only_device_that_is_on() {
     answer(&mut window, id + 1, 1, SyncResult::Refused);
     assert!(shows(&window, "Applying…"));
     answer(&mut window, id, 1, SyncResult::Applied);
-    assert!(shows(&window, "Applied"));
-    // the dialog has taken it
+    // the dialog has taken it, and there is nothing left to do
     assert_eq!(window.state_mut().view.model.take_synced(id, 1), None);
-    assert!(!shows(&window, "Apply") && !shows(&window, "Cancel"));
-    click(&mut window, "Close");
-    assert!(!shows(&window, "Applied"));
+    assert!(!shows(&window, "Applying…") && !shows(&window, "Close"));
     assert!(sent(&mut window).is_empty());
+}
+
+fn last_sync(received: bool, synced: &[&str], failed: &[&str], ago: Duration) -> FrontendEvent {
+    let names = |names: &[&str]| names.iter().map(ToString::to_string).collect();
+    let at = SystemTime::now() - ago;
+    FrontendEvent::LastSync(LastSync {
+        received,
+        at: at.duration_since(UNIX_EPOCH).unwrap().as_secs(),
+        synced: names(synced),
+        failed: names(failed),
+    })
+}
+
+#[test]
+fn the_sidebar_tells_about_the_last_sync() {
+    let mut window = open(ready(Os::Mac));
+    assert!(!shows(&window, "Settings synced"));
+    let at = |ago: Duration| {
+        let at = SystemTime::now() - ago;
+        // the tests are an hour ahead of UTC
+        let minutes = at.duration_since(UNIX_EPOCH).unwrap().as_secs() / 60 + 60;
+        format!("{:02}:{:02}", minutes / 60 % 24, minutes % 60)
+    };
+    let ago = Duration::from_secs(600);
+    let time = at(ago);
+    event(&mut window, last_sync(true, &["office-pc"], &[], ago));
+    assert!(shows(&window, "Settings synced"));
+    assert!(shows(&window, &format!("From office-pc at {time}")));
+    let partly = last_sync(false, &["office-pc", "laptop"], &["studio-mac"], ago);
+    event(&mut window, partly);
+    assert!(shows(&window, &format!("To office-pc, laptop at {time}")));
+    assert!(shows(&window, "Not to studio-mac"));
+    event(&mut window, last_sync(false, &[], &["studio-mac"], ago));
+    assert!(shows(&window, "Settings not synced") && !shows(&window, "Settings synced"));
+    assert!(shows(&window, &format!("studio-mac at {time}")));
+    // "at 10:00" would be misleading the next day
+    let long = Duration::from_secs(13 * 3600);
+    event(&mut window, last_sync(true, &["office-pc"], &[], long));
+    assert!(!shows(&window, "Settings synced"));
 }
 
 #[test]
@@ -711,7 +747,7 @@ fn a_service_that_does_not_answer_is_given_up_on() {
     let (again, clients) = synced(&mut window);
     assert_eq!((clients, again == id), (vec![1], false));
     answer(&mut window, again, 1, SyncResult::Applied);
-    assert!(shows(&window, "Applied"));
+    assert!(!shows(&window, "Close"));
 }
 
 #[test]
@@ -1179,6 +1215,23 @@ fn window_shots() {
             answer(&mut window, id, 1, SyncResult::Applied);
             answer(&mut window, id, 3, SyncResult::NotReachable);
             save(&mut window, &format!("{system}-sync-results-{suffix}"));
+            let minute = Duration::from_secs(60);
+            for (name, synced) in [
+                ("done", last_sync(false, &["office-pc"], &[], minute)),
+                ("received", last_sync(true, &["192.0.2.31"], &[], minute)),
+                (
+                    "partly",
+                    last_sync(false, &["office-pc", "laptop"], &["studio-mac"], minute),
+                ),
+                ("failed", last_sync(false, &[], &["studio-mac"], minute)),
+            ] {
+                let mut model = ready(os);
+                model.page = Page::Input;
+                let mut window = open_as(model, &look);
+                event(&mut window, synced);
+                window.run();
+                save(&mut window, &format!("{system}-notice-{name}-{suffix}"));
+            }
         }
     }
 }

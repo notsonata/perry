@@ -7,7 +7,7 @@ use std::{
 
 use lan_mouse_ipc::{
     ClientConfig, ClientHandle, ClientState, ClipboardStatus, FrontendEvent, FrontendRequest,
-    IncomingSettings, Position, SyncResult, SyncTarget,
+    IncomingSettings, LastSync, Position, SyncResult, SyncTarget,
 };
 use perry_tray::{
     control::{Page, Service, Status, ToApp, ToWindow, Trouble},
@@ -53,6 +53,8 @@ pub struct Remote {
     pub input: InputSettings,
     /// what became of each [`Model::sync`], `None` until the service has said it
     syncs: BTreeMap<(u64, ClientHandle), Option<SyncResult>>,
+    /// the last sync since the service started, whoever asked for it
+    pub last_sync: Option<LastSync>,
 }
 
 #[derive(Clone, Debug)]
@@ -245,6 +247,7 @@ impl Model {
                     *waiting = Some(result);
                 }
             }
+            FrontendEvent::LastSync(sync) => remote.last_sync = Some(sync),
             FrontendEvent::Error(error) => {
                 remote.input.refused();
                 self.notice = Some(error);

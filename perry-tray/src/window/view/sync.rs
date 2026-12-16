@@ -72,8 +72,9 @@ impl SyncDialog {
         Self { devices, wait }
     }
 
-    /// Follow the model. Returns `false` if the dialog has to end, because there is no
-    /// device left or nobody will answer any more.
+    /// Follow the model. Returns `false` if the dialog has to end, because all has worked,
+    /// there is no device left, or nobody will answer any more. The sidebar says what was
+    /// synced.
     pub fn update(&mut self, model: &mut Model) -> bool {
         let mut old = std::mem::take(&mut self.devices);
         for (handle, device) in devices(model) {
@@ -113,7 +114,14 @@ impl SyncDialog {
             }
             choice.checked &= active || choice.is_waiting();
         }
-        !self.devices.is_empty()
+        let applied = |c: &Choice| matches!(c.result, Some(Outcome::Result(SyncResult::Applied)));
+        let mut asked = self
+            .devices
+            .iter()
+            .filter(|c| c.request.is_some())
+            .peekable();
+        let is_done = asked.peek().is_some() && asked.all(applied);
+        !self.devices.is_empty() && !is_done
     }
 
     pub fn apply(&mut self, model: &mut Model, out: &mut Vec<Effect>) {

@@ -8,7 +8,7 @@ mod sync;
 
 use std::{
     collections::HashMap,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use eframe::egui::{
@@ -16,6 +16,7 @@ use eframe::egui::{
     Panel, Popup, Rect, RichText, ScrollArea, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
     ViewportCommand, pos2, vec2,
 };
+use lan_mouse_ipc::LastSync;
 use perry_tray::control::{Page, Service, ToApp, Trouble};
 
 use super::{
@@ -29,10 +30,16 @@ const SIDEBAR: f32 = 196.;
 /// wider than this, the settings are too far from their names
 const CONTENT: f32 = 640.;
 
+/// for how long the last sync is shown, in seconds: its time has no date
+const SYNC_SHOWN: u64 = 12 * 3600;
+
 /// what is shown, and what was entered but not sent
 pub struct View {
     pub model: Model,
     pub log: Log,
+    offset: UtcOffset,
+    /// height of what is at the bottom of the sidebar
+    bottom: f32,
     logs: logs::State,
     dialog: Option<Dialog>,
     dialog_size: Vec2,
@@ -57,6 +64,8 @@ impl View {
         Self {
             model,
             log: Log::new(offset),
+            offset,
+            bottom: 0.,
             logs: logs::State::default(),
             dialog: None,
             dialog_size: Vec2::ZERO,
@@ -111,7 +120,15 @@ impl View {
             .resizable(false)
             .show_separator_line(false)
             .frame(Frame::NONE)
-            .show(ui, |ui| self.service(ui));
+            .show(ui, |ui| {
+                self.last_sync(ui);
+                self.service(ui);
+                let height = ui.min_rect().height();
+                // it is placed by the height it had in the last frame
+                if std::mem::replace(&mut self.bottom, height) != height {
+                    ui.ctx().request_repaint();
+                }
+            });
         ui.spacing_mut().item_spacing.y = 2.;
         let pages: [(Page, theme::Icon, &str); 4] = [
             (Page::Devices, devices_icon, "Devices"),
@@ -126,6 +143,40 @@ impl View {
                 self.model.page = page;
             }
         }
+    }
+
+    /// that settings were synced, on both sides, for those who did not see it happen
+    fn last_sync(&self, ui: &mut Ui) {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        let now = now.map_or(0, |d| d.as_secs());
+        let remote = self.model.ready();
+        let Some(sync) = remote.and_then(|r| r.last_sync.as_ref()) else {
+            return;
+        };
+        if now.saturating_sub(sync.at) > SYNC_SHOWN {
+            return;
+        }
+        let p = palette(ui);
+        ui.spacing_mut().item_spacing.y = 2.;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 7.;
+            ui.add_space(2.);
+            match sync.synced.is_empty() {
+                true => theme::dot(ui, p.bad),
+                false => theme::check(ui, p.good),
+            }
+            let text = match sync.synced.is_empty() {
+                true => "Settings not synced",
+                false => "Settings synced",
+            };
+            ui.label(text);
+        });
+        for text in sync_notes(sync, self.offset) {
+            ui.add(Label::new(RichText::new(text).small().weak()).wrap());
+        }
+        ui.add_space(8.);
+        ui.separator();
+        ui.add_space(4.);
     }
 
     fn service(&mut self, ui: &mut Ui) {
@@ -322,6 +373,23 @@ impl View {
 
 fn title(ui: &mut Ui, text: &str) {
     ui.heading(text);
+}
+
+/// with whom and when, and with whom it did not work
+fn sync_notes(sync: &LastSync, offset: UtcOffset) -> Vec<String> {
+    let at = i64::try_from(sync.at).unwrap_or_default();
+    let minutes = (at + offset(at)).rem_euclid(86_400) / 60;
+    let time = format!("{:02}:{:02}", minutes / 60, minutes % 60);
+    let direction = if sync.received { "From" } else { "To" };
+    let names = |names: &[String]| names.join(", ");
+    match (&sync.synced[..], &sync.failed[..]) {
+        (synced, []) => vec![format!("{direction} {} at {time}", names(synced))],
+        ([], failed) => vec![format!("{} at {time}", names(failed))],
+        (synced, failed) => vec![
+            format!("{direction} {} at {time}", names(synced)),
+            format!("Not to {}", names(failed)),
+        ],
+    }
 }
 
 /// "it cannot do this" as a sentence
