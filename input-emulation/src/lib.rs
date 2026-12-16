@@ -14,6 +14,8 @@ pub use self::transform::{Modifier, PeerSettings};
 mod playout;
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 mod pointer_speed;
+#[cfg(any(target_os = "macos", test))]
+mod pointer_track;
 mod scroll;
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 mod timer;

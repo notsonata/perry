@@ -1,4 +1,5 @@
 use super::{Emulation, EmulationHandle, error::EmulationError};
+use crate::pointer_track::{Buttons, Held, Point, Pointer, Screen, Step};
 use async_trait::async_trait;
 use bitflags::bitflags;
 use core_foundation::{base::TCFType, string::CFString};
@@ -13,14 +14,14 @@ use core_graphics::event::{
     CGEvent, CGEventFlags, CGEventTapLocation, CGEventType, CGKeyCode, CGMouseButton, EventField,
     ScrollEventUnit,
 };
-use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
+use core_graphics::event_source::{CGEventSource, CGEventSourceRef, CGEventSourceStateID};
 use input_event::{
     BTN_BACK, BTN_FORWARD, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, Event, KeyboardEvent, PointerEvent,
     scancode,
 };
 use keycode::{KeyMap, KeyMapping};
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::ffi::c_void;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -30,21 +31,16 @@ use super::error::MacOSEmulationCreationError;
 
 const DEFAULT_REPEAT_DELAY: Duration = Duration::from_millis(500);
 const DEFAULT_REPEAT_INTERVAL: Duration = Duration::from_millis(32);
-const DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(500);
 
 pub(crate) struct MacOSEmulation {
     /// global event source for all events
     event_source: CGEventSource,
     /// task handle for key repeats
     repeat_task: Option<JoinHandle<()>>,
-    /// current state of the mouse buttons (tracked by evdev button code)
-    pressed_buttons: HashSet<u32>,
-    /// button previously pressed (evdev button code)
-    previous_button: Option<u32>,
-    /// timestamp of previous click (button down)
-    previous_button_click: Option<Instant>,
-    /// click state, i.e. number of clicks in quick succession
-    button_click_state: i64,
+    /// where the pointer is, also while posted movement is still on its way
+    pointer: Pointer,
+    /// the mouse buttons that are down (by evdev button code) and the counting of clicks
+    buttons: Buttons,
     /// current modifier state
     modifier_state: Rc<Cell<XMods>>,
     /// notify to cancel key repeats
@@ -60,6 +56,85 @@ fn drag_event_type(button: u32) -> CGEventType {
         BTN_RIGHT => CGEventType::RightMouseDragged,
         // middle, back, forward, and any other button all use OtherMouseDragged
         _ => CGEventType::OtherMouseDragged,
+    }
+}
+
+/// Create an event of the pointer. `held` is the button that is pressed, released or dragged
+/// with: without its number every other button than left and right would be the left one, and
+/// without the clicks a double click and drag would not select by word.
+fn mouse_event(
+    event_source: &CGEventSource,
+    event_type: CGEventType,
+    (x, y): Point,
+    held: Option<Held>,
+) -> Option<CGEvent> {
+    let (mouse_button, extra_button) = match held.map(|held| held.button) {
+        None | Some(BTN_LEFT) => (CGMouseButton::Left, None),
+        Some(BTN_RIGHT) => (CGMouseButton::Right, None),
+        Some(BTN_BACK) => (CGMouseButton::Center, Some(3)),
+        Some(BTN_FORWARD) => (CGMouseButton::Center, Some(4)),
+        Some(_) => (CGMouseButton::Center, None),
+    };
+    let location = CGPoint::new(x, y);
+    let Ok(event) =
+        CGEvent::new_mouse_event(event_source.clone(), event_type, location, mouse_button)
+    else {
+        log::warn!("mouse event creation failed!");
+        return None;
+    };
+    if let Some(number) = extra_button {
+        event.set_integer_value_field(EventField::MOUSE_EVENT_BUTTON_NUMBER, number);
+    }
+    if let Some(Held { clicks, .. }) = held {
+        event.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, clicks);
+    }
+    Some(event)
+}
+
+/// An event for movement, with a button down or without.
+fn motion_event(event_source: &CGEventSource, step: Step, held: Option<Held>) -> Option<CGEvent> {
+    let event_type = held.map_or(CGEventType::MouseMoved, |held| drag_event_type(held.button));
+    let event = mouse_event(event_source, event_type, step.to, held)?;
+    let (dx, dy) = step.delta;
+    event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_X, dx.into());
+    event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_Y, dy.into());
+    Some(event)
+}
+
+/// The displays and the pointer of this Mac.
+struct System<'a>(&'a CGEventSource);
+
+impl Screen for System<'_> {
+    fn pointer(&self) -> Option<Point> {
+        let location = CGEvent::new(self.0.clone()).ok()?.location();
+        Some((location.x, location.y))
+    }
+
+    fn moved(&self, (x, y): Point, dx: f64, dy: f64) -> Point {
+        clamp_to_screen_space(x, y, dx, dy)
+    }
+}
+
+/// Keep this Mac's own keyboard and trackpad alive while it is controlled. A new source permits
+/// no local events for 0.25 s after each event posted with it, nor during a drag. The setting
+/// belongs to this source, so what the capture sets on its own has no effect here.
+///
+/// During a drag the trackpad stays muted, so that a resting hand does not disturb it.
+fn permit_local_events(event_source: &CGEventSource) {
+    const MOUSE: u32 = 1;
+    const KEYBOARD: u32 = 2;
+    const SYSTEM_DEFINED: u32 = 4;
+    const SUPPRESSION_INTERVAL: u32 = 0;
+    const REMOTE_MOUSE_DRAG: u32 = 1;
+    let source: *const CGEventSourceRef = &**event_source;
+    for (state, filter) in [
+        (SUPPRESSION_INTERVAL, MOUSE | KEYBOARD | SYSTEM_DEFINED),
+        (REMOTE_MOUSE_DRAG, KEYBOARD | SYSTEM_DEFINED),
+    ] {
+        // SAFETY: `event_source` is valid for the call, the other two are plain numbers.
+        unsafe {
+            CGEventSourceSetLocalEventsFilterDuringSuppressionState(source.cast(), filter, state)
+        };
     }
 }
 
@@ -87,22 +162,16 @@ impl MacOSEmulation {
 
         let event_source = CGEventSource::new(CGEventSourceStateID::CombinedSessionState)
             .map_err(|_| MacOSEmulationCreationError::EventSourceCreation)?;
+        permit_local_events(&event_source);
         Ok(Self {
             event_source,
-            pressed_buttons: HashSet::new(),
-            previous_button: None,
-            previous_button_click: None,
-            button_click_state: 0,
+            pointer: Pointer::default(),
+            buttons: Buttons::default(),
             repeat_task: None,
             notify_repeat_task: Arc::new(Notify::new()),
             modifier_state: Rc::new(Cell::new(XMods::empty())),
             natural_scroll_key: CFString::new("com.apple.swipescrolldirection"),
         })
-    }
-
-    fn get_mouse_location(&self) -> Option<CGPoint> {
-        let event: CGEvent = CGEvent::new(self.event_source.clone()).ok()?;
-        Some(event.location())
     }
 
     async fn spawn_repeat_task(&mut self, key: u16) {
@@ -184,6 +253,11 @@ fn request_input_control_permission() -> bool {
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
     fn CGPreflightPostEventAccess() -> bool;
+    fn CGEventSourceSetLocalEventsFilterDuringSuppressionState(
+        source: *const c_void,
+        filter: u32,
+        state: u32,
+    );
 }
 
 #[link(name = "ApplicationServices", kind = "framework")]
@@ -385,123 +459,54 @@ impl Emulation for MacOSEmulation {
             Event::Pointer(pointer_event) => {
                 match pointer_event {
                     PointerEvent::Motion { time: _, dx, dy } => {
-                        let mut mouse_location = match self.get_mouse_location() {
-                            Some(l) => l,
-                            None => {
-                                log::warn!("could not get mouse location!");
-                                return Ok(());
-                            }
+                        let screen = System(&self.event_source);
+                        let Some(step) = self.pointer.step(&screen, Instant::now(), dx, dy) else {
+                            log::warn!("could not get mouse location!");
+                            return Ok(());
                         };
-
-                        let (new_mouse_x, new_mouse_y) =
-                            clamp_to_screen_space(mouse_location.x, mouse_location.y, dx, dy);
-
-                        mouse_location.x = new_mouse_x;
-                        mouse_location.y = new_mouse_y;
-
-                        // If any button is held, emit a drag event for it;
-                        // otherwise emit a normal mouse-moved event.
-                        let event_type = self
-                            .pressed_buttons
-                            .iter()
-                            .next()
-                            .map(|&btn| drag_event_type(btn))
-                            .unwrap_or(CGEventType::MouseMoved);
-                        let event = match CGEvent::new_mouse_event(
-                            self.event_source.clone(),
-                            event_type,
-                            mouse_location,
-                            CGMouseButton::Left,
-                        ) {
-                            Ok(e) => e,
-                            Err(_) => {
-                                log::warn!("mouse event creation failed!");
-                                return Ok(());
-                            }
-                        };
-                        event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_X, dx as i64);
-                        event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_Y, dy as i64);
-                        event.post(CGEventTapLocation::HID);
+                        // If any button is held, this is a drag event for it;
+                        // otherwise a normal mouse-moved event.
+                        let held = self.buttons.dragging();
+                        if let Some(event) = motion_event(&self.event_source, step, held) {
+                            event.post(CGEventTapLocation::HID);
+                        }
                     }
                     PointerEvent::Button {
                         time: _,
                         button,
                         state,
                     } => {
-                        // button number for OtherMouse events (3 = back, 4 = forward, etc.)
-                        let cg_button_number: Option<i64> = match button {
-                            BTN_BACK => Some(3),
-                            BTN_FORWARD => Some(4),
-                            _ => None,
-                        };
-                        let (event_type, mouse_button) = match (button, state) {
-                            (BTN_LEFT, 1) => (CGEventType::LeftMouseDown, CGMouseButton::Left),
-                            (BTN_LEFT, 0) => (CGEventType::LeftMouseUp, CGMouseButton::Left),
-                            (BTN_RIGHT, 1) => (CGEventType::RightMouseDown, CGMouseButton::Right),
-                            (BTN_RIGHT, 0) => (CGEventType::RightMouseUp, CGMouseButton::Right),
-                            (BTN_MIDDLE, 1) => (CGEventType::OtherMouseDown, CGMouseButton::Center),
-                            (BTN_MIDDLE, 0) => (CGEventType::OtherMouseUp, CGMouseButton::Center),
-                            (BTN_BACK, 1) | (BTN_FORWARD, 1) => {
-                                (CGEventType::OtherMouseDown, CGMouseButton::Center)
-                            }
-                            (BTN_BACK, 0) | (BTN_FORWARD, 0) => {
-                                (CGEventType::OtherMouseUp, CGMouseButton::Center)
-                            }
+                        let event_type = match (button, state) {
+                            (BTN_LEFT, 1) => CGEventType::LeftMouseDown,
+                            (BTN_LEFT, 0) => CGEventType::LeftMouseUp,
+                            (BTN_RIGHT, 1) => CGEventType::RightMouseDown,
+                            (BTN_RIGHT, 0) => CGEventType::RightMouseUp,
+                            (BTN_MIDDLE | BTN_BACK | BTN_FORWARD, 1) => CGEventType::OtherMouseDown,
+                            (BTN_MIDDLE | BTN_BACK | BTN_FORWARD, 0) => CGEventType::OtherMouseUp,
                             _ => {
                                 log::warn!("invalid button event: {button},{state}");
                                 return Ok(());
                             }
                         };
-                        // store button state using the evdev button code so
-                        // back, forward, and middle are tracked independently
-                        if state == 1 {
-                            self.pressed_buttons.insert(button);
-                        } else {
-                            self.pressed_buttons.remove(&button);
-                        }
-
-                        // update double-click tracking using the evdev button
-                        // code so that back/forward don't alias with middle
-                        if state == 1 {
-                            if self.previous_button == Some(button)
-                                && self
-                                    .previous_button_click
-                                    .is_some_and(|i| i.elapsed() < DOUBLE_CLICK_INTERVAL)
-                            {
-                                self.button_click_state += 1;
-                            } else {
-                                self.button_click_state = 1;
-                            }
-                            self.previous_button = Some(button);
-                            self.previous_button_click = Some(Instant::now());
-                        }
-
-                        log::debug!("click_state: {}", self.button_click_state);
-                        let location = self.get_mouse_location().unwrap();
-                        let event = match CGEvent::new_mouse_event(
-                            self.event_source.clone(),
-                            event_type,
-                            location,
-                            mouse_button,
-                        ) {
-                            Ok(e) => e,
-                            Err(()) => {
-                                log::warn!("mouse event creation failed!");
-                                return Ok(());
-                            }
+                        // Not simply where the system says: it may be behind, and the event
+                        // would pull the pointer (and what is dragged) back there.
+                        let now = Instant::now();
+                        let Some(location) = self.pointer.locate(&System(&self.event_source), now)
+                        else {
+                            log::warn!("could not get mouse location!");
+                            return Ok(());
                         };
-                        event.set_integer_value_field(
-                            EventField::MOUSE_EVENT_CLICK_STATE,
-                            self.button_click_state,
-                        );
-                        // Set the button number for extra buttons (back=3, forward=4)
-                        if let Some(btn_num) = cg_button_number {
-                            event.set_integer_value_field(
-                                EventField::MOUSE_EVENT_BUTTON_NUMBER,
-                                btn_num,
-                            );
+                        // back, forward, and middle are tracked independently
+                        let clicks = match state {
+                            1 => self.buttons.press(button, location, now),
+                            _ => self.buttons.release(button),
+                        };
+                        let held = Some(Held { button, clicks });
+                        if let Some(event) =
+                            mouse_event(&self.event_source, event_type, location, held)
+                        {
+                            event.post(CGEventTapLocation::HID);
                         }
-                        event.post(CGEventTapLocation::HID);
                     }
                     PointerEvent::Axis {
                         time: _,
@@ -570,9 +575,12 @@ impl Emulation for MacOSEmulation {
                     }
                 }
 
-                // reset button click state in case it's not a button event
-                if !matches!(pointer_event, PointerEvent::Button { .. }) {
-                    self.button_click_state = 0;
+                // scrolling ends a series of clicks; moving does if it goes far enough
+                if matches!(
+                    pointer_event,
+                    PointerEvent::Axis { .. } | PointerEvent::AxisDiscrete120 { .. }
+                ) {
+                    self.buttons.end_series();
                 }
             }
             Event::Keyboard(keyboard_event) => match keyboard_event {
@@ -737,5 +745,72 @@ bitflags! {
         const Mod3Mask = (1<<5);
         const Mod4Mask = (1<<6);
         const Mod5Mask = (1<<7);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Events are created here but never posted.
+    use super::*;
+
+    fn source() -> CGEventSource {
+        CGEventSource::new(CGEventSourceStateID::CombinedSessionState).unwrap()
+    }
+
+    fn step() -> Step {
+        Step {
+            to: (100.75, 50.25),
+            delta: (3, -2),
+        }
+    }
+
+    #[test]
+    fn drags_carry_their_button_and_click() {
+        for (button, event_type, number) in [
+            (BTN_LEFT, CGEventType::LeftMouseDragged, 0),
+            (BTN_RIGHT, CGEventType::RightMouseDragged, 1),
+            (BTN_MIDDLE, CGEventType::OtherMouseDragged, 2),
+            (BTN_BACK, CGEventType::OtherMouseDragged, 3),
+            (BTN_FORWARD, CGEventType::OtherMouseDragged, 4),
+        ] {
+            let held = Held { button, clicks: 2 };
+            let event = motion_event(&source(), step(), Some(held)).unwrap();
+            let field = |field| event.get_integer_value_field(field);
+            assert_eq!(event.get_type() as u32, event_type as u32);
+            assert_eq!(field(EventField::MOUSE_EVENT_BUTTON_NUMBER), number);
+            assert_eq!(field(EventField::MOUSE_EVENT_CLICK_STATE), 2);
+            assert_eq!(field(EventField::MOUSE_EVENT_DELTA_X), 3);
+            assert_eq!(field(EventField::MOUSE_EVENT_DELTA_Y), -2);
+            let pressure = event.get_double_value_field(EventField::MOUSE_EVENT_PRESSURE);
+            assert_eq!(pressure, 1.);
+            let at = event.location();
+            assert_eq!((at.x, at.y), (100.75, 50.25));
+        }
+    }
+
+    #[test]
+    fn movement_without_a_button_is_no_drag() {
+        let event = motion_event(&source(), step(), None).unwrap();
+        assert_eq!(event.get_type() as u32, CGEventType::MouseMoved as u32);
+        let clicks = event.get_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE);
+        assert_eq!(clicks, 0);
+    }
+
+    #[test]
+    fn this_macs_own_input_is_permitted_but_not_its_pointer_during_a_drag() {
+        extern "C" {
+            fn CGEventSourceGetLocalEventsFilterDuringSuppressionState(
+                source: *const c_void,
+                state: u32,
+            ) -> u32;
+        }
+        let owned = source();
+        permit_local_events(&owned);
+        let source: *const CGEventSourceRef = &*owned;
+        // SAFETY: the source lives until the end of this test.
+        let filters = [0, 1].map(|state| unsafe {
+            CGEventSourceGetLocalEventsFilterDuringSuppressionState(source.cast(), state)
+        });
+        assert_eq!(filters, [7, 6]);
     }
 }
