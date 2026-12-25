@@ -626,7 +626,7 @@ impl Engine {
             system::Event::CardShown { drag } => self.flow(Input::CardShown { drag }),
             system::Event::Running { drag } => self.flow(Input::Running { drag }),
             system::Event::Ended { drag, dropped } => {
-                log::debug!("the drag has ended, dropped: {dropped}");
+                log::info!("the drag has ended, dropped: {dropped}");
                 self.flow(Input::Ended { drag, dropped });
                 // it would have been refused if that did not count
                 if let Some(incoming) = self.incoming.get_mut(&drag).filter(|_| dropped) {
@@ -973,18 +973,17 @@ impl Engine {
             }
             Event::Over { drag, end } => {
                 self.flow(Input::OfferDone { drag });
-                let Some(outgoing) = self.outgoing.remove(&drag) else {
+                let Some(mut outgoing) = self.outgoing.remove(&drag) else {
                     return;
                 };
                 let name = self.names.of(&outgoing.device);
-                // The end can overtake the message that they were dropped, and nothing fails
-                // there before that.
-                if !outgoing.dropped && end == End::PeerFailed {
+                // The end can overtake the message that they were dropped, and nothing fails or is
+                // done there before that.
+                if !outgoing.dropped && matches!(end, End::PeerFailed | End::Done) {
+                    outgoing.dropped = true;
                     let chosen = outgoing.offer.as_ref().map(|offer| offer.chosen());
                     let chosen = chosen.unwrap_or_default();
                     self.transfers.start(drag, name.clone(), false, chosen);
-                    self.transfers.unsaved(drag, transfers::ended(&end, &name));
-                    return self.tell();
                 }
                 let changed = match end {
                     // before the drop, it is only a drag that was cancelled

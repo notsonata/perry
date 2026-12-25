@@ -294,6 +294,12 @@ impl Flow {
     }
 
     fn arrived(&mut self, drag: Drag, device: String, now: Instant, out: &mut Vec<Output>) {
+        // The hand that brings it back may seem to push it against the same edge just before. The
+        // window for that would lie under the pointer instead of the card.
+        if let Some(Catching { drag, .. }) = self.catching.take() {
+            out.push(Output::LetGo(drag));
+            out.push(Output::Service(FrontendRequest::LeaveDrag { drag }));
+        }
         if let Some(old) = self.target.take() {
             out.push(Output::Cancel {
                 drag: old.drag,
@@ -622,6 +628,25 @@ mod tests {
         assert_eq!(test.late(), [cancel(false)]);
         assert_eq!(test.when(Input::Running { drag: DRAG }), [], "too late");
         assert_eq!(test.end(false), [ended(), Output::Refuse(DRAG)]);
+    }
+
+    #[test]
+    fn a_drag_that_arrives_is_not_caught_at_the_edge_it_came_over() {
+        let mut test = Test::new();
+        let (drag, device) = (7, "mac".to_owned());
+        let at_edge = Input::AtEdge {
+            drag,
+            device: device.clone(),
+            reachable: true,
+        };
+        assert_eq!(test.when(at_edge), [Output::Catch(drag)]);
+        let card = Output::Card { drag: DRAG, device };
+        let left = service(FrontendRequest::LeaveDrag { drag });
+        assert_eq!(test.arrived(), [Output::LetGo(drag), left, card]);
+        // whatever the system still says about it
+        let paths = vec!["/file".into()];
+        assert_eq!(test.when(Input::Caught { drag, paths }), []);
+        assert_eq!(test.when(Input::NotCaught { drag }), []);
     }
 
     #[test]

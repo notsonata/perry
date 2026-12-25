@@ -831,7 +831,14 @@ async fn a_failed_read_does_not_count_once_the_file_is_there() {
     target.arrive(&source).await;
     let entry = target.list().await.unwrap().entries[0].entry;
     target.ended(true).await;
-    let first = target.open(entry).await.unwrap();
+    let mut first = target.open(entry).await.unwrap();
+    // The request for the second read could overtake the one for the first.
+    let begun = tokio::task::spawn_blocking(move || {
+        let count = first(&mut [0; 1000]);
+        (first, count)
+    });
+    let (first, count) = soon(begun).await.unwrap();
+    assert!(count.unwrap() > 0);
     // refused, as it is being read already
     let second = match target.open(entry).await {
         Ok(contents) => read(contents).await.1,
