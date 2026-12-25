@@ -193,7 +193,7 @@ v0.12.0 (69 commits) merged on 2026-12-25; what it brought and where Perry diffe
 - F1 to F12 and the media keys on the Mac from the PC's keyboard.
 
 - **Files**: input-capture/, input-emulation/, lan-mouse-ipc/, src/
-- **Status**: Active (merged, to be tested on both machines)
+- **Status**: Done (the user confirmed on 2026-12-25 that everything works; fullscreen apps were not mentioned)
 
 ### [P1] Device names, and finding a device again
 

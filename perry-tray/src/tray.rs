@@ -141,7 +141,13 @@ impl Tray {
 #[cfg(target_os = "macos")]
 fn image(state: IconState) -> Result<Icon> {
     let size = icon::TEMPLATE_SIZE;
-    Ok(Icon::from_rgba(icon::template_rgba(state), size, size)?)
+    // without the scale it would be resized, and blurred
+    Ok(Icon::from_rgba_with_scale(
+        icon::template_rgba(state),
+        size,
+        size,
+        icon::TEMPLATE_SCALE,
+    )?)
 }
 
 #[cfg(windows)]
