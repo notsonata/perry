@@ -103,7 +103,10 @@ impl OutgoingOffer {
             tally: Arc::default(),
         });
         let first = offer.add(items);
-        lock(&shared.outgoing).insert(id, offer.clone());
+        match lock(&shared.outgoing).entry(id) {
+            hash_map::Entry::Occupied(_) => return Err(Error::SameId),
+            hash_map::Entry::Vacant(vacant) => vacant.insert(offer.clone()),
+        };
         let handle = Self(offer.clone());
         tokio::spawn(async move {
             offer.run(&shared, first).await;
@@ -136,6 +139,16 @@ impl OutgoingOffer {
     /// how much was received, as the receiver confirmed for each file
     pub fn amount(&self) -> Amount {
         self.0.tally.total()
+    }
+
+    /// the items, as the numbers of files and of folders
+    pub fn chosen(&self) -> (u32, u32) {
+        let sources = lock(&self.0.sources);
+        let items = (0..).map_while(|index| sources.get(index).filter(|s| s.item == index));
+        items.fold((0, 0), |(files, folders), item| match item.folder {
+            true => (files, folders + 1),
+            false => (files + 1, folders),
+        })
     }
 
     /// where an entry comes from, for showing [`Progress::current`](crate::Progress)

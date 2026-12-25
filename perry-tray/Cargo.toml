@@ -14,6 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 device-names = { path = "../device-names", version = "0.1.0" }
+input-event = { path = "../input-event", version = "0.4.0" }
 lan-mouse-ipc = { path = "../lan-mouse-ipc", version = "0.3.0" }
 log = "0.4"
 serde = { version = "1.0", features = ["derive"] }
@@ -29,15 +30,24 @@ eframe = { version = "0.35", default-features = false, features = [
     "wgpu_no_default_features",
 ] }
 env_logger = "0.11"
+file-transfer = { path = "../file-transfer", version = "0.1.0" }
+peer-link = { path = "../peer-link", version = "0.1.0" }
 tao = { version = "0.38", default-features = false, features = ["rwh_06"] }
+tokio = { version = "1.32.0", features = ["macros", "rt-multi-thread", "sync", "time"] }
+toml = "0.8"
 tray-icon = { version = "0.28", default-features = false }
 
 [target.'cfg(any(target_os = "macos", windows))'.dev-dependencies]
 egui_kittest = { version = "0.35", default-features = false, features = ["wgpu"] }
+tempfile = "3"
+# writes the certificate files that peer-link reads
+webrtc-dtls = { version = "0.12.0", features = ["pem"] }
 
 # The window draws with Metal or Direct3D 12; eframe without its default features
 # selects neither. The resize fix of egui-wgpu brings Metal along.
 [target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6.2"
+dispatch2 = "0.3.1"
 egui-wgpu = { version = "0.35", default-features = false, features = [
     "macos-window-resize-jitter-fix",
 ] }
@@ -46,7 +56,35 @@ objc2 = "0.6"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "std",
     "NSApplication",
+    "NSBezierPath",
+    "NSBitmapImageRep",
+    "NSColor",
+    "NSDragging",
+    "NSDraggingItem",
+    "NSDraggingSession",
+    "NSEvent",
+    "NSFilePromiseProvider",
+    "NSFont",
+    "NSFontDescriptor",
+    "NSGraphics",
+    "NSGraphicsContext",
+    "NSImage",
+    "NSImageRep",
+    "NSPanel",
+    "NSParagraphStyle",
+    "NSPasteboard",
+    "NSPasteboardItem",
     "NSResponder",
+    "NSRunningApplication",
+    "NSScreen",
+    "NSStringDrawing",
+    "NSText",
+    "NSView",
+    "NSWindow",
+    "NSWorkspace",
+    "block2",
+    "objc2-core-foundation",
+    "objc2-uniform-type-identifiers",
 ] }
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = [
     "std",
@@ -55,16 +93,43 @@ objc2-core-foundation = { version = "0.3.2", default-features = false, features 
     "CFRunLoop",
     "CFString",
 ] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "CGDirectDisplay",
+    "CGEvent",
+    "CGEventSource",
+    "CGEventTypes",
+    "CGRemoteOperation",
+    "objc2",
+] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = [
     "std",
+    "NSArray",
+    "NSAttributedString",
+    "NSData",
+    "NSDictionary",
     "NSError",
+    "NSGeometry",
+    "NSOperation",
+    "NSProcessInfo",
+    "NSProgress",
     "NSString",
+    "NSURL",
+    "NSValue",
+    "block2",
+    "objc2-core-foundation",
 ] }
 objc2-service-management = { version = "0.3.2", default-features = false, features = [
     "std",
     "SMAppService",
     "objc2",
     "objc2-foundation",
+] }
+objc2-uniform-type-identifiers = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "UTCoreTypes",
+    "UTType",
+    "block2",
 ] }
 pollster = "1.0"
 rfd = { version = "0.18", default-features = false }

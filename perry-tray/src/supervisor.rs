@@ -1200,6 +1200,7 @@ mod tests {
     const STOPPED: Settings = Settings {
         stopped: true,
         detailed_logs: false,
+        drag_files: false,
     };
 
     fn assert_quiet(rx: &mpsc::Receiver<Process>) {

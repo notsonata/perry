@@ -379,6 +379,11 @@ impl IncomingOffer {
         self.0.shared.connection.fingerprint()
     }
 
+    /// as chosen by the sender, see [`Session::offer_as`](crate::Session::offer_as)
+    pub fn id(&self) -> u64 {
+        self.0.id
+    }
+
     /// How much it is. The number of items is final, and the rest if it is complete.
     pub fn summary(&self) -> Summary {
         *self.0.summary.borrow()
@@ -457,6 +462,11 @@ impl IncomingOffer {
 
     pub fn cancel(&self) {
         self.0.state.end(End::Cancelled);
+    }
+
+    /// Ends the offer, as the files could not be saved here.
+    pub fn fail(&self) {
+        self.0.state.end(End::Failed);
     }
 
     pub async fn ended(&self) -> End {

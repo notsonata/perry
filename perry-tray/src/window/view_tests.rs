@@ -12,7 +12,9 @@ use lan_mouse_ipc::{
     LastSync, ModifierKey, Position, SyncResult, SyncTarget,
 };
 use perry_tray::{
-    control::{LaunchAtLogin, Page, Service, ToApp, Trouble, UacHelper},
+    control::{
+        Files, LaunchAtLogin, Page, Service, ToApp, Transfer, TransferState, Trouble, UacHelper,
+    },
     permissions::Permissions,
     state::two_lines,
 };
@@ -1037,6 +1039,109 @@ fn general_settings() {
     assert_eq!(sent(&mut window), expected.map(Effect::App));
 }
 
+fn with_files(transfers: Vec<Transfer>, problem: Option<&str>) -> Model {
+    let mut model = ready(Os::Mac);
+    model.app(with_status(Os::Mac, |s| {
+        s.files = Some(Files {
+            enabled: true,
+            problem: problem.map(str::to_owned),
+            transfers,
+        });
+    }));
+    model
+}
+
+fn seconds_ago(ago: u64) -> u64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    now.as_secs() - ago
+}
+
+#[test]
+fn dragging_files_is_switched_on_where_it_is_possible() {
+    let title = "Drag files between devices";
+    let mut window = on_page(Os::Mac, Page::General);
+    click(&mut window, title);
+    assert_eq!(
+        sent(&mut window),
+        [Effect::App(ToApp::SetDragFiles(true))],
+        "and nothing to the service"
+    );
+    assert!(!shows(&on_page(Os::Windows, Page::General), title));
+
+    let mut model = with_files(vec![], Some("It stopped unexpectedly."));
+    model.page = Page::General;
+    let mut window = open(model);
+    assert!(shows(&window, "It stopped unexpectedly."));
+    click(&mut window, title);
+    assert_eq!(sent(&mut window), [Effect::App(ToApp::SetDragFiles(false))]);
+}
+
+#[test]
+fn the_sidebar_tells_about_files_that_are_copied() {
+    let copying = transfer(false, 3, TransferState::Copying { percent: 42 });
+    let mut window = open(with_files(vec![copying], None));
+    assert!(shows(&window, "Copying 3 files"));
+    assert!(shows(&window, "to Jazzy Kite, 42%"));
+    click(&mut window, "Cancel");
+    assert_eq!(sent(&mut window), [Effect::App(ToApp::CancelTransfer(77))]);
+
+    let at = seconds_ago(10);
+    for (state, title, note) in [
+        (
+            TransferState::Copied { at, missing: 0 },
+            "Copied 1 file",
+            "from Jazzy Kite",
+        ),
+        (
+            TransferState::Copied { at, missing: 2 },
+            "Copied 1 file",
+            "from Jazzy Kite. 2 files could not be read and are missing.",
+        ),
+        (
+            TransferState::Failed {
+                at,
+                reason: "the connection to Jazzy Kite was lost".to_owned(),
+            },
+            "Files not copied",
+            "from Jazzy Kite: the connection to Jazzy Kite was lost.",
+        ),
+        (
+            TransferState::Cancelled { at },
+            "Copying cancelled",
+            "1 file from Jazzy Kite",
+        ),
+    ] {
+        let window = open(with_files(vec![transfer(true, 1, state)], None));
+        assert!(shows(&window, title), "{title}");
+        assert!(shows(&window, note), "{note}");
+        assert!(!shows(&window, "Cancel"));
+    }
+    let at = seconds_ago(1000);
+    let old = transfer(true, 1, TransferState::Copied { at, missing: 0 });
+    let window = open(with_files(vec![old], None));
+    assert!(!shows(&window, "Copied 1 file"));
+}
+
+#[test]
+fn many_transfers_leave_room_for_the_service() {
+    let copying = |percent| transfer(true, 1, TransferState::Copying { percent });
+    let at = seconds_ago(1);
+    let done = |missing| transfer(true, 1, TransferState::Copied { at, missing });
+    let all = (0..5).map(copying).chain([done(1), done(0)]).collect();
+    let mut model = with_files(all, None);
+    model.event(
+        last_sync(false, &["Studio"], &[], Duration::from_secs(60)),
+        Instant::now(),
+        &mut vec![],
+    );
+    let window = open(model);
+    assert!(shows(&window, "and 4 more"));
+    assert_eq!(window.query_all_by_label("Copying 1 file").count(), 1);
+    assert!(!shows(&window, "Copied 1 file"));
+    assert!(!shows(&window, "Settings synced"));
+    assert!(shows(&window, "Stop"));
+}
+
 #[test]
 fn the_uac_helper() {
     let mut window = on_page(Os::Windows, Page::General);
@@ -1284,6 +1389,34 @@ fn window_shots() {
             control(&window, "Sync settings…").click_accesskit();
             window.run();
             save(&mut window, &name("sync"));
+        }
+    }
+    for (suffix, theme) in [("light", Theme::Light), ("dark", Theme::Dark)] {
+        let sized = |size| Look {
+            theme,
+            scale: 2.,
+            size,
+        };
+        let at = seconds_ago(5);
+        let copying = transfer(false, 3, TransferState::Copying { percent: 42 });
+        let reason = "there is not enough space: 5.3 GB are needed, 1.2 GB are free".to_owned();
+        let failed = transfer(true, 1, TransferState::Failed { at, reason });
+        let copied = transfer(true, 3, TransferState::Copied { at, missing: 0 });
+        let problem = Some("It stopped unexpectedly.");
+        for (what, transfers, problem, size) in [
+            ("copying", vec![copying.clone()], None, [760., 800.]),
+            ("copied", vec![copied], None, [760., 540.]),
+            ("failed", vec![failed.clone()], problem, [760., 540.]),
+            (
+                "several",
+                vec![failed, copying.clone(), copying.clone(), copying],
+                None,
+                [700., 440.],
+            ),
+        ] {
+            let name = format!("mac-files-{what}-{suffix}");
+            let model = with_files(transfers, problem);
+            shoot(&name, model, Page::General, &sized(size));
         }
     }
     let changed = |os, change: &dyn Fn(&mut perry_tray::control::Status)| {

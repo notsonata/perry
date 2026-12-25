@@ -557,3 +557,23 @@ async fn a_file_that_changes_in_the_middle_is_not_kept() {
     assert!(matches!(saved[0].result, Err(Error::Changed)), "{saved:?}");
     assert!(tree(target.path()).is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_offer_can_have_an_id_that_both_sides_know() {
+    let (_devices, sender, receiver) = sessions().await;
+    let source = temp();
+    fs::write(source.path().join("file"), "x").unwrap();
+    fs::create_dir(source.path().join("folder")).unwrap();
+    fs::write(source.path().join("folder/inside"), "y").unwrap();
+    let paths = vec![source.path().join("file"), source.path().join("folder")];
+    let id = u64::MAX - 1;
+    let offer = || sender.offer_as(id, paths.clone(), OfferOptions::default());
+    let outgoing = offer().await.unwrap();
+    assert_eq!(outgoing.chosen(), (1, 1));
+    let incoming = soon(receiver.next_offer()).await.unwrap();
+    assert_eq!(incoming.id(), id);
+    assert!(matches!(offer().await, Err(Error::SameId)));
+
+    incoming.fail();
+    assert_eq!(soon(outgoing.ended()).await, End::PeerFailed);
+}

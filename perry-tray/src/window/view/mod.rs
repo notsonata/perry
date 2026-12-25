@@ -17,7 +17,7 @@ use eframe::egui::{
     ViewportCommand, pos2, vec2,
 };
 use lan_mouse_ipc::LastSync;
-use perry_tray::control::{Page, Service, ToApp, Trouble};
+use perry_tray::control::{Page, Service, ToApp, Transfer, TransferState, Trouble};
 
 use super::{
     logs::{Log, UtcOffset},
@@ -118,7 +118,10 @@ impl View {
             .show_separator_line(false)
             .frame(Frame::NONE)
             .show(ui, |ui| {
-                self.last_sync(ui);
+                // not both: the window may be small
+                if !self.transfers(ui) {
+                    self.last_sync(ui);
+                }
                 self.service(ui);
                 let height = ui.min_rect().height();
                 // it is placed by the height it had in the last frame
@@ -140,6 +143,58 @@ impl View {
                 self.model.page = page;
             }
         }
+    }
+
+    /// Files that are being copied, on both sides, or else how the last ones ended. Returns
+    /// whether there are any.
+    fn transfers(&mut self, ui: &mut Ui) -> bool {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        let now = now.map_or(0, |d| d.as_secs());
+        let files = self.model.status.as_ref().and_then(|s| s.files.as_ref());
+        let transfers = files.map_or(&[][..], |files| &files.transfers);
+        let running: Vec<_> = transfers.iter().filter(|t| t.is_running()).collect();
+        let Some(transfer) = running.first().copied().or(transfers.last()) else {
+            return false;
+        };
+        let Some(left) = transfer.shown_for(now) else {
+            return false;
+        };
+        if !transfer.is_running() {
+            ui.ctx().request_repaint_after(Duration::from_secs(left));
+        }
+        let p = palette(ui);
+        let (title, note) = transfer_text(transfer);
+        ui.spacing_mut().item_spacing.y = 2.;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 7.;
+            ui.add_space(2.);
+            match transfer.state {
+                TransferState::Copying { .. } => theme::dot(ui, p.accent),
+                TransferState::Copied { missing: 0, .. } => theme::check(ui, p.good),
+                TransferState::Copied { .. } => theme::dot(ui, p.warn),
+                TransferState::Failed { .. } => theme::dot(ui, p.bad),
+                TransferState::Cancelled { .. } => theme::dot(ui, p.off),
+            }
+            ui.label(title);
+        });
+        let small = |text: String| RichText::new(text).small().weak();
+        ui.add(Label::new(small(shorten(&note, 160))).wrap());
+        if transfer.is_running() {
+            ui.add_space(4.);
+            ui.horizontal(|ui| {
+                if theme::button(ui, "Cancel").clicked() {
+                    let cancel = ToApp::CancelTransfer(transfer.id);
+                    self.out.push(Effect::App(cancel));
+                }
+                if running.len() > 1 {
+                    ui.label(small(format!("and {} more", running.len() - 1)));
+                }
+            });
+        }
+        ui.add_space(8.);
+        ui.separator();
+        ui.add_space(4.);
+        true
     }
 
     /// that settings were synced, on both sides, for those who did not see it happen
@@ -367,6 +422,42 @@ impl View {
             self.copied = Some((what, Instant::now()));
         }
         clicked
+    }
+}
+
+/// a headline that fits into the sidebar, and the rest of it
+fn transfer_text(transfer: &Transfer) -> (String, String) {
+    let what = transfer.what();
+    let direction = if transfer.receiving { "from" } else { "to" };
+    let device = &transfer.device;
+    match &transfer.state {
+        TransferState::Copying { percent } => (
+            format!("Copying {what}"),
+            format!("{direction} {device}, {percent}%"),
+        ),
+        TransferState::Copied { missing: 0, .. } => {
+            (format!("Copied {what}"), format!("{direction} {device}"))
+        }
+        TransferState::Copied { missing, .. } => (
+            format!("Copied {what}"),
+            format!(
+                "{direction} {device}. {} could not be read and {} missing.",
+                if *missing == 1 {
+                    "1 file".to_owned()
+                } else {
+                    format!("{missing} files")
+                },
+                if *missing == 1 { "is" } else { "are" },
+            ),
+        ),
+        TransferState::Failed { reason, .. } => (
+            "Files not copied".to_owned(),
+            format!("{direction} {device}: {reason}."),
+        ),
+        TransferState::Cancelled { .. } => (
+            "Copying cancelled".to_owned(),
+            format!("{what} {direction} {device}"),
+        ),
     }
 }
 

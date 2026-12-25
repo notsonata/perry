@@ -8,7 +8,13 @@ mod app;
 #[cfg(any(target_os = "macos", windows))]
 mod autostart;
 #[cfg(any(target_os = "macos", windows))]
+mod child;
+#[cfg(any(target_os = "macos", windows))]
+mod drag;
+#[cfg(any(target_os = "macos", windows))]
 mod files;
+#[cfg(any(target_os = "macos", windows))]
+mod files_host;
 #[cfg(any(target_os = "macos", windows))]
 mod instance;
 #[cfg(any(target_os = "macos", windows))]
@@ -32,11 +38,12 @@ mod windows;
 
 #[cfg(any(target_os = "macos", windows))]
 fn main() {
-    // the settings window, started by the app
-    if std::env::args().nth(1).as_deref() == Some("--window") {
-        return window::run();
+    match std::env::args().nth(1).as_deref() {
+        // both are started by the app
+        Some(window_host::WINDOW_ARG) => window::run(),
+        Some(files_host::FILES_ARG) => drag::run(),
+        _ => app::run(),
     }
-    app::run()
 }
 
 #[cfg(not(any(target_os = "macos", windows)))]

@@ -1,29 +1,17 @@
 //! Runs the settings window (`perry --window`), a process of its own, and talks to it as
-//! described in [`perry_tray::control`]. One window at most.
-//!
-//! The window is never waited for on the calling thread: one thread reads what it says and
-//! another writes to it, and of what it did not read yet only the latest is kept.
+//! described in [`perry_tray::control`]. One window at most. Of what it did not read yet only
+//! the latest is kept.
 
-use std::{
-    io::{self, BufRead, BufReader, Read, Write},
-    path::Path,
-    process::{Child, Command, Stdio},
-    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
-    thread::{self, JoinHandle},
-    time::{Duration, Instant},
-};
+use std::{io, process::Command, sync::Arc, thread::JoinHandle};
 
 use perry_tray::control::{Page, Status, ToApp, ToWindow};
 
-use crate::logging;
-
-/// how long a window gets to end by itself
-const GRACE: Duration = Duration::from_secs(1);
-/// longer than any message
-const LINE_LIMIT: u64 = 64 * 1024;
+use crate::child::{self, Process};
 
 /// the argument that makes `perry` the window
-const WINDOW_ARG: &str = "--window";
+pub const WINDOW_ARG: &str = "--window";
+
+const NAME: &str = "the window";
 
 pub enum Event {
     Message(ToApp),
@@ -45,8 +33,7 @@ pub struct WindowHost {
 
 struct Window {
     id: u64,
-    child: Child,
-    outbox: Arc<Outbox>,
+    process: Process<Pending>,
     /// what it was told last
     status: Status,
 }
@@ -69,11 +56,7 @@ impl WindowHost {
         command: impl FnOnce() -> io::Result<Command>,
     ) -> io::Result<()> {
         // it may have ended without us having heard of it yet
-        if self
-            .window
-            .as_mut()
-            .is_some_and(|w| !matches!(w.child.try_wait(), Ok(None)))
-        {
+        if self.window.as_mut().is_some_and(|w| w.process.has_ended()) {
             self.begin_close();
         }
         if self.window.is_none() {
@@ -86,10 +69,10 @@ impl WindowHost {
             // SAFETY: plain values; at worst the window only flashes in the taskbar
             unsafe {
                 windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(
-                    window.child.id(),
+                    window.process.id(),
                 );
             }
-            window.outbox.put(|pending| pending.show = Some(page));
+            window.process.tell(|pending| pending.show = Some(page));
         }
         Ok(())
     }
@@ -99,8 +82,8 @@ impl WindowHost {
         if let Some(window) = self.window.as_mut().filter(|w| w.status != status) {
             window.status = status.clone();
             window
-                .outbox
-                .put(|pending| pending.status = Some(Box::new(status)));
+                .process
+                .tell(|pending| pending.status = Some(Box::new(status)));
         }
     }
 
@@ -122,26 +105,12 @@ impl WindowHost {
     /// Ask the window to end, by closing its input, and see to it that it does.
     /// Does not wait.
     pub fn begin_close(&mut self) {
-        if let Some(Window { child, outbox, .. }) = self.window.take() {
-            outbox.put(|pending| pending.closed = true);
-            let shared = Arc::new(Mutex::new(Some(child)));
-            let child = shared.clone();
-            let spawned = thread::Builder::new()
-                .name("window-end".into())
-                .spawn(move || lock(&child).take().map_or((), |child| end(child, GRACE)));
-            match spawned {
-                Ok(ending) => self.ending.push(ending),
-                Err(e) => {
-                    log::error!("cannot wait for the window: {e}");
-                    if let Some(child) = lock(&shared).take() {
-                        end(child, Duration::ZERO);
-                    }
-                }
-            }
+        if let Some(window) = self.window.take() {
+            self.ending.extend(window.process.close());
         }
     }
 
-    /// wait until no window is left, which takes [`GRACE`] at most
+    /// wait until no window is left, which takes [`child::GRACE`] at most
     pub fn finish(&mut self) {
         self.begin_close();
         for ending in self.ending.drain(..) {
@@ -149,44 +118,20 @@ impl WindowHost {
         }
     }
 
-    fn start(&mut self, status: Status, mut command: Command) -> io::Result<Window> {
-        command.stdin(Stdio::piped()).stdout(Stdio::piped());
-        let mut child = command.spawn()?;
+    fn start(&mut self, status: Status, command: Command) -> io::Result<Window> {
         self.last_id += 1;
         let id = self.last_id;
-        log::info!("started the window (pid {})", child.id());
-        let outbox = Arc::new(Outbox::default());
-        outbox.put(|pending| pending.status = Some(Box::new(status.clone())));
-
-        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-            unreachable!("both are piped");
+        let first = Pending {
+            status: Some(Box::new(status.clone())),
+            show: None,
         };
-        let writing = outbox.clone();
-        let writer = move || write(stdin, &writing);
         let report = self.report.clone();
-        let reader = move || {
-            read(BufReader::new(stdout), |message| {
-                report(id, Event::Message(message))
-            });
-            report(id, Event::Closed);
-        };
-        let threads = thread::Builder::new()
-            .name("window-writer".into())
-            .spawn(writer)
-            .and_then(|_| {
-                thread::Builder::new()
-                    .name("window-reader".into())
-                    .spawn(reader)
-            });
-        if let Err(e) = threads {
-            outbox.put(|pending| pending.closed = true);
-            end(child, Duration::ZERO);
-            return Err(e);
-        }
+        let process = Process::start(NAME, command, first, move |message| {
+            report(id, message.map_or(Event::Closed, Event::Message));
+        })?;
         Ok(Window {
             id,
-            child,
-            outbox,
+            process,
             status,
         })
     }
@@ -198,142 +143,37 @@ impl Drop for WindowHost {
     }
 }
 
-/// this program as the window; what it prints as errors goes to `app_log`
-pub fn command(app_log: &Path) -> io::Result<Command> {
-    let mut command = Command::new(std::env::current_exe()?);
-    command.arg(WINDOW_ARG);
-    match logging::open(app_log) {
-        Ok(log) => command.stderr(log),
-        Err(e) => {
-            log::error!("cannot open {}: {e}", app_log.display());
-            command.stderr(Stdio::null())
-        }
-    };
-    // own process group: Ctrl+C in a terminal reaches only the app, which ends the window
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut command, 0);
-    #[cfg(windows)]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        std::os::windows::process::CommandExt::creation_flags(&mut command, CREATE_NO_WINDOW);
-    }
-    Ok(command)
-}
-
-/// what the window has yet to be told
+/// what the window has yet to be told; only the latest is kept
 #[derive(Default)]
 struct Pending {
     status: Option<Box<Status>>,
     show: Option<Page>,
-    closed: bool,
 }
 
-#[derive(Default)]
-struct Outbox {
-    pending: Mutex<Pending>,
-    changed: Condvar,
-}
+impl child::Pending for Pending {
+    type Message = ToWindow;
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-impl Outbox {
-    fn put(&self, change: impl FnOnce(&mut Pending)) {
-        change(&mut lock(&self.pending));
-        self.changed.notify_one();
-    }
-
-    /// the next message, a status before anything else; `None` once closed
-    fn next(&self) -> Option<ToWindow> {
-        let mut pending = lock(&self.pending);
-        loop {
-            if pending.closed {
-                return None;
-            }
-            if let Some(status) = pending.status.take() {
-                return Some(ToWindow::Status(status));
-            }
-            if let Some(page) = pending.show.take() {
-                return Some(ToWindow::Show(Some(page)));
-            }
-            pending = self
-                .changed
-                .wait(pending)
-                .unwrap_or_else(PoisonError::into_inner);
-        }
-    }
-}
-
-/// Returning closes the window's input, which ends it.
-fn write(mut stdin: impl Write, outbox: &Outbox) {
-    while let Some(message) = outbox.next() {
-        let mut line = match serde_json::to_vec(&message) {
-            Ok(line) => line,
-            Err(e) => {
-                log::error!("cannot tell the window: {e}");
-                continue;
-            }
-        };
-        line.push(b'\n');
-        // an error means that it has ended, which the reader reports
-        if stdin.write_all(&line).and_then(|()| stdin.flush()).is_err() {
-            return;
-        }
-    }
-}
-
-/// Hand on every message until the window ends. What cannot be read is skipped, and not
-/// quoted in the log, as it may contain anything.
-fn read(mut stdout: impl BufRead, mut report: impl FnMut(ToApp)) {
-    let mut line = Vec::new();
-    // in the rest of a line that is too long
-    let mut skipping = false;
-    loop {
-        line.clear();
-        match (&mut stdout).take(LINE_LIMIT).read_until(b'\n', &mut line) {
-            Ok(0) => return,
-            Ok(_) => {}
-            Err(e) => return log::warn!("cannot read from the window: {e}"),
-        }
-        let complete = line.ends_with(b"\n");
-        let skip = std::mem::replace(&mut skipping, !complete);
-        if skip {
-            continue;
-        }
-        match serde_json::from_slice(&line) {
-            Ok(message) => report(message),
-            Err(_) => log::warn!("skipping an unreadable line of the window"),
-        }
-    }
-}
-
-/// wait for the end of the window, and kill it after `grace`
-fn end(mut child: Child, grace: Duration) {
-    let deadline = Instant::now() + grace;
-    while Instant::now() < deadline {
-        match child.try_wait() {
-            Ok(Some(status)) => return log::info!("the window has ended: {status}"),
-            Ok(None) => thread::sleep(Duration::from_millis(20)),
-            Err(e) => {
-                log::error!("cannot wait for the window: {e}");
-                break;
-            }
-        }
-    }
-    log::warn!("the window does not end, killing it");
-    if let Err(e) = child.kill().and_then(|()| child.wait()) {
-        log::error!("cannot kill the window: {e}");
+    /// a status before anything else
+    fn next(&mut self) -> Option<ToWindow> {
+        let status = self.status.take().map(ToWindow::Status);
+        status.or_else(|| self.show.take().map(|page| ToWindow::Show(Some(page))))
     }
 }
 
 #[cfg(all(test, unix))]
 mod tests {
-    use std::{fs, path::PathBuf, sync::mpsc};
+    use std::{
+        fs,
+        path::{Path, PathBuf},
+        sync::mpsc,
+        thread,
+        time::{Duration, Instant},
+    };
 
     use perry_tray::control::Service;
 
     use super::*;
+    use crate::child::{GRACE, LINE_LIMIT, read};
 
     const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -347,6 +187,7 @@ mod tests {
             permissions: None,
             pending: vec![],
             error: None,
+            files: None,
             service_log: "service".into(),
             app_log: "app".into(),
         }
@@ -449,10 +290,10 @@ mod tests {
         let input = format!(
             "\"StopService\"\nnot json\n\"NoSuchMessage\"\n\n{long}\n{{\"SetDetailedLogs\":true}}\n\"StartSer"
         );
-        let mut messages = vec![];
+        let mut messages: Vec<ToApp> = vec![];
         let mut input = input.into_bytes();
         input.splice(0..0, *b"\xff\xfe\n");
-        read(input.as_slice(), |message| messages.push(message));
+        read(NAME, input.as_slice(), |message| messages.push(message));
         assert_eq!(messages, [ToApp::StopService, ToApp::SetDetailedLogs(true)]);
     }
 

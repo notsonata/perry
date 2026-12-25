@@ -75,6 +75,17 @@ impl Session {
         options: OfferOptions,
     ) -> Result<OutgoingOffer, Error> {
         let id = self.shared.next_id.fetch_add(1, Ordering::Relaxed);
+        self.offer_as(id, paths, options).await
+    }
+
+    /// The same with an id that both sides know from elsewhere ([`IncomingOffer::id`]). It
+    /// must not be the one of another offer that is still open.
+    pub async fn offer_as(
+        &self,
+        id: u64,
+        paths: Vec<PathBuf>,
+        options: OfferOptions,
+    ) -> Result<OutgoingOffer, Error> {
         OutgoingOffer::new(self.shared.clone(), id, paths, options).await
     }
 

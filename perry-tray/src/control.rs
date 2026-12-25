@@ -4,6 +4,9 @@
 //! value per line: [`ToApp`] on the window's stdout, [`ToWindow`] on its stdin. Closing
 //! either end ends the window. Devices and input settings do not go this way: the window
 //! talks to the service about them over `lan-mouse-ipc`, like the app does.
+//!
+//! The helper for files (`perry --files`, ADR 0008) is run in the same way, with [`ToFiles`]
+//! and [`FromFiles`]. What it does is shown in the window, by way of [`Status::files`].
 
 use std::path::PathBuf;
 
@@ -43,6 +46,10 @@ pub enum ToApp {
     GrantAccessibility,
     GrantInputMonitoring,
     GrantClipboard,
+    /// kept by the app and not offered to other programs or devices
+    SetDragFiles(bool),
+    /// the [`Transfer::id`]
+    CancelTransfer(u64),
     /// do not ask about the device with this fingerprint again until Perry is started anew
     IgnoreDevice(String),
     Relaunch,
@@ -79,6 +86,8 @@ pub struct Status {
     pub pending: Vec<String>,
     /// the last problem, until it is solved
     pub error: Option<String>,
+    /// `None`: not available here
+    pub files: Option<Files>,
     pub service_log: PathBuf,
     pub app_log: PathBuf,
 }
@@ -120,4 +129,152 @@ pub struct UacHelper {
     pub running: bool,
     /// being installed or removed
     pub busy: bool,
+}
+
+/// whether files can be dragged to and from this system
+pub const FILES_AVAILABLE: bool = cfg!(target_os = "macos");
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ToFiles {
+    /// First, and whenever the service was started: connect to it without a long wait.
+    Connect,
+    /// the [`Transfer::id`]
+    Cancel(u64),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FromFiles {
+    /// all there is to show, after every change
+    Transfers(Vec<Transfer>),
+    /// why no files can be dragged, until it is solved
+    Problem(Option<String>),
+}
+
+/// Dragging files between devices, as the window shows it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Files {
+    pub enabled: bool,
+    pub problem: Option<String>,
+    /// the oldest first
+    pub transfers: Vec<Transfer>,
+}
+
+/// Files that are or were copied after they were dropped. Their names are not told.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Transfer {
+    pub id: u64,
+    /// the name of the other device
+    pub device: String,
+    /// from it, otherwise to it
+    pub receiving: bool,
+    /// what was dragged
+    pub files: u32,
+    pub folders: u32,
+    pub state: TransferState,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TransferState {
+    Copying {
+        percent: u8,
+    },
+    /// `at` is in seconds since 1970, UTC
+    Copied {
+        at: u64,
+        /// files that could not be read on the other device
+        missing: u32,
+    },
+    Failed {
+        at: u64,
+        reason: String,
+    },
+    Cancelled {
+        at: u64,
+    },
+}
+
+impl Transfer {
+    /// "3 files"
+    pub fn what(&self) -> String {
+        let count = |n: u32, one: &str| match n {
+            1 => format!("1 {one}"),
+            n => format!("{n} {one}s"),
+        };
+        match (self.files, self.folders) {
+            (files, 0) => count(files, "file"),
+            (0, folders) => count(folders, "folder"),
+            (files, folders) => count(files.saturating_add(folders), "item"),
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        matches!(self.state, TransferState::Copying { .. })
+    }
+
+    /// For how many seconds it is still worth showing; `None` if it is not any more.
+    pub fn shown_for(&self, now: u64) -> Option<u64> {
+        let (at, shown) = match self.state {
+            TransferState::Copying { .. } => return Some(u64::MAX),
+            TransferState::Copied { at, missing: 0 } => (at, 2 * 60),
+            TransferState::Cancelled { at } => (at, 60),
+            // the window may only be opened when they are missed
+            TransferState::Copied { at, .. } | TransferState::Failed { at, .. } => (at, 3600),
+        };
+        // the clock was set back
+        if at > now.saturating_add(5) {
+            return None;
+        }
+        let left = u64::checked_sub(shown, now.saturating_sub(at));
+        left.filter(|left| *left > 0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn transfer(files: u32, folders: u32, state: TransferState) -> Transfer {
+        Transfer {
+            id: 1,
+            device: "Studio".to_owned(),
+            receiving: false,
+            files,
+            folders,
+            state,
+        }
+    }
+
+    #[test]
+    fn what_is_copied() {
+        let what =
+            |files, folders| transfer(files, folders, TransferState::Copying { percent: 0 }).what();
+        assert_eq!(what(1, 0), "1 file");
+        assert_eq!(what(3, 0), "3 files");
+        assert_eq!(what(0, 1), "1 folder");
+        assert_eq!(what(2, 1), "3 items");
+    }
+
+    #[test]
+    fn success_is_shown_for_a_while_and_failure_longer() {
+        let copied = transfer(
+            1,
+            0,
+            TransferState::Copied {
+                at: 1000,
+                missing: 0,
+            },
+        );
+        assert_eq!(copied.shown_for(1000), Some(120));
+        assert_eq!(copied.shown_for(1119), Some(1));
+        assert_eq!(copied.shown_for(1120), None);
+        assert_eq!(
+            copied.shown_for(998),
+            Some(120),
+            "clocks are not that exact"
+        );
+        assert_eq!(copied.shown_for(10), None, "the clock was set back");
+        let reason = "no space".to_owned();
+        let failed = transfer(1, 0, TransferState::Failed { at: 1000, reason });
+        assert_eq!(failed.shown_for(1120), Some(3480));
+    }
 }

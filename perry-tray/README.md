@@ -35,9 +35,10 @@ very instant can be lost.
 "Detailed logs" sets `LAN_MOUSE_LOG_LEVEL` for the daemon to `debug` for Perry's own crates,
 never to `trace`, where typed keys appear.
 
-The app remembers two things itself, "stopped by the user" and "detailed logs", in
-`~/Library/Application Support/Perry/settings.json` or `%LOCALAPPDATA%\Perry\settings.json`.
-If the file is missing or damaged, the daemon runs, without detailed logs.
+The app remembers three things itself, "stopped by the user", "detailed logs" and "drag files
+between devices", in `~/Library/Application Support/Perry/settings.json` or
+`%LOCALAPPDATA%\Perry\settings.json`. If the file is missing or damaged, the daemon runs, without
+detailed logs, and no files are dragged.
 
 For real use on macOS, start `/Applications/Perry.app` from Finder or with
 `open`. Do not run `Perry.app/Contents/MacOS/perry` (or `lan-mouse`) directly from
@@ -187,12 +188,50 @@ without showing a window. To look at all pages as pictures:
 PERRY_SHOTS=<dir> cargo test -p perry-tray window_shots -- --ignored
 ```
 
+## Files
+
+`perry --files` is the helper for dragging files between devices (ADR 0008), a process of its
+own that the app runs while "Drag files between devices" is on, and starts again if it crashes.
+The switch is on the General page, off by default, and neither synced nor offered to other
+programs. The helper talks to the app over stdin and stdout, as the window does, to the service
+over `lan-mouse-ipc`, and to the helpers of the other devices over `peer-link`. Its log goes to
+stderr, which is the app's log, without names or paths of files. It works on macOS only so far;
+on Windows the switch is hidden (`FILES_AVAILABLE`). The code is in `src/drag/`, and the app's
+side of it in `src/files_host.rs`:
+
+| File | |
+|---|---|
+| `flow.rs` | decides what happens to a drag on both sides, and its time limits (pure) |
+| `catch.rs` | how a drag is taken over at the edge (pure) |
+| `engine.rs` | carries it out, and copies the files |
+| `link.rs`, `service.rs` | connections to the other helpers and to the service |
+| `transfers.rs` | the list of what is and was copied, for the window |
+| `system.rs` | what is needed from the system; `macos/` has it, `unavailable.rs` stands in on Windows |
+| `tests.rs` | two helpers that copy files over 127.0.0.1, with a made-up system |
+
+No test shows a window or injects input. To look at the card as a picture:
+
+```sh
+PERRY_SHOTS=<dir> cargo test -p perry-tray card_shots -- --ignored
+```
+
+To try by hand, with the switch on for both devices:
+
+- Drag one file, several, and a folder to the other device, and drop them in Finder: they appear
+  at once, show a progress and are complete afterwards. The same in the other direction.
+- Hold a window, selected text and a picture from a browser at the edge: nothing happens.
+- Let go at the edge while it is being taken over: nothing is moved or copied.
+- Escape on either keyboard while dragging: the card is gone, nothing is copied, no button is held.
+- Cancel a large file in Finder, and in the window of either device: nothing is left of it.
+- Turn the switch off, and quit Perry, while something is copied and while something is dragged.
+
 ## Code
 
 `src/lib.rs` holds the UI-free, unit-tested parts (`state`, `menu`, `paths`,
 `permissions`, `orphan`, `backoff`, `icon`, `control`, `settings`, `run_value`). The binary adds the `tao` event loop (`app`), the IPC
 connection, reader and writer threads (`ipc`), the child process (`supervisor`),
-the settings window's process (`window_host`), the single-instance guard (`instance`),
+the processes of the settings window and of the helper for files (`window_host`, `files_host`,
+`child`), the single-instance guard (`instance`),
 native menu items (`tray`), launch at login (`autostart`), the logs and their size
 (`logging`), small files (`files`), per-OS calls (`platform`), the macOS privacy, process and
 relaunch calls (`macos/`), and the Job Object, `Run` key and UAC helper calls (`windows/`).

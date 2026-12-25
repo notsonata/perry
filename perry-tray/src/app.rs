@@ -13,7 +13,7 @@ use lan_mouse_ipc::{FrontendEvent, FrontendRequest};
 #[cfg(windows)]
 use perry_tray::uac_helper;
 use perry_tray::{
-    control::{Page, ToApp},
+    control::{FILES_AVAILABLE, Page, ToApp},
     icon::{IconState, Settle, icon_state},
     menu::{Action, menu_model},
     paths,
@@ -36,7 +36,9 @@ use crate::macos::{privacy, process};
 #[cfg(windows)]
 use crate::windows::{process, uac};
 use crate::{
-    autostart, files, instance, ipc, logging,
+    autostart, child, files,
+    files_host::{self, FilesHost},
+    instance, ipc, logging,
     platform::{self, Decision},
     supervisor::{self, Supervisor},
     tray::Tray,
@@ -60,6 +62,8 @@ enum UserEvent {
     Menu(MenuId),
     /// from the settings window with this number
     Window(u64, window_host::Event),
+    /// from the helper for files with this number
+    Files(u64, files_host::Event),
     /// ask the daemon about its connections
     Poll,
     /// the answer to a dialog opened during `session`
@@ -146,13 +150,20 @@ pub fn run() {
     }
 
     let settings_file = paths::settings_file(cfg!(windows), env);
-    let window_proxy = proxy.clone();
+    let (window_proxy, files_proxy) = (proxy.clone(), proxy.clone());
+    let app_log = log_dir.join(logging::TRAY_LOG);
     let mut app = App {
         settings: load_settings(settings_file.as_deref()),
         settings_file,
         window: WindowHost::new(move |id, event| {
             let _ = window_proxy.send_event(UserEvent::Window(id, event));
         }),
+        files: FilesHost::new(
+            move || child::command(files_host::FILES_ARG, &app_log),
+            move |id, event| {
+                let _ = files_proxy.send_event(UserEvent::Files(id, event));
+            },
+        ),
         proxy,
         log_dir,
         state: State::default(),
@@ -224,6 +235,7 @@ struct App {
     /// where they are kept
     settings_file: Option<PathBuf>,
     window: WindowHost,
+    files: FilesHost,
     log_dir: PathBuf,
     state: State,
     tray: Option<Tray>,
@@ -281,6 +293,8 @@ impl App {
             }
             Err(e) => self.report_error(format!("cannot locate the service: {e}")),
         }
+        self.files
+            .set_enabled(FILES_AVAILABLE && self.settings.drag_files);
         #[cfg(target_os = "macos")]
         self.watch_permissions();
         self.watch_login_item();
@@ -365,10 +379,11 @@ impl App {
         }
     }
 
-    /// end the window and the daemon we spawned, and remove the icon; safe to call twice
+    /// end the window, the helper for files and the daemon we spawned, and remove the icon; safe to call twice
     fn shutdown(&mut self) {
-        // ends while the daemon is being stopped
+        // both end while the daemon is being stopped
         self.window.begin_close();
+        self.files.begin_close();
         // drop the session first: queued requests are discarded, not sent
         // while the daemon is being stopped
         if self.writer.take().is_some() {
@@ -382,6 +397,7 @@ impl App {
             log::info!("bye");
         }
         self.window.finish();
+        self.files.finish();
         self.tray = None;
     }
 
@@ -425,6 +441,7 @@ impl App {
         self.state.window_status(
             self.settled(),
             &self.settings,
+            FILES_AVAILABLE.then(|| self.files.status().clone()),
             &self.log_dir.join(logging::DAEMON_LOG),
             &self.log_dir.join(logging::TRAY_LOG),
         )
@@ -433,7 +450,7 @@ impl App {
     fn open_window(&mut self, page: Page) {
         let status = self.window_status();
         let app_log = self.log_dir.join(logging::TRAY_LOG);
-        let command = || window_host::command(&app_log);
+        let command = || child::command(window_host::WINDOW_ARG, &app_log);
         if let Err(e) = self.window.show(page, status, command) {
             self.report_error(format!("cannot open the window: {e}"));
         }
@@ -472,6 +489,8 @@ impl App {
             ToApp::StopService => self.stop_service(),
             ToApp::RestartService => self.restart_service(),
             ToApp::SetDetailedLogs(enabled) => self.set_detailed_logs(enabled),
+            ToApp::SetDragFiles(enabled) => self.set_drag_files(enabled && FILES_AVAILABLE),
+            ToApp::CancelTransfer(id) => self.files.cancel(id),
             ToApp::SetLaunchAtLogin(enabled) => self.set_launch_at_login(enabled),
             ToApp::OpenLoginItems => autostart::open_approval_settings(),
             ToApp::InstallUacHelper => self.change_uac_helper(Command::Install),
@@ -546,6 +565,11 @@ impl App {
         }
     }
 
+    fn set_drag_files(&mut self, enabled: bool) {
+        self.change_settings(|settings| settings.drag_files = enabled);
+        self.files.set_enabled(enabled);
+    }
+
     fn change_settings(&mut self, change: impl FnOnce(&mut Settings)) {
         let before = self.settings;
         change(&mut self.settings);
@@ -589,8 +613,11 @@ impl App {
         match event {
             UserEvent::Ipc(message) => self.ipc(message),
             UserEvent::Daemon(process) => {
-                if let (Process::Spawned, Some(reconnect)) = (&process, &self.reconnect) {
-                    reconnect.soon();
+                if process == Process::Spawned {
+                    if let Some(reconnect) = &self.reconnect {
+                        reconnect.soon();
+                    }
+                    self.files.connect();
                 }
                 self.state.set_process(process);
             }
@@ -610,6 +637,7 @@ impl App {
                 decision,
             } => self.decide(session, fingerprint, decision),
             UserEvent::Error(error) => self.report_error(error),
+            UserEvent::Files(id, event) => self.files.event(id, event),
             UserEvent::MenuRetry => self.retrying_menu = false,
             UserEvent::Poll => {
                 if self.writer.is_some() {

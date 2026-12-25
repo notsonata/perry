@@ -3,7 +3,7 @@
 use eframe::egui::{Label, RichText, Ui};
 use lan_mouse_ipc::{ClipboardStatus, FrontendRequest};
 use perry_tray::{
-    control::{Status, ToApp, UacHelper},
+    control::{Files, Status, ToApp, UacHelper},
     permissions::Permissions,
 };
 
@@ -22,6 +22,9 @@ impl View {
         let Some(status) = self.model.status.clone() else {
             return;
         };
+        if let Some(files) = &status.files {
+            self.files(ui, files);
+        }
         self.start(ui, &status);
         if let Some(helper) = status.uac_helper {
             self.uac(ui, helper);
@@ -84,6 +87,27 @@ impl View {
                     "Open Settings…",
                     ToApp::GrantClipboard,
                 );
+            }
+        });
+    }
+
+    fn files(&mut self, ui: &mut Ui, files: &Files) {
+        theme::caption(ui, "Files");
+        theme::group(ui, |ui| {
+            let title = "Drag files between devices";
+            let note = "Hold files at the edge where the other device is, and go on there. This \
+                        has to be on there, too.";
+            Row::new(title).note(note).width(TOGGLE.x).show(ui, |ui| {
+                if theme::toggle(ui, files.enabled, title).clicked() {
+                    self.out
+                        .push(Effect::App(ToApp::SetDragFiles(!files.enabled)));
+                }
+            });
+            if let Some(problem) = files.problem.as_ref().filter(|_| files.enabled) {
+                theme::line(ui);
+                Row::new("No files can be dragged right now")
+                    .note(problem)
+                    .show(ui, |_| {});
             }
         });
     }

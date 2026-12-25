@@ -99,6 +99,8 @@ pub enum Error {
     Ended(End),
     #[error("there is nothing that could be sent")]
     Nothing,
+    #[error("another offer has the same id")]
+    SameId,
     #[error("the offer has no such file")]
     NoSuchFile,
     #[error("the files were not dropped yet")]

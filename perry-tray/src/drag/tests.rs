@@ -1,0 +1,559 @@
+//! Two helpers that drag files to each other, over real connections on this computer. The
+//! system, the service and the app are played by the tests.
+
+use std::{
+    collections::HashMap,
+    fs,
+    future::Future,
+    io,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+use file_transfer::RateLimit;
+use lan_mouse_ipc::{FilesPeer, FrontendEvent, FrontendRequest};
+use peer_link::Identity;
+use perry_tray::control::{FromFiles, ToFiles, Transfer, TransferState};
+use tempfile::TempDir;
+use tokio::{
+    sync::{
+        mpsc::{UnboundedReceiver, unbounded_channel},
+        oneshot,
+    },
+    task::JoinHandle,
+    time::{sleep, timeout},
+};
+
+use super::{
+    Event, Events,
+    engine::{Engine, Options},
+    flow::Drag,
+    service,
+    system::{self, Command, Item, Save, Shown, System, Unsaved},
+};
+
+const DRAG: Drag = u64::MAX - 7;
+
+/// in bytes per second
+const RATE: u64 = 2_000_000;
+/// a size that takes longer than any test
+const SLOW: u64 = 100 * RATE;
+
+/// the progress shown on each file: where, and how far it was at last
+type Progress = Arc<Mutex<HashMap<PathBuf, (u64, u64)>>>;
+
+struct FakeSystem {
+    commands: tokio::sync::mpsc::UnboundedSender<Command>,
+    progress: Progress,
+}
+
+struct FakeShown(PathBuf, Progress);
+
+impl Shown for FakeShown {
+    fn set(&self, bytes: u64, total: u64) {
+        let mut all = self.1.lock().unwrap();
+        all.insert(self.0.clone(), (bytes, total));
+    }
+}
+
+impl System for FakeSystem {
+    fn command(&self, command: Command) {
+        let _ = self.commands.send(command);
+    }
+
+    fn show_progress(&self, path: &Path, _: Box<dyn Fn() + Send + Sync>) -> Option<Box<dyn Shown>> {
+        let shown = FakeShown(path.to_owned(), self.progress.clone());
+        shown.set(0, 0);
+        Some(Box::new(shown))
+    }
+}
+
+struct Device {
+    name: &'static str,
+    fingerprint: String,
+    events: Events,
+    commands: UnboundedReceiver<Command>,
+    requests: UnboundedReceiver<FrontendRequest>,
+    app: UnboundedReceiver<FromFiles>,
+    progress: Progress,
+    port: u16,
+    folder: TempDir,
+    engine: JoinHandle<()>,
+}
+
+async fn soon<T>(future: impl Future<Output = T>) -> T {
+    timeout(Duration::from_secs(20), future)
+        .await
+        .expect("in time")
+}
+
+impl Device {
+    fn start(name: &'static str) -> Self {
+        let certificate =
+            webrtc_dtls::crypto::Certificate::generate_self_signed(["ignored".to_owned()]).unwrap();
+        let certificate = certificate.serialize_pem();
+        let identity = move || Identity::from_pem(&certificate).map_err(io::Error::other);
+        let fingerprint = identity().unwrap().fingerprint().to_string();
+        let (sender, receiver) = unbounded_channel();
+        let events = Events(sender);
+        let (told, commands) = unbounded_channel();
+        let (say, app) = unbounded_channel();
+        let progress = Progress::default();
+        let system = FakeSystem {
+            commands: told,
+            progress: progress.clone(),
+        };
+        let options = Options {
+            certificate: Box::new(identity),
+            listen: SocketAddr::from(([127, 0, 0, 1], 0)),
+            announce: true,
+            limit: RateLimit::new(Some(RATE)),
+            connect: Box::new(|_| Err(io::ErrorKind::Unsupported.into())),
+        };
+        let app_side = Box::new(move |message| {
+            let _ = say.send(message);
+        });
+        let engine = Engine::new(options, Arc::new(system), app_side, events.clone());
+        let engine = tokio::spawn(engine.run(receiver));
+        Self {
+            name,
+            fingerprint,
+            events,
+            commands,
+            requests: unbounded_channel().1,
+            app,
+            progress,
+            port: 0,
+            folder: tempfile::tempdir().unwrap(),
+            engine,
+        }
+    }
+
+    /// the service is there and tells what it knows
+    async fn connect(&mut self, allowed: &[&Device]) {
+        let (sender, requests) = unbounded_channel();
+        self.requests = requests;
+        self.events.service(service::Event::Connected {
+            session: 1,
+            requests: Box::new(move |request| sender.send(request).is_ok()),
+        });
+        self.allow(allowed);
+        let own = FrontendEvent::PublicKeyFingerprint(self.fingerprint.clone());
+        self.service(own);
+        assert_eq!(self.request().await, FrontendRequest::Sync);
+        let FrontendRequest::FilesReady(Some(port)) = self.request().await else {
+            panic!("not ready");
+        };
+        self.port = port;
+    }
+
+    fn allow(&self, devices: &[&Device]) {
+        let allowed = devices
+            .iter()
+            .map(|device| (device.fingerprint.clone(), device.name.to_owned()));
+        self.service(FrontendEvent::AuthorizedUpdated(allowed.collect()));
+    }
+
+    fn peer(&self, port: u16) -> FilesPeer {
+        FilesPeer {
+            fingerprint: self.fingerprint.clone(),
+            addr: [127, 0, 0, 1].into(),
+            port,
+            name: self.name.to_owned(),
+        }
+    }
+
+    fn service(&self, event: FrontendEvent) {
+        let event = Box::new(event);
+        let event = service::Event::Said { session: 1, event };
+        assert!(self.events.service(event));
+    }
+
+    fn system(&self, event: system::Event) {
+        self.events.system(event);
+    }
+
+    async fn request(&mut self) -> FrontendRequest {
+        soon(self.requests.recv()).await.expect("runs")
+    }
+
+    async fn command(&mut self) -> Command {
+        soon(self.commands.recv()).await.expect("runs")
+    }
+
+    /// until the app is told about a transfer that is like this
+    async fn transfer(&mut self, wanted: impl Fn(&Transfer) -> bool) -> Transfer {
+        soon(async {
+            loop {
+                if let FromFiles::Transfers(transfers) = self.app.recv().await.expect("runs") {
+                    if let Some(transfer) = transfers.into_iter().rev().find(&wanted) {
+                        return transfer;
+                    }
+                }
+            }
+        })
+        .await
+    }
+
+    async fn over(&mut self) -> Transfer {
+        self.transfer(|transfer| !transfer.is_running()).await
+    }
+
+    /// a button is held at the edge to `to`; returns whether our window was to be shown
+    async fn at_edge(&mut self, to: &Device) -> bool {
+        self.service(FrontendEvent::DragAtEdge {
+            drag: DRAG,
+            fingerprint: to.fingerprint.clone(),
+        });
+        tokio::select! {
+            command = self.commands.recv() => {
+                assert!(matches!(command, Some(Command::Catch(DRAG))));
+                true
+            }
+            request = self.requests.recv() => {
+                assert_eq!(request, Some(FrontendRequest::LeaveDrag { drag: DRAG }));
+                false
+            }
+        }
+    }
+
+    async fn take(&mut self, to: &Device, paths: Vec<PathBuf>) {
+        // the connection may only just be made
+        while !self.at_edge(to).await {
+            sleep(Duration::from_millis(20)).await;
+        }
+        self.system(system::Event::Caught { drag: DRAG, paths });
+        let take = FrontendRequest::TakeDrag { drag: DRAG };
+        assert_eq!(self.request().await, take);
+    }
+
+    /// The pointer comes over, and the card is shown, filled and pressed.
+    async fn arrive(&mut self, from: &Device) -> Vec<Item> {
+        self.service(FrontendEvent::DragArrived {
+            drag: DRAG,
+            fingerprint: from.fingerprint.clone(),
+        });
+        let Command::Card { drag: DRAG, title } = self.command().await else {
+            panic!("no card");
+        };
+        assert_eq!(title, format!("Files from {}", from.name));
+        self.system(system::Event::CardShown { drag: DRAG });
+        let Command::Fill { drag: DRAG, items } = self.command().await else {
+            panic!("not filled");
+        };
+        let ready = FrontendRequest::DragReady { drag: DRAG };
+        assert_eq!(self.request().await, ready);
+        self.system(system::Event::Running { drag: DRAG });
+        let runs = FrontendRequest::DragRuns { drag: DRAG };
+        assert_eq!(self.request().await, runs);
+        items
+    }
+
+    /// The target asks for an item at this place.
+    fn save(&self, item: u32, path: &Path) -> oneshot::Receiver<Result<(), Unsaved>> {
+        let (told, tell) = oneshot::channel();
+        self.system(system::Event::Save(Save {
+            drag: DRAG,
+            item,
+            path: path.to_owned(),
+            done: Box::new(move |result| {
+                let _ = told.send(result);
+            }),
+        }));
+        tell
+    }
+
+    async fn ended(&mut self, dropped: bool) {
+        self.system(system::Event::Ended {
+            drag: DRAG,
+            dropped,
+        });
+        let ended = FrontendRequest::DragEnded { drag: DRAG };
+        assert_eq!(self.request().await, ended);
+    }
+
+    fn path(&self, name: &str) -> PathBuf {
+        self.folder.path().join(name)
+    }
+
+    /// a file of this size, of which nothing is written
+    fn large(&self, name: &str, bytes: u64) -> PathBuf {
+        let path = self.path(name);
+        fs::File::create(&path).unwrap().set_len(bytes).unwrap();
+        path
+    }
+
+    fn is_empty(&self) -> bool {
+        fs::read_dir(self.folder.path()).unwrap().next().is_none()
+    }
+}
+
+/// Two devices that know each other. Only the second one dials, as a PC does.
+async fn pair() -> (Device, Device) {
+    let (mut a, mut b) = (Device::start("Mac"), Device::start("Studio"));
+    a.connect(&[&b]).await;
+    b.connect(&[&a]).await;
+    a.service(FrontendEvent::FilesPeers(vec![b.peer(0)]));
+    b.service(FrontendEvent::FilesPeers(vec![a.peer(a.port)]));
+    (a, b)
+}
+
+fn is_copied(transfer: &Transfer) -> bool {
+    matches!(transfer.state, TransferState::Copied { missing: 0, .. })
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_and_folders_are_dragged_to_the_other_device() {
+    let (mut source, mut target) = pair().await;
+    let file = source.path("notes.txt");
+    fs::write(&file, "some notes").unwrap();
+    let folder = source.path("folder");
+    fs::create_dir_all(folder.join("deep")).unwrap();
+    fs::write(folder.join("deep/file"), vec![b'x'; 300_000]).unwrap();
+
+    let started = Instant::now();
+    source.take(&target, vec![file, folder]).await;
+    let items = target.arrive(&source).await;
+    println!("from the edge to the running drag: {:?}", started.elapsed());
+    let item = |name: &str, folder| Item {
+        name: name.to_owned(),
+        folder,
+    };
+    assert_eq!(items, [item("notes.txt", false), item("folder", true)]);
+
+    // the target may ask before the drag is said to have ended, and chooses the names
+    let first = target.save(0, &target.path("notes 2.txt"));
+    target.ended(true).await;
+    let second = target.save(1, &target.path("folder"));
+    assert_eq!(soon(first).await.unwrap(), Ok(()));
+    assert_eq!(soon(second).await.unwrap(), Ok(()));
+    let notes = fs::read(target.path("notes 2.txt")).unwrap();
+    assert_eq!(notes, b"some notes");
+    let deep = fs::read(target.path("folder/deep/file")).unwrap();
+    assert_eq!(deep.len(), 300_000);
+
+    let copied = target.over().await;
+    assert!(is_copied(&copied), "{copied:?}");
+    assert_eq!(
+        (copied.receiving, copied.what().as_str()),
+        (true, "2 items")
+    );
+    assert_eq!(copied.device, "Mac");
+    let sent = source.over().await;
+    assert!(is_copied(&sent), "{sent:?}");
+    assert_eq!((sent.receiving, sent.what().as_str()), (false, "2 items"));
+    assert_eq!(sent.device, "Studio");
+
+    // and back, over the same connection
+    source.folder.close().unwrap();
+    source.folder = tempfile::tempdir().unwrap();
+    let back = target.path("notes 2.txt");
+    target.take(&source, vec![back]).await;
+    source.arrive(&target).await;
+    source.ended(true).await;
+    let saved = source.save(0, &source.path("back.txt"));
+    assert_eq!(soon(saved).await.unwrap(), Ok(()));
+    assert!(is_copied(&source.over().await));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drag_that_is_not_dropped_copies_nothing() {
+    let (mut source, mut target) = pair().await;
+    let file = source.large("file", 1000);
+    for cancelled_by_service in [false, true] {
+        source.take(&target, vec![file.clone()]).await;
+        target.arrive(&source).await;
+        if cancelled_by_service {
+            target.service(FrontendEvent::DragCancelled { drag: DRAG });
+            assert!(matches!(
+                target.command().await,
+                Command::Cancel {
+                    drag: DRAG,
+                    release: false
+                }
+            ));
+            let early = target.save(0, &target.path("file"));
+            assert_eq!(soon(early).await.unwrap(), Err(Unsaved::Cancelled));
+        }
+        target.ended(false).await;
+        let late = target.save(0, &target.path("file"));
+        assert_eq!(soon(late).await.unwrap(), Err(Unsaved::Cancelled));
+        assert!(target.is_empty());
+        // until the offer is gone there as well, its number is taken
+        sleep(Duration::from_millis(200)).await;
+    }
+    for device in [&mut source, &mut target] {
+        while let Ok(message) = device.app.try_recv() {
+            assert!(!matches!(message, FromFiles::Transfers(_)), "{message:?}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_source_can_take_the_files_back_until_they_are_dropped() {
+    let (mut source, mut target) = pair().await;
+    let file = source.large("file", 1000);
+    source.take(&target, vec![file]).await;
+    target.arrive(&source).await;
+    source.service(FrontendEvent::DragCancelled { drag: DRAG });
+    assert!(matches!(
+        target.command().await,
+        Command::Cancel { drag: DRAG, .. }
+    ));
+    target.ended(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn copying_is_cancelled_from_either_side_and_leaves_nothing() {
+    for by_source in [true, false] {
+        let (mut source, mut target) = pair().await;
+        // more than can arrive before it is cancelled
+        let file = source.large("file", SLOW);
+        source.take(&target, vec![file]).await;
+        target.arrive(&source).await;
+        target.ended(true).await;
+        let saved = target.save(0, &target.path("file"));
+        let running = |t: &Transfer| t.is_running();
+        source.transfer(running).await;
+        target.transfer(running).await;
+        // the placeholder is there at once, with its progress
+        soon(async {
+            let progress = target.progress.clone();
+            let place = target.path("file");
+            let shown = || {
+                progress
+                    .lock()
+                    .unwrap()
+                    .get(&place)
+                    .is_some_and(|p| p.0 > 0)
+            };
+            while !(shown() && place.exists()) {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+
+        let side = if by_source { &source } else { &target };
+        let cancel = Event::App(ToFiles::Cancel(DRAG));
+        assert!(side.events.0.send(cancel).is_ok());
+        assert_eq!(soon(saved).await.unwrap(), Err(Unsaved::Cancelled));
+        assert!(target.is_empty());
+        for device in [&mut source, &mut target] {
+            let state = device.over().await.state;
+            assert!(
+                matches!(state, TransferState::Cancelled { .. }),
+                "{state:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_device_that_is_not_allowed_any_more_is_cut_off() {
+    let (mut source, mut target) = pair().await;
+    let file = source.large("file", SLOW);
+    source.take(&target, vec![file]).await;
+    target.arrive(&source).await;
+    target.ended(true).await;
+    let saved = target.save(0, &target.path("file"));
+    source.transfer(|t| t.is_running()).await;
+    target.allow(&[]);
+    let result = soon(saved).await.unwrap();
+    assert!(matches!(result, Err(Unsaved::Failed(_))), "{result:?}");
+    assert!(target.is_empty());
+    let state = source.over().await.state;
+    assert!(matches!(state, TransferState::Failed { .. }), "{state:?}");
+    assert!(!target.at_edge(&source).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_cannot_be_sent_or_saved_is_said_in_words() {
+    let (mut source, target) = pair().await;
+    let missing = source.path("missing");
+    source.take(&target, vec![missing]).await;
+    let TransferState::Failed { reason, .. } = source.over().await.state else {
+        panic!("not failed");
+    };
+    assert_eq!(reason, "they cannot be read");
+
+    let (mut source, mut target) = pair().await;
+    // a place that cannot be written to
+    let file = source.large("file", 10);
+    source.take(&target, vec![file]).await;
+    target.arrive(&source).await;
+    target.ended(true).await;
+    let saved = target.save(0, &target.path("no folder/file"));
+    assert!(matches!(
+        soon(saved).await.unwrap(),
+        Err(Unsaved::Failed(_))
+    ));
+    let state = source.over().await.state;
+    let expected = "Studio could not save them";
+    assert!(
+        matches!(&state, TransferState::Failed { reason, .. } if reason == expected),
+        "{state:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_helper_ends_in_order() {
+    let (mut source, mut target) = pair().await;
+    let file = source.large("file", SLOW);
+    source.take(&target, vec![file]).await;
+    target.arrive(&source).await;
+    target.ended(true).await;
+    let _saved = target.save(0, &target.path("file"));
+    target.transfer(|t| t.is_running()).await;
+    source.transfer(|t| t.is_running()).await;
+
+    let started = Instant::now();
+    assert!(target.events.0.send(Event::AppGone).is_ok());
+    soon(&mut target.engine).await.unwrap();
+    assert!(started.elapsed() < super::CLOSE, "{:?}", started.elapsed());
+    assert_eq!(target.request().await, FrontendRequest::FilesReady(None));
+    assert!(target.is_empty());
+    let state = source.over().await.state;
+    assert!(!matches!(state, TransferState::Copied { .. }), "{state:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_is_held_when_the_service_is_gone() {
+    let (mut source, mut target) = pair().await;
+    let file = source.large("file", 10);
+    source.take(&target, vec![file]).await;
+    target.arrive(&source).await;
+    target.events.service(service::Event::Lost { session: 1 });
+    assert!(matches!(
+        target.command().await,
+        Command::Cancel {
+            drag: DRAG,
+            release: true
+        }
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_certificate_than_the_service_has_is_not_used() {
+    let mut device = Device::start("Mac");
+    assert_eq!(
+        soon(device.app.recv()).await,
+        Some(FromFiles::Problem(None))
+    );
+    device.events.service(service::Event::Connected {
+        session: 1,
+        requests: Box::new(|_| true),
+    });
+    let other = Device::start("other").fingerprint;
+    device.service(FrontendEvent::PublicKeyFingerprint(other));
+    let problem = soon(device.app.recv()).await;
+    assert!(matches!(problem, Some(FromFiles::Problem(Some(_)))));
+    // the right one
+    let own = FrontendEvent::PublicKeyFingerprint(device.fingerprint.clone());
+    device.service(own);
+    assert_eq!(
+        soon(device.app.recv()).await,
+        Some(FromFiles::Problem(None))
+    );
+}

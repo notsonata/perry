@@ -1,0 +1,934 @@
+//! Carries out what [`Flow`] decides, and copies the files.
+
+use std::{
+    collections::{HashMap, HashSet},
+    fs, io,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, PoisonError},
+    time::{Duration, Instant},
+};
+
+use device_names::Names;
+use file_transfer::{End, Error, IncomingOffer, OfferOptions, OutgoingOffer, RateLimit};
+use lan_mouse_ipc::{FilesPeer, FrontendEvent, FrontendRequest};
+use peer_link::{Fingerprint, Identity};
+use perry_tray::{
+    backoff::Backoff,
+    control::{FromFiles, ToFiles},
+    paths,
+};
+use tokio::{
+    sync::mpsc::UnboundedReceiver,
+    time::{sleep, sleep_until, timeout},
+};
+
+use super::{
+    Event as Any, Events,
+    flow::{Drag, Flow, Input, Output},
+    link::{self, Links},
+    service::{self, Requests},
+    system::{self, Command, Item, Save, Shown, System, Unsaved},
+    transfers::{self, Transfers},
+};
+use crate::ipc;
+
+/// More items than this are not dragged: the system would stop while it looks at them.
+pub const MAX_ITEMS: usize = 1000;
+
+/// How long the user may hold the files on the other device.
+const HOLD: Duration = Duration::from_secs(10 * 60);
+/// After a drop, how long the target may take to ask for the (next) contents. Some programs
+/// take files of this kind, but never ask for them.
+const ASK: Duration = Duration::from_secs(60);
+/// Once something was saved, and nothing is being saved any more: the rest is not wanted.
+const REST: Duration = Duration::from_secs(10);
+/// how long what is cancelled gets to clean up when the helper ends
+const FAREWELL: Duration = Duration::from_millis(500);
+/// the pauses before the certificate is read again
+const PAUSE: (Duration, Duration) = (Duration::from_millis(500), Duration::from_secs(30));
+
+/// what can be different in a test
+pub struct Options {
+    pub certificate: Box<dyn Fn() -> io::Result<Identity> + Send>,
+    pub listen: SocketAddr,
+    /// whether others are told where it listens
+    pub announce: bool,
+    /// how fast files are sent
+    pub limit: RateLimit,
+    pub connect: Box<dyn Fn(Events) -> io::Result<ipc::Reconnect> + Send>,
+}
+
+/// what tasks of the engine report
+pub enum Event {
+    /// our offer was made, or not
+    Offered {
+        drag: Drag,
+        result: Result<OutgoingOffer, Error>,
+    },
+    /// our offer was dropped on the other device
+    Dropped {
+        drag: Drag,
+    },
+    /// our offer is over
+    Over {
+        drag: Drag,
+        end: End,
+    },
+    /// the offer of the other device is over
+    Gone {
+        drag: Drag,
+        end: End,
+    },
+    Progress {
+        drag: Drag,
+        percent: u8,
+    },
+    Saved {
+        drag: Drag,
+        result: Result<u32, Unsaved>,
+    },
+    /// the connection could not be set up; try again
+    Retry,
+    /// the waiting for contents may be over
+    Look,
+}
+
+struct Outgoing {
+    /// the other device
+    device: String,
+    /// `None` while it is being made
+    offer: Option<Arc<OutgoingOffer>>,
+    dropped: bool,
+}
+
+impl Drop for Outgoing {
+    /// Others may still hold it.
+    fn drop(&mut self) {
+        if let Some(offer) = &self.offer {
+            offer.cancel();
+        }
+    }
+}
+
+struct Incoming {
+    offer: Arc<IncomingOffer>,
+    device: String,
+    saves: Saves,
+    /// the progress of each item that is being saved
+    shown: AllShown,
+}
+
+/// what became of the items of an offer that was dropped here
+#[derive(Default)]
+struct Saves {
+    running: u32,
+    saved: u32,
+    /// files that could not be read there
+    missing: u32,
+    failed: u32,
+    /// the first reason
+    why: Option<Unsaved>,
+    /// the offer is over
+    gone: bool,
+    /// since when nothing is being saved, after the drop
+    idle: Option<Instant>,
+}
+
+type AllShown = Arc<Mutex<HashMap<u32, Box<dyn Shown>>>>;
+
+pub struct Engine {
+    options: Options,
+    system: Arc<dyn System>,
+    app: Box<dyn Fn(FromFiles) + Send>,
+    events: Events,
+    flow: Flow,
+
+    reconnect: Option<ipc::Reconnect>,
+    service: Option<(u64, Requests)>,
+    /// as the service has told
+    names: Names,
+    peers: Vec<FilesPeer>,
+
+    links: Option<Links>,
+    backoff: Backoff,
+    problem: Option<String>,
+
+    outgoing: HashMap<Drag, Outgoing>,
+    incoming: HashMap<Drag, Incoming>,
+    transfers: Transfers,
+}
+
+impl Engine {
+    pub fn new(
+        options: Options,
+        system: Arc<dyn System>,
+        app: Box<dyn Fn(FromFiles) + Send>,
+        events: Events,
+    ) -> Self {
+        Self {
+            options,
+            system,
+            app,
+            events,
+            flow: Flow::default(),
+            reconnect: None,
+            service: None,
+            names: Names::default(),
+            peers: Vec::new(),
+            links: None,
+            backoff: Backoff::new(PAUSE.0, PAUSE.1),
+            problem: None,
+            outgoing: HashMap::new(),
+            incoming: HashMap::new(),
+            transfers: Transfers::default(),
+        }
+    }
+
+    /// until the app is gone
+    pub async fn run(mut self, mut events: UnboundedReceiver<Any>) {
+        (self.app)(FromFiles::Problem(None));
+        while self.step(&mut events).await {}
+        self.end(events).await;
+    }
+
+    async fn step(&mut self, events: &mut UnboundedReceiver<Any>) -> bool {
+        let deadline = self.flow.deadline();
+        let tick = async {
+            match deadline {
+                Some(deadline) => sleep_until(deadline.into()).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            // what has already happened counts before a time that is over
+            biased;
+            event = events.recv() => match event {
+                None | Some(Any::AppGone) => return false,
+                Some(event) => self.handle(event),
+            },
+            () = tick => self.flow(Input::Tick),
+        }
+        true
+    }
+
+    /// Nothing is dragged or copied any more; gives it some time to clean up.
+    async fn end(mut self, mut events: UnboundedReceiver<Any>) {
+        self.flow(Input::ServiceLost);
+        self.request(FrontendRequest::FilesReady(None));
+        self.outgoing.clear();
+        for incoming in self.incoming.values() {
+            incoming.offer.cancel();
+        }
+        let saving = |engine: &Self| engine.incoming.values().any(|i| i.saves.running > 0);
+        let _ = timeout(FAREWELL, async {
+            while (saving(&self) || !self.flow.is_idle()) && self.step(&mut events).await {}
+            if let Some(links) = self.links.take() {
+                let endpoint = links.endpoint();
+                drop(links);
+                endpoint.close().await;
+            }
+        })
+        .await;
+        // what was told to the service is written on another thread
+        sleep(Duration::from_millis(20)).await;
+    }
+
+    fn handle(&mut self, event: Any) {
+        match event {
+            Any::App(ToFiles::Connect) => match &self.reconnect {
+                Some(reconnect) => reconnect.soon(),
+                None => match (self.options.connect)(self.events.clone()) {
+                    Ok(reconnect) => self.reconnect = Some(reconnect),
+                    Err(e) => self.set_problem(Some(format!("It cannot work: {e}."))),
+                },
+            },
+            Any::App(ToFiles::Cancel(id)) => self.cancel(id),
+            // see `step`
+            Any::AppGone => {}
+            Any::Service(event) => self.service(event),
+            Any::System(event) => self.system(event),
+            Any::Link(event) => self.link(event),
+            Any::Transfer(event) => self.transfer(event),
+        }
+    }
+
+    fn flow(&mut self, input: Input) {
+        for output in self.flow.handle(input, Instant::now()) {
+            self.carry_out(output);
+        }
+    }
+
+    fn carry_out(&mut self, output: Output) {
+        match output {
+            Output::Service(request) => {
+                log::debug!("{request:?}");
+                self.request(request);
+            }
+            Output::Catch(drag) => self.system.command(Command::Catch(drag)),
+            Output::LetGo(drag) => self.system.command(Command::LetGo(drag)),
+            Output::Card { drag, device } => {
+                let title = format!("Files from {}", self.names.of(&device));
+                self.system.command(Command::Card { drag, title });
+            }
+            Output::Fill(drag) => match self.incoming.get(&drag) {
+                Some(incoming) => {
+                    let items = incoming.offer.summary().items;
+                    let items = incoming.offer.entries(0..items).into_iter();
+                    let items = items.map(|entry| Item {
+                        name: entry.name,
+                        folder: entry.folder,
+                    });
+                    let items = items.collect();
+                    self.system.command(Command::Fill { drag, items });
+                }
+                None => self.flow(Input::OfferGone { drag }),
+            },
+            Output::Cancel { drag, release } => {
+                self.system.command(Command::Cancel { drag, release });
+            }
+            Output::Offer {
+                drag,
+                device,
+                paths,
+            } => self.offer(drag, device, paths),
+            // dropping it ends the offer
+            Output::Withdraw(drag) => drop(self.outgoing.remove(&drag)),
+            Output::Refuse(drag) => {
+                if let Some(incoming) = self.incoming.remove(&drag) {
+                    incoming.offer.refuse();
+                }
+            }
+        }
+    }
+
+    // --- the service ---
+
+    fn request(&mut self, request: FrontendRequest) {
+        let Some((session, requests)) = &self.service else {
+            return;
+        };
+        if !requests(request) {
+            let session = *session;
+            log::warn!("the service does not take requests");
+            self.service_lost(session);
+        }
+    }
+
+    fn service_lost(&mut self, session: u64) {
+        if self.service.take_if(|(s, _)| *s == session).is_some() {
+            if let Some(reconnect) = &self.reconnect {
+                reconnect.session_over(session);
+            }
+            // Connections and copies go on: what is allowed cannot change without the service.
+            self.flow(Input::ServiceLost);
+        }
+    }
+
+    fn service(&mut self, event: service::Event) {
+        match event {
+            service::Event::Connected { session, requests } => {
+                if let Some((old, _)) = self.service {
+                    self.service_lost(old);
+                }
+                self.service = Some((session, requests));
+                self.request(FrontendRequest::Sync);
+                self.ready();
+            }
+            service::Event::Lost { session } => self.service_lost(session),
+            service::Event::Said { session, event } => {
+                if self.service.as_ref().is_some_and(|(s, _)| *s == session) {
+                    self.service_event(*event);
+                }
+            }
+        }
+    }
+
+    fn service_event(&mut self, event: FrontendEvent) {
+        match event {
+            FrontendEvent::AuthorizedUpdated(allowed) => {
+                self.names.typed = allowed;
+                let allowed = self.allowed();
+                if let Some(links) = &mut self.links {
+                    links.set_allowed(allowed);
+                }
+            }
+            FrontendEvent::PublicKeyFingerprint(own) => {
+                self.names.own_fingerprint = Some(own);
+                self.connect();
+            }
+            FrontendEvent::DeviceNames { own, given } => {
+                self.names.own = own;
+                self.names.given = given;
+            }
+            FrontendEvent::FilesPeers(peers) => {
+                self.peers = peers;
+                if let Some(links) = &mut self.links {
+                    links.set_peers(&self.peers);
+                }
+            }
+            FrontendEvent::DragAtEdge {
+                drag,
+                fingerprint: device,
+            } => {
+                let reachable = self.session(&device).is_some();
+                self.flow(Input::AtEdge {
+                    drag,
+                    device,
+                    reachable,
+                });
+            }
+            FrontendEvent::DragArrived {
+                drag,
+                fingerprint: device,
+            } => self.flow(Input::Arrived { drag, device }),
+            FrontendEvent::DragCancelled { drag } => self.flow(Input::Cancelled { drag }),
+            _ => {}
+        }
+    }
+
+    /// tell the service, if it is
+    fn ready(&mut self) {
+        if let Some(links) = &self.links {
+            let port = if self.options.announce {
+                links.port()
+            } else {
+                0
+            };
+            self.request(FrontendRequest::FilesReady(Some(port)));
+        }
+    }
+
+    // --- the other devices ---
+
+    fn allowed(&self) -> HashSet<Fingerprint> {
+        let allowed = self.names.typed.keys();
+        allowed.filter_map(|device| device.parse().ok()).collect()
+    }
+
+    fn session(&self, device: &str) -> Option<Arc<file_transfer::Session>> {
+        self.links.as_ref()?.session(device)
+    }
+
+    /// With the certificate that the service uses. Nothing is listened on before it has said
+    /// which one that is.
+    fn connect(&mut self) {
+        let Some(own) = self.names.own_fingerprint.clone() else {
+            return;
+        };
+        let is_own = |fingerprint: Fingerprint| own.parse().is_ok_and(|own| fingerprint == own);
+        if self.links.as_ref().is_some_and(|l| is_own(l.fingerprint())) {
+            return self.ready();
+        }
+        self.links = None;
+        let identity = (self.options.certificate)().map_err(|e| e.to_string());
+        let started = identity.and_then(|identity| {
+            if !is_own(identity.fingerprint()) {
+                return Err("it is not the one the service uses".to_owned());
+            }
+            Links::start(
+                identity,
+                self.options.listen,
+                self.allowed(),
+                self.events.clone(),
+            )
+            .map_err(|e| e.to_string())
+        });
+        match started {
+            Ok(mut links) => {
+                links.set_peers(&self.peers);
+                self.links = Some(links);
+                self.backoff.reset();
+                self.set_problem(None);
+                self.ready();
+            }
+            Err(e) => {
+                log::error!("cannot connect to other devices with the certificate: {e}");
+                let problem = format!("The certificate of this device cannot be used: {e}.");
+                self.set_problem(Some(problem));
+                // it may only just be written
+                let (pause, events) = (self.backoff.next_delay(), self.events.clone());
+                tokio::spawn(async move {
+                    sleep(pause).await;
+                    events.transfer(Event::Retry);
+                });
+            }
+        }
+    }
+
+    fn link(&mut self, event: link::Event) {
+        match event {
+            link::Event::Connected(connection) => {
+                if let Some(links) = &mut self.links {
+                    links.connected(connection);
+                }
+            }
+            link::Event::Lost { device, id } => {
+                if let Some(links) = &mut self.links {
+                    links.lost(device, id);
+                }
+            }
+            link::Event::Offer(offer) => self.offered(offer),
+        }
+    }
+
+    // --- files that leave this device ---
+
+    fn offer(&mut self, drag: Drag, device: String, paths: Vec<PathBuf>) {
+        log::info!(
+            "offering {} item(s) to {}",
+            paths.len(),
+            device_names::short(&device)
+        );
+        let session = self.session(&device);
+        self.outgoing.insert(
+            drag,
+            Outgoing {
+                device,
+                offer: None,
+                dropped: false,
+            },
+        );
+        let (events, limit) = (self.events.clone(), self.options.limit.clone());
+        tokio::spawn(async move {
+            let options = OfferOptions {
+                expires: HOLD,
+                limit,
+                ..Default::default()
+            };
+            let result = match session {
+                Some(session) => session.offer_as(drag, paths, options).await,
+                None => Err(End::ConnectionLost("no connection".to_owned()).into()),
+            };
+            events.transfer(Event::Offered { drag, result });
+        });
+    }
+
+    /// our offer was made
+    fn follow(&mut self, drag: Drag, offer: OutgoingOffer) {
+        // if it was withdrawn meanwhile, this ends it
+        let Some(outgoing) = self.outgoing.get_mut(&drag) else {
+            return;
+        };
+        let offer = Arc::new(offer);
+        outgoing.offer = Some(offer.clone());
+        let events = self.events.clone();
+        tokio::spawn(async move {
+            if offer.dropped().await {
+                events.transfer(Event::Dropped { drag });
+                let mut progress = offer.progress();
+                while let Some(progress) = progress.next().await {
+                    let percent = transfers::percent(progress.total);
+                    events.transfer(Event::Progress { drag, percent });
+                }
+            }
+            let end = offer.ended().await;
+            events.transfer(Event::Over { drag, end });
+        });
+    }
+
+    // --- files that come to this device ---
+
+    fn offered(&mut self, offer: IncomingOffer) {
+        let (drag, device) = (offer.id(), offer.fingerprint().to_string());
+        if offer.summary().items as usize > MAX_ITEMS || self.incoming.contains_key(&drag) {
+            log::warn!("refusing an offer of {}", device_names::short(&device));
+            return offer.refuse();
+        }
+        let offer = Arc::new(offer);
+        let shown = AllShown::default();
+        tokio::spawn({
+            let (offer, shown, events) = (offer.clone(), shown.clone(), self.events.clone());
+            async move {
+                let mut watch = offer.progress();
+                // also ends when the offer is withdrawn before it was dropped
+                while let Some(progress) = watch.next().await {
+                    let percent = transfers::percent(progress.total);
+                    events.transfer(Event::Progress { drag, percent });
+                    let shown = lock(&shown);
+                    for (item, amount) in progress.items {
+                        if let Some(shown) = shown.get(&item) {
+                            shown.set(amount.bytes, amount.total_bytes);
+                        }
+                    }
+                }
+                let end = offer.ended().await;
+                events.transfer(Event::Gone { drag, end });
+            }
+        });
+        let incoming = Incoming {
+            offer,
+            device: device.clone(),
+            saves: Saves::default(),
+            shown,
+        };
+        self.incoming.insert(drag, incoming);
+        self.flow(Input::Offered { drag, device });
+    }
+
+    fn system(&mut self, event: system::Event) {
+        match event {
+            system::Event::Caught { drag, paths } => self.flow(Input::Caught { drag, paths }),
+            system::Event::NotCaught { drag } => self.flow(Input::NotCaught { drag }),
+            system::Event::CardShown { drag } => self.flow(Input::CardShown { drag }),
+            system::Event::Running { drag } => self.flow(Input::Running { drag }),
+            system::Event::Ended { drag, dropped } => {
+                log::debug!("the drag has ended, dropped: {dropped}");
+                self.flow(Input::Ended { drag, dropped });
+                // it would have been refused if that did not count
+                if let Some(incoming) = self.incoming.get_mut(&drag).filter(|_| dropped) {
+                    incoming.saves.rest();
+                    self.look_after(ASK);
+                }
+            }
+            system::Event::Save(save) => self.save(save),
+        }
+    }
+
+    fn save(&mut self, save: Save) {
+        let drag = save.drag;
+        // the first one may come before the drag is said to have ended
+        let allowed = self.flow.may_save(drag)
+            || self.incoming.get(&drag).is_some_and(|incoming| {
+                incoming.saves.idle.is_some() || incoming.saves.has_begun()
+            });
+        let Some(incoming) = self.incoming.get_mut(&drag).filter(|_| allowed) else {
+            return (save.done)(Err(Unsaved::Cancelled));
+        };
+        let name = self.names.of(&incoming.device);
+        if !incoming.saves.has_begun() {
+            // the other device shows it from now on as well
+            incoming.offer.dropped();
+            let items = incoming.offer.entries(0..incoming.offer.summary().items);
+            let folders = items.iter().filter(|item| item.folder).count() as u32;
+            let files = items.len() as u32 - folders;
+            log::info!(
+                "copying {} item(s) from {}",
+                items.len(),
+                device_names::short(&incoming.device)
+            );
+            self.transfers
+                .start(drag, name.clone(), true, (files, folders));
+        }
+        incoming.saves.running += 1;
+        incoming.saves.idle = None;
+        let saving = save_item(
+            incoming.offer.clone(),
+            (save.item, save.path),
+            self.system.clone(),
+            incoming.shown.clone(),
+        );
+        let events = self.events.clone();
+        tokio::spawn(async move {
+            let result = saving.await.map_err(|e| transfers::failed(&e, &name));
+            (save.done)(result.clone().map(|_| ()));
+            events.transfer(Event::Saved { drag, result });
+        });
+        self.tell();
+    }
+
+    fn saved(&mut self, drag: Drag, result: Result<u32, Unsaved>) {
+        let Some(incoming) = self.incoming.get_mut(&drag) else {
+            return;
+        };
+        let saves = &mut incoming.saves;
+        saves.running = saves.running.saturating_sub(1);
+        match result {
+            Ok(missing) => {
+                saves.saved += 1;
+                saves.missing = saves.missing.saturating_add(missing);
+            }
+            Err(why) => {
+                saves.failed += 1;
+                saves.why.get_or_insert(why);
+            }
+        }
+        saves.rest();
+        if saves.running == 0 {
+            let all = saves.saved + saves.failed >= incoming.offer.summary().items;
+            match all || saves.gone {
+                true => self.finish(drag),
+                false => self.look_after(REST),
+            }
+        }
+    }
+
+    /// Everything that was asked for is saved or has failed.
+    fn finish(&mut self, drag: Drag) {
+        let Some(Incoming { offer, saves, .. }) = self.incoming.remove(&drag) else {
+            return;
+        };
+        match saves.why {
+            None => {
+                self.transfers.copied(drag, saves.missing);
+                tokio::spawn(async move { offer.done().await });
+            }
+            Some(why) => {
+                match &why {
+                    Unsaved::Cancelled => {
+                        log::info!("copying was cancelled");
+                        offer.cancel();
+                    }
+                    // the reason has no names in it but that of the device
+                    Unsaved::Failed(_) => {
+                        log::warn!("not everything could be copied");
+                        offer.fail();
+                    }
+                }
+                self.transfers.unsaved(drag, why);
+            }
+        }
+        self.tell();
+    }
+
+    fn look_after(&self, pause: Duration) {
+        let events = self.events.clone();
+        tokio::spawn(async move {
+            sleep(pause + Duration::from_millis(10)).await;
+            events.transfer(Event::Look);
+        });
+    }
+
+    /// end offers that nothing is asked of any more
+    fn look(&mut self) {
+        let waited = |(drag, incoming): (&Drag, &Incoming)| {
+            let saves = &incoming.saves;
+            let limit = if saves.has_begun() { REST } else { ASK };
+            saves.idle.filter(|idle| idle.elapsed() >= limit)?;
+            Some((*drag, saves.has_begun()))
+        };
+        let over: Vec<_> = self.incoming.iter().filter_map(waited).collect();
+        for (drag, has_begun) in over {
+            if has_begun {
+                self.finish(drag);
+            } else if let Some(incoming) = self.incoming.remove(&drag) {
+                log::info!("the files were dropped, but not asked for");
+                incoming.offer.refuse();
+            }
+        }
+    }
+
+    // --- both ---
+
+    fn transfer(&mut self, event: Event) {
+        match event {
+            Event::Offered {
+                drag,
+                result: Ok(offer),
+            } => self.follow(drag, offer),
+            Event::Offered {
+                drag,
+                result: Err(e),
+            } => {
+                if let Some(outgoing) = self.outgoing.remove(&drag) {
+                    let name = self.names.of(&outgoing.device);
+                    let why = transfers::failed(&e, &name);
+                    log::warn!("the files cannot be offered");
+                    self.transfers.start(drag, name, false, (0, 0));
+                    self.transfers.unsaved(drag, why);
+                    self.tell();
+                }
+                self.flow(Input::OfferFailed { drag });
+            }
+            Event::Dropped { drag } => {
+                self.flow(Input::OfferDone { drag });
+                if let Some(outgoing) = self.outgoing.get_mut(&drag) {
+                    outgoing.dropped = true;
+                    let chosen = outgoing.offer.as_ref().map(|offer| offer.chosen());
+                    let name = self.names.of(&outgoing.device);
+                    self.transfers
+                        .start(drag, name, false, chosen.unwrap_or_default());
+                    self.tell();
+                }
+            }
+            Event::Progress { drag, percent } => {
+                if self.transfers.progress(drag, percent) {
+                    self.tell();
+                }
+            }
+            Event::Over { drag, end } => {
+                self.flow(Input::OfferDone { drag });
+                let Some(outgoing) = self.outgoing.remove(&drag) else {
+                    return;
+                };
+                let name = self.names.of(&outgoing.device);
+                // The end can overtake the message that they were dropped, and nothing fails
+                // there before that.
+                if !outgoing.dropped && end == End::PeerFailed {
+                    let chosen = outgoing.offer.as_ref().map(|offer| offer.chosen());
+                    let chosen = chosen.unwrap_or_default();
+                    self.transfers.start(drag, name.clone(), false, chosen);
+                    self.transfers.unsaved(drag, transfers::ended(&end, &name));
+                    return self.tell();
+                }
+                let changed = match end {
+                    // before the drop, it is only a drag that was cancelled
+                    _ if !outgoing.dropped => false,
+                    End::Done => {
+                        // the links and special files among them are never offered
+                        let failed = |left: &file_transfer::LeftOut| {
+                            use file_transfer::Reason::{Changed, Unreadable};
+                            matches!(left.reason, Changed | Unreadable)
+                        };
+                        let left_out = outgoing.offer.as_ref().map(|offer| offer.left_out());
+                        let left_out = left_out.unwrap_or_default();
+                        let missing = left_out.iter().filter(|left| failed(left)).count();
+                        self.transfers.copied(drag, missing as u32)
+                    }
+                    end => self.transfers.unsaved(drag, transfers::ended(&end, &name)),
+                };
+                if changed {
+                    self.tell();
+                }
+            }
+            Event::Gone { drag, end } => {
+                let Some(incoming) = self.incoming.get_mut(&drag) else {
+                    return;
+                };
+                incoming.saves.gone = true;
+                // what is being saved fails by itself, and says why
+                if incoming.saves.running > 0 {
+                    return;
+                }
+                if incoming.saves.has_begun() {
+                    let name = self.names.of(&incoming.device);
+                    let why = transfers::ended(&end, &name);
+                    incoming.saves.why.get_or_insert(why);
+                    return self.finish(drag);
+                }
+                self.incoming.remove(&drag);
+                self.flow(Input::OfferGone { drag });
+            }
+            Event::Saved { drag, result } => self.saved(drag, result),
+            Event::Retry => self.connect(),
+            Event::Look => self.look(),
+        }
+    }
+
+    /// wanted by the user, in the window
+    fn cancel(&mut self, drag: Drag) {
+        if self.outgoing.get(&drag).is_some_and(|o| o.dropped) {
+            // not shown as running any more at once; the offer ends as it is dropped
+            self.outgoing.remove(&drag);
+            self.transfers.unsaved(drag, Unsaved::Cancelled);
+            self.tell();
+        }
+        if let Some(incoming) = self.incoming.get(&drag) {
+            // what is being saved ends, and cleans up
+            incoming.offer.cancel();
+        }
+    }
+
+    fn tell(&self) {
+        (self.app)(FromFiles::Transfers(self.transfers.list().to_vec()));
+    }
+
+    fn set_problem(&mut self, problem: Option<String>) {
+        if self.problem != problem {
+            self.problem.clone_from(&problem);
+            (self.app)(FromFiles::Problem(problem));
+        }
+    }
+}
+
+impl Saves {
+    fn has_begun(&self) -> bool {
+        self.running > 0 || self.saved > 0 || self.failed > 0
+    }
+
+    /// wait for the next one from now on, unless something is being saved
+    fn rest(&mut self) {
+        if self.running == 0 {
+            self.idle = Some(Instant::now());
+        }
+    }
+}
+
+/// Returns how many files are missing.
+async fn save_item(
+    offer: Arc<IncomingOffer>,
+    (item, path): (u32, PathBuf),
+    system: Arc<dyn System>,
+    all: AllShown,
+) -> Result<u32, Error> {
+    /// its progress is hidden when the saving ends, however it does
+    struct Hide(AllShown, u32);
+    impl Drop for Hide {
+        fn drop(&mut self) {
+            lock(&self.0).remove(&self.1);
+        }
+    }
+    let _hide = Hide(all.clone(), item);
+    let saving = offer.save_item(item, &path);
+    tokio::pin!(saving);
+    let mut is_shown = false;
+    let saved = loop {
+        tokio::select! {
+            saved = &mut saving => break saved?,
+            // until it is known where the placeholder is
+            () = sleep(Duration::from_millis(20)), if !is_shown => {
+                if let Some(placeholder) = offer.placeholder(item) {
+                    is_shown = true;
+                    let weak = Arc::downgrade(&offer);
+                    // one item is not cancelled alone: they were dropped together
+                    let cancel = Box::new(move || {
+                        if let Some(offer) = weak.upgrade() {
+                            offer.cancel();
+                        }
+                    });
+                    if let Some(shown) = system.show_progress(&placeholder, cancel) {
+                        lock(&all).insert(item, shown);
+                    }
+                }
+            }
+        }
+    };
+    Ok(u32::try_from(saved.missing.len()).unwrap_or(u32::MAX))
+}
+
+/// only plain inserts and removals happen while it is locked
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The one the service uses, which creates it when it is started for the first time.
+pub fn certificate() -> io::Result<Identity> {
+    let config = paths::config_file(cfg!(windows), |key| std::env::var(key).ok())
+        .ok_or_else(|| io::Error::other("it cannot be located"))?;
+    let text = fs::read_to_string(&config).unwrap_or_default();
+    Identity::load(&certificate_path(&config, &text)).map_err(io::Error::other)
+}
+
+/// `cert_path` in the config file, or `lan-mouse.pem` next to it
+fn certificate_path(config: &Path, text: &str) -> PathBuf {
+    #[derive(serde::Deserialize)]
+    struct Config {
+        cert_path: Option<PathBuf>,
+    }
+    let configured = toml::from_str::<Config>(text).ok();
+    configured
+        .and_then(|config| config.cert_path)
+        .unwrap_or_else(|| config.with_file_name(CERTIFICATE))
+}
+
+/// `CERT_FILE_NAME` in the service's `src/config.rs`
+const CERTIFICATE: &str = "lan-mouse.pem";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_certificate_is_where_the_service_has_it() {
+        let config = Path::new("/home/me/.config/lan-mouse/config.toml");
+        let default = Path::new("/home/me/.config/lan-mouse/lan-mouse.pem");
+        for text in ["", "port = 4242\n[incoming.default]\n", "not toml"] {
+            assert_eq!(certificate_path(config, text), default);
+        }
+        let text = "cert_path = \"/elsewhere/own.pem\"\nport = 1\n[[clients]]\n";
+        assert_eq!(
+            certificate_path(config, text),
+            Path::new("/elsewhere/own.pem")
+        );
+    }
+}

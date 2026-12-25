@@ -9,6 +9,8 @@ pub struct Settings {
     /// the user stopped the service; it stays stopped until it is started again
     pub stopped: bool,
     pub detailed_logs: bool,
+    /// files are dragged between this device and the others
+    pub drag_files: bool,
 }
 
 impl Settings {
@@ -42,11 +44,14 @@ mod tests {
     fn round_trip() {
         for stopped in [false, true] {
             for detailed_logs in [false, true] {
-                let settings = Settings {
-                    stopped,
-                    detailed_logs,
-                };
-                assert_eq!(Settings::decode(&settings.encode()), Some(settings));
+                for drag_files in [false, true] {
+                    let settings = Settings {
+                        stopped,
+                        detailed_logs,
+                        drag_files,
+                    };
+                    assert_eq!(Settings::decode(&settings.encode()), Some(settings));
+                }
             }
         }
     }

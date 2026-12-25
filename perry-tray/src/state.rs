@@ -210,9 +210,9 @@ impl State {
             // for the settings window
             FrontendEvent::Incoming(_)
             | FrontendEvent::IncomingSynced { .. }
-            | FrontendEvent::LastSync(_) => {}
-            // for the file helper
-            FrontendEvent::FilesPeers(_)
+            | FrontendEvent::LastSync(_)
+            // for the helper for files
+            | FrontendEvent::FilesPeers(_)
             | FrontendEvent::DragAtEdge { .. }
             | FrontendEvent::DragArrived { .. }
             | FrontendEvent::DragCancelled { .. } => {}
@@ -441,6 +441,7 @@ impl State {
         &self,
         settled: bool,
         settings: &Settings,
+        files: Option<control::Files>,
         service_log: &Path,
         app_log: &Path,
     ) -> control::Status {
@@ -460,6 +461,7 @@ impl State {
             permissions: self.permissions,
             pending: self.pending.clone(),
             error: self.error().map(str::to_owned),
+            files,
             service_log: service_log.to_owned(),
             app_log: app_log.to_owned(),
         }
@@ -985,10 +987,10 @@ mod tests {
         state.set_uac_helper_busy(true);
         state.set_error("boom");
         let settings = Settings {
-            stopped: false,
             detailed_logs: true,
+            ..Default::default()
         };
-        let status = state.window_status(false, &settings, Path::new("s"), Path::new("a"));
+        let status = state.window_status(false, &settings, None, Path::new("s"), Path::new("a"));
         let expected = control::Status {
             service: Service::Running,
             trouble: None,
@@ -1002,6 +1004,7 @@ mod tests {
             permissions: None,
             pending: vec!["aa".to_owned()],
             error: Some("boom".to_owned()),
+            files: None,
             service_log: "s".into(),
             app_log: "a".into(),
         };
