@@ -6,7 +6,7 @@
 ## Decision
 
 1. **One helper process, `perry --files`,** started by the app while "Drag files between devices" is on. It owns everything about files: its nearly invisible windows, the native drag, and the connection for the contents (`peer-link`, `file-transfer`). So no contents and no paths ever pass through the app, the service or their interfaces. If it crashes, input goes on. Its main thread runs the system's event loop, a tokio runtime runs the network.
-2. **It talks to the service over `lan-mouse-ipc`** like the window does, and to the app over stdin and stdout (one JSON value per line) about switches, progress and errors. What goes over `lan-mouse-ipc` is harmless if another local program sends it: no names, no paths, only "there is a drag".
+2. **It talks to the service over `lan-mouse-ipc`** like the window does, and to the app over stdin and stdout (one JSON value per line) about switches, progress and errors. What goes over `lan-mouse-ipc` is harmless if another local program sends it: no names, no paths, only "there is a drag". At most, such a program can take the helper's place and so keep dragging off until Perry restarts.
 3. **One switch for all allowed devices**, off until it is turned on, on both machines. Files only go where the user drags them, so there is none per device.
 
 ## How it goes
@@ -35,7 +35,7 @@ user lets go                               ----> service: injects the release
 
 - **Not files** (text, a window, a selection): the helper answers `LeaveDrag`, or nothing within 600 ms. Nothing happens and the pointer stays, as today.
 - **Limits:** without `DragReady` within 500 ms, or `DragRuns` within 500 ms after the press, the service gives the drag up: what it kept back is dropped, and a button it has pressed is released only after the helper has cancelled.
-- **Cancelling:** Escape on either keyboard, the end of the visit, a lost connection, or the helper. The service sends `DragCancelled`, waits for `DragEnded` (at most 200 ms) and only then releases the button, so that nothing is dropped by accident. On Windows the source cancels through `QueryContinueDrag`, as injected Escape does not.
+- **Cancelling:** Escape on either keyboard, the end of the visit, a lost connection, or the helper. The service sends `DragCancelled`, waits for `DragEnded` (at most 200 ms) and only then releases the button, so that nothing is dropped by accident. The one exception: if the emulation itself fails during a drag, it releases everything at once, and the files are dropped where the pointer is. On Windows the source cancels through `QueryContinueDrag`, as injected Escape does not.
 - **On the source** `DragCancelled` answers a `TakeDrag` that cannot be followed: later than 2 s, or the user has let go meanwhile. It also comes if the pointer is back before the release. The helper then withdraws its offer; no `DragEnded` is needed.
 - **The end of the helper's connection** to the service counts as `FilesReady(None)`.
 - **The left button alone** starts a drag, held on either machine, see below.

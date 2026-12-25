@@ -162,10 +162,29 @@ To check on both machines: menu texts, Start/Stop/Restart; Stop survives quittin
 
 Asked for 2026-12-16. Design and order: [ADR 0007](decisions/0007-sound-camera-files.md).
 
-Dragging files comes first: [ADR 0008](decisions/0008-dragging-files.md). The probes on both machines have answered what can be done (ADR 0007, "Found out"); only the Mac's top edge has not been tried.
+Dragging files comes first: [ADR 0008](decisions/0008-dragging-files.md). Built for both systems and both directions, and reviewed on 2026-12-25 (the service and the helper `perry --files` apart; no blocking or high findings, the medium and six of the low ones fixed, two low ones written down in the ADR). Off by default: "Drag files between devices" on the page General, on both machines.
 
-- **Files**: new crates, perry-tray/, small hooks in src/
-- **Status**: Active (step 1 under way)
+To check on the machines, in this order:
+- **Before switching it on:** crossing, dragging windows, selecting text up to the edge, and clicks are as before.
+- **Switch on:** no new permission prompt, window or Dock icon; the Mac's firewall may ask, as the helper listens.
+- **PC to Mac and Mac to PC,** each with the Mac's trackpad and with the PC's mouse: one file, several, a folder with subfolders and empty parts, a file over 4 GB; into a folder and onto the desktop. Also over the taskbar and on a display with another scaling. The log says how long taking over took ("came over the window after … ms"; the limit is 480 ms).
+- **Nothing happens** with a window, selected text, a browser picture or a mail attachment at the edge, or when letting go early.
+- **Cancelling:** Escape on either keyboard, in Explorer or Finder, in either Perry window, switching it off, quitting. No card, held button or partial file is left.
+- **Errors:** network cut during a copy; a full or removed drive on the PC (Perry must say "Files not copied", not "Copied"); an administrator window under the pointer.
+- **Letting go just as the card appears** when dragging back to the device in control: dropped or cancelled, nothing held.
+- `Get-Content <file> -Stream Zone.Identifier` on a received file shows zone 3.
+
+Known: with swapped mouse buttons on Windows the press reaches the card as a right click (`input-emulation` injects the physical left button); promised files are left alone; two Windows machines cannot exchange files; paths over 259 characters within a drag are left out.
+
+- **Files**: src/files/, perry-tray/src/drag/, peer-link/, file-transfer/, input-capture/src/hand.rs
+- **Status**: Active (dragging files: to be tested on both machines; then sound and camera)
+
+### [P1] Take over upstream's release of 2026-12-24
+
+69 commits since our base. Of interest: Windows capture from raw input (may matter for losing control in fullscreen apps), pointer stranded off screen after a display change and barrier crossing on macOS, scroll accumulation, releasing buttons when a peer leaves, IPC on Windows. Several overlap with Perry's own changes, so after the test of dragging files.
+
+- **Files**: input-capture/, input-emulation/, lan-mouse-ipc/, src/
+- **Status**: Ready
 
 ### [P1] Device names, and finding a device again
 

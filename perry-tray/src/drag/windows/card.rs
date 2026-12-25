@@ -30,7 +30,7 @@ use windows::Win32::{
     },
     UI::{
         Shell::{CLSID_DragDropHelper, IDragSourceHelper, SHDRAGIMAGE},
-        WindowsAndMessaging::{SetTimer, WM_LBUTTONDOWN, WM_PAINT, WM_TIMER},
+        WindowsAndMessaging::{KillTimer, SetTimer, WM_LBUTTONDOWN, WM_PAINT, WM_TIMER},
     },
 };
 use windows_core::{BOOL, Error, HRESULT, Result, implement};
@@ -374,6 +374,9 @@ impl Card {
         let result = unsafe { DoDragDrop(&data, &source, DROPEFFECT_COPY, &mut effect) };
         drop(source);
         self.window.hide();
+        // there is nothing to follow or to move any more, however long the copying takes
+        // SAFETY: our own window
+        let _ = unsafe { KillTimer(Some(self.window.0), 1) };
         // A target that works in the background may not say yet what it does.
         let taken = effect != DROPEFFECT_NONE || state.in_operation.get();
         let dropped = result == DRAGDROP_S_DROP && taken;

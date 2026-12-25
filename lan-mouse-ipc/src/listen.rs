@@ -136,6 +136,8 @@ impl AsyncFrontendListener {
                 tokio::time::timeout(FRONTEND_SEND_TIMEOUT, tx.write_all(json.as_bytes())).await;
             if !matches!(sent, Ok(Ok(()))) {
                 keep.push(false);
+                // It would not notice otherwise, as the other half keeps the connection.
+                let _ = tokio::time::timeout(FRONTEND_SEND_TIMEOUT, tx.shutdown()).await;
                 self.files_cut_off |= self.files == Some(*id);
                 continue;
             }
@@ -267,5 +269,21 @@ mod tests {
         assert_eq!(next(&mut listener).await, FrontendRequest::Create);
         send(&mut new, &GONE).await;
         assert_eq!(next(&mut listener).await, GONE);
+    }
+
+    #[tokio::test]
+    async fn a_frontend_that_is_cut_off_notices_it() {
+        use tokio::io::AsyncReadExt;
+        let mut listener = listener("cut-off");
+        let mut helper = connect(&mut listener).await;
+        send(&mut helper, &READY).await;
+        assert_eq!(next(&mut listener).await, READY);
+        // more than fits while nothing is read
+        let long = FrontendEvent::PublicKeyFingerprint("x".repeat(4 << 20));
+        listener.broadcast(long).await;
+        assert_eq!(next(&mut listener).await, GONE);
+        let limit = std::time::Duration::from_secs(5);
+        let end = tokio::time::timeout(limit, helper.read_to_end(&mut vec![])).await;
+        assert!(end.is_ok(), "it still waits for events");
     }
 }

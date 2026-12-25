@@ -182,6 +182,8 @@ struct Reads {
     whole: HashSet<u32>,
     /// not read to the end
     partly: HashSet<u32>,
+    /// files that could not be read, unless that worked later
+    failed: Vec<(u32, Unsaved)>,
     /// what the target says about it
     finished: Option<Result<(), Unsaved>>,
 }
@@ -761,20 +763,28 @@ impl Engine {
         match read {
             Read::Whole => {
                 reads.partly.remove(&entry);
+                reads.failed.retain(|(failed, _)| *failed != entry);
                 reads.whole.insert(entry);
             }
-            Read::Partly if reads.whole.contains(&entry) => {}
+            Read::Partly | Read::Failed(_) if reads.whole.contains(&entry) => {}
             Read::Partly => {
                 reads.partly.insert(entry);
             }
-            Read::Failed(why) => {
-                saves.why.get_or_insert(why);
-            }
+            Read::Failed(why) => reads.failed.push((entry, why)),
         }
-        // The target may say that it is done before it lets go of the last file, and need not
-        // say it at all if there is nothing more to read.
-        if saves.running == 0 && (reads.finished.is_some() || reads.is_whole() || saves.gone) {
-            self.finish_reads(drag);
+        if saves.running > 0 {
+            return;
+        }
+        // The target may say that it is done before it lets go of the last file.
+        if reads.finished.is_some() || saves.gone {
+            return self.finish_reads(drag);
+        }
+        // What was read may still fail to be written, so the target has the last word. Some
+        // never say it.
+        let is_whole = reads.is_whole();
+        saves.rest();
+        if is_whole {
+            self.look_after(REST);
         }
     }
 
@@ -802,7 +812,7 @@ impl Engine {
         }
     }
 
-    /// Decides what became of all files together.
+    /// Decides what became of all files together, also if the system saved them itself.
     fn finish_reads(&mut self, drag: Drag) {
         let Some(incoming) = self.incoming.get_mut(&drag) else {
             return;
@@ -810,11 +820,12 @@ impl Engine {
         let saves = &mut incoming.saves;
         if let Some(reads) = &saves.reads {
             saves.missing = reads.about.map_or(0, |about| about.left_out);
-            if saves.why.is_none() && !reads.is_whole() {
+            if saves.why.is_none() {
+                let failed = reads.failed.first().map(|(_, why)| why.clone());
                 let said = reads.finished.clone().and_then(Result::err);
                 // without a word, but not everything was wanted
                 let left = (!reads.partly.is_empty()).then_some(Unsaved::Cancelled);
-                saves.why = said.or(left);
+                saves.why = failed.or(said).or(left);
             }
         }
         self.finish(drag);
@@ -902,8 +913,9 @@ impl Engine {
     fn look(&mut self) {
         let waited = |(drag, incoming): (&Drag, &Incoming)| {
             let saves = &incoming.saves;
-            // a target that reads says when it is done
-            if saves.reads.is_some() {
+            // a target that reads says when it is done, or has at least read everything
+            let is_awaited = |reads: &Reads| !saves.has_begun() || !reads.is_whole();
+            if saves.running > 0 || saves.reads.as_ref().is_some_and(is_awaited) {
                 return None;
             }
             let limit = if saves.has_begun() { REST } else { ASK };
@@ -913,7 +925,7 @@ impl Engine {
         let over: Vec<_> = self.incoming.iter().filter_map(waited).collect();
         for (drag, has_begun) in over {
             if has_begun {
-                self.finish(drag);
+                self.finish_reads(drag);
             } else if let Some(incoming) = self.incoming.remove(&drag) {
                 log::info!("the files were dropped, but not asked for");
                 incoming.offer.refuse();
@@ -1004,11 +1016,19 @@ impl Engine {
                 if incoming.saves.running > 0 && incoming.saves.reads.is_none() {
                     return;
                 }
-                if incoming.saves.has_begun() {
+                let has_begun = incoming.saves.has_begun();
+                // dropped, but nothing was asked for yet: the user still waits for the files
+                if has_begun || incoming.saves.idle.is_some() {
                     let name = self.names.of(&incoming.device);
-                    let why = transfers::ended(&end, &name);
-                    incoming.saves.why.get_or_insert(why);
-                    return self.finish(drag);
+                    // nothing more is needed from there once everything was read
+                    if !incoming.saves.reads.as_ref().is_some_and(Reads::is_whole) {
+                        let why = transfers::ended(&end, &name);
+                        incoming.saves.why.get_or_insert(why);
+                    }
+                    if !has_begun {
+                        self.transfers.start(drag, name, true, incoming.chosen());
+                    }
+                    return self.finish_reads(drag);
                 }
                 self.incoming.remove(&drag);
                 self.flow(Input::OfferGone { drag });

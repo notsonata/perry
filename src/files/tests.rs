@@ -141,3 +141,23 @@ async fn both_sides_learn_about_the_helper_and_its_end() {
     })
     .await
 }
+
+#[tokio::test]
+async fn a_helper_that_comes_back_as_it_was_is_told_again() {
+    let files = files(&["a"]);
+    let datagram = [ANNOUNCEMENT, VERSION, 0, 7];
+    let old = Instant::now() - FORGET;
+    assert!(files.received(&datagram, 1, "a", ADDR, Instant::now()));
+    assert_eq!(changed(&files).await, [peer("a", 7)]);
+    // nothing was heard of it for a while
+    files.0.announced.borrow_mut()[0].at = old;
+    files.check();
+    assert_eq!(changed(&files).await, []);
+    // somebody waits already when it is back
+    let back = async {
+        tokio::task::yield_now().await;
+        assert!(files.received(&datagram, 1, "a", ADDR, Instant::now()));
+    };
+    let (peers, ()) = tokio::join!(changed(&files), back);
+    assert_eq!(peers, [peer("a", 7)]);
+}

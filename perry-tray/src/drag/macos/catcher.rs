@@ -63,6 +63,13 @@ impl Catcher {
         current.take_if(|current| drag.is_none_or(|drag| current.drag == drag))
     }
 
+    fn may_hide(&self) -> bool {
+        let current = self.current.borrow();
+        current
+            .as_ref()
+            .is_none_or(|current| current.catch.may_hide())
+    }
+
     fn middle(&self) -> NSPoint {
         let frame = self.panel.frame();
         NSPoint::new(
@@ -108,6 +115,10 @@ fn paths(board: &NSPasteboard) -> Vec<PathBuf> {
 
 impl Main {
     pub fn catch(&self, drag: Drag) {
+        // A release that is on its way still needs the panel.
+        if !self.catcher.may_hide() {
+            return self.events.system(Event::NotCaught { drag });
+        }
         if self.catcher.take(None).is_some() {
             self.catcher.panel.orderOut(None);
         }
@@ -131,13 +142,7 @@ impl Main {
 
     pub fn let_go(&self, drag: Drag) {
         // A release that is on its way has to find our window; the drop or the timeout hides it.
-        let may_hide = {
-            let current = self.catcher.current.borrow();
-            current
-                .as_ref()
-                .is_none_or(|current| current.catch.may_hide())
-        };
-        if may_hide && self.catcher.take(Some(drag)).is_some() {
+        if self.catcher.may_hide() && self.catcher.take(Some(drag)).is_some() {
             self.catcher.panel.orderOut(None);
         }
     }

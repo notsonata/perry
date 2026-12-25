@@ -122,8 +122,10 @@ impl Files {
         let mut announced = self.0.announced.borrow_mut();
         match announced.iter_mut().find(|a| a.conn == conn) {
             Some(known) => {
-                known.at = now;
-                if known.peer == peer {
+                let before = std::mem::replace(&mut known.at, now);
+                // after a pause it counted as gone, also if it is the same as before
+                let was_gone = now.saturating_duration_since(before) >= FORGET;
+                if known.peer == peer && !was_gone {
                     return true;
                 }
                 known.peer = peer;

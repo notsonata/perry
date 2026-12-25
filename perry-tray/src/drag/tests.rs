@@ -782,3 +782,80 @@ async fn a_target_that_does_not_read_all_is_not_taken_for_a_copy() {
     let state = source.over().await.state;
     assert!(!matches!(state, TransferState::Copied { .. }), "{state:?}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_was_read_but_not_written_is_not_copied() {
+    let (mut source, mut target) = pair().await;
+    let file = source.large("file", 1000);
+    source.take(&target, vec![file]).await;
+    target.arrive(&source).await;
+    let entry = target.list().await.unwrap().entries[0].entry;
+    target.ended(true).await;
+    let (_, result) = read(target.open(entry).await.unwrap()).await;
+    assert_eq!(result, Ok(()));
+    // it writes the last bytes only now
+    sleep(Duration::from_millis(200)).await;
+    let failed = Unsaved::Failed("the disk is full".into());
+    target.finished(Err(failed));
+    let state = target.over().await.state;
+    let expected = "the disk is full";
+    assert!(
+        matches!(&state, TransferState::Failed { reason, .. } if reason == expected),
+        "{state:?}"
+    );
+    let state = source.over().await.state;
+    assert!(matches!(state, TransferState::Failed { .. }), "{state:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_target_that_never_says_that_it_is_done_has_copied_what_it_read() {
+    let (mut source, mut target) = pair().await;
+    let file = source.large("file", 1000);
+    source.take(&target, vec![file]).await;
+    target.arrive(&source).await;
+    let entry = target.list().await.unwrap().entries[0].entry;
+    target.ended(true).await;
+    let (_, result) = read(target.open(entry).await.unwrap()).await;
+    assert_eq!(result, Ok(()));
+    for device in [&mut source, &mut target] {
+        let copied = device.over().await;
+        assert!(is_copied(&copied), "{copied:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_read_does_not_count_once_the_file_is_there() {
+    let (mut source, mut target) = pair().await;
+    let file = source.large("file", RATE / 2);
+    source.take(&target, vec![file]).await;
+    target.arrive(&source).await;
+    let entry = target.list().await.unwrap().entries[0].entry;
+    target.ended(true).await;
+    let first = target.open(entry).await.unwrap();
+    // refused, as it is being read already
+    let second = match target.open(entry).await {
+        Ok(contents) => read(contents).await.1,
+        Err(why) => Err(why),
+    };
+    assert!(matches!(second, Err(Unsaved::Failed(_))), "{second:?}");
+    let (_, result) = read(first).await;
+    assert_eq!(result, Ok(()));
+    target.finished(Ok(()));
+    for device in [&mut source, &mut target] {
+        let copied = device.over().await;
+        assert!(is_copied(&copied), "{copied:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_connection_lost_right_after_the_drop_is_told() {
+    let (mut source, mut target) = pair().await;
+    let file = source.large("file", 1000);
+    source.take(&target, vec![file]).await;
+    target.arrive(&source).await;
+    target.list().await.unwrap();
+    target.ended(true).await;
+    target.allow(&[]);
+    let state = target.over().await.state;
+    assert!(matches!(state, TransferState::Failed { .. }), "{state:?}");
+}
