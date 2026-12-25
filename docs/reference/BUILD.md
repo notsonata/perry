@@ -46,8 +46,8 @@ Install (optional): `cp target/release/lan-mouse ~/.local/bin/` (or anywhere on 
 Daily use goes through `Perry.app`: the menu bar app `perry` (crate `perry-tray`) plus the daemon
 `lan-mouse` (built GTK-free) in `Contents/MacOS/`. `perry` starts it as `lan-mouse daemon`.
 Scripts live in `scripts/macos/`. Bundle identifier `io.github.notsonata.perry`, daemon identifier
-`io.github.notsonata.perry.daemon`. There is no app icon yet (`scripts/makeicns.sh` needs
-rsvg-convert and ImageMagick).
+`io.github.notsonata.perry.daemon`. `build-app.sh` makes the app
+icon from `design/icons/platypus`.
 
 **Why a signing identity.** macOS ties Accessibility and Input Monitoring grants to the app's
 *designated requirement*. Ad-hoc signatures change it on every build, so each rebuild would look like

@@ -31,7 +31,9 @@ async fn typed_keys_are_not_logged_above_trace() {
     // `trace` is not asked for: nothing may show up at `debug` or above
     log::set_max_level(LevelFilter::Debug);
 
-    let mut emulation = InputEmulation::new(Some(Backend::Dummy)).await.unwrap();
+    let mut emulation = InputEmulation::new(Some(Backend::Dummy), Default::default())
+        .await
+        .unwrap();
     emulation.create(1).await;
     // KEY_A, pressed and released
     for state in [1, 0] {

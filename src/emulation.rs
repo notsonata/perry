@@ -5,11 +5,14 @@ use crate::files::{
 };
 use crate::listen::{LanMouseListener, ListenEvent, ListenerCreationError};
 use futures::StreamExt;
-use input_emulation::{EmulationHandle, InputEmulation, InputEmulationError, PeerSettings};
+use input_emulation::{
+    EmulationHandle, InputEmulation, InputEmulationError, PeerSettings, WindowIdentifier,
+};
 use input_event::{BTN_LEFT, Event, KeyboardEvent, PointerEvent, scancode};
 use input_stream::{CAPABILITY, StreamEvent};
 use lan_mouse_proto::{Position, ProtoEvent};
 use local_channel::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::{
     cell::Cell,
     collections::{HashMap, HashSet},
@@ -21,6 +24,7 @@ use tokio::{
     select,
     task::{JoinHandle, spawn_local},
 };
+use tokio_util::sync::CancellationToken;
 
 /// emulation handling events received from a listener
 pub(crate) struct Emulation {
@@ -109,8 +113,10 @@ impl Emulation {
         listener: LanMouseListener,
         incoming: IncomingConfig,
         files: Files,
+        window_id: Arc<Mutex<Option<WindowIdentifier>>>,
+        notify_startup: Option<CancellationToken>,
     ) -> Self {
-        let emulation_proxy = EmulationProxy::new(backend);
+        let emulation_proxy = EmulationProxy::new(backend, window_id, notify_startup);
         let (request_tx, request_rx) = channel();
         let (event_tx, event_rx) = channel();
         let emulation_task = ListenTask {
@@ -501,19 +507,11 @@ impl ListenTask {
                                 self.listener.announce_settings(addr).await;
                                 self.listener.reply(addr, ProtoEvent::Pong(self.emulation_proxy.emulation_active.get())).await
                             }
-                            // Peer's version handshake. Echo our own
-                            // commit back so the peer's connect-side
-                            // receive_loop populates its `peer_commit`,
-                            // AND publish a PeerHello upward so our
-                            // service can populate ours from the listen
-                            // side too — the connect side is the primary
-                            // path, but if the outbound direction is
-                            // broken (one-way setup, NAT, peer's TCP
-                            // listener down) the version display would
-                            // otherwise silently say "unknown" while
-                            // the peer is in fact happily talking to us.
+                            // Peer's version handshake reply (or proactive Hello
+                            // from an older main build). We already sent our own
+                            // Hello on Accept, so record the peer's commit without
+                            // echoing again.
                             ProtoEvent::Hello { commit } => {
-                                self.listener.reply(addr, ProtoEvent::Hello { commit: local_commit() }).await;
                                 self.event_tx.send(EmulationEvent::PeerHello { addr, commit }).expect("channel closed");
                             }
                             _ => {}
@@ -533,6 +531,10 @@ impl ListenTask {
                         self.streams.remove(&addr);
                         self.fingerprints.insert(addr, fingerprint.clone());
                         self.apply_incoming(addr);
+                        // Initiate the version handshake from the listen side: v0.11.0
+                        // connect-side receive_loop silently skips unknown EventType::Hello,
+                        // whereas v0.11.0 listeners would drop the connection (#559).
+                        self.listener.reply(addr, ProtoEvent::Hello { commit: local_commit() }).await;
                         self.event_tx.send(EmulationEvent::Connected { addr, fingerprint }).expect("channel closed");
                     }
                     Some(ListenEvent::Closed { addr }) => {
@@ -640,7 +642,11 @@ enum ProxyRequest {
 }
 
 impl EmulationProxy {
-    fn new(backend: Option<input_emulation::Backend>) -> Self {
+    fn new(
+        backend: Option<input_emulation::Backend>,
+        window_id: Arc<Mutex<Option<WindowIdentifier>>>,
+        notify_startup: Option<CancellationToken>,
+    ) -> Self {
         let (request_tx, request_rx) = channel();
         let (event_tx, event_rx) = channel();
         let emulation_active = Rc::new(Cell::new(false));
@@ -653,6 +659,8 @@ impl EmulationProxy {
             handles: Default::default(),
             settings: Default::default(),
             next_id: 0,
+            window_id,
+            notify_startup,
         };
         let task = spawn_local(emulation_task.run());
         Self {
@@ -741,10 +749,19 @@ struct EmulationTask {
     /// settings by peer address; survives handle removal and backend restarts
     settings: HashMap<SocketAddr, PeerSettings>,
     next_id: EmulationHandle,
+    window_id: Arc<Mutex<Option<input_emulation::WindowIdentifier>>>,
+    notify_startup: Option<CancellationToken>,
 }
 
 impl EmulationTask {
     async fn run(mut self) {
+        if let Some(startup) = self.notify_startup.clone() {
+            tokio::select! {
+                _ = startup.cancelled() => {}
+                // emulation is not active yet -> other requests are ignored
+                _ = wait_for_termination(&mut self.request_rx, &mut self.settings) => return,
+            }
+        }
         loop {
             if let Err(e) = self.do_emulation().await {
                 log::warn!("input emulation exited: {e}");
@@ -773,7 +790,7 @@ impl EmulationTask {
     async fn do_emulation(&mut self) -> Result<(), InputEmulationError> {
         log::info!("creating input emulation ...");
         let mut emulation = tokio::select! {
-            r = InputEmulation::new(self.backend) => r?,
+            r = InputEmulation::new(self.backend, self.window_id.clone()) => r?,
             // allow termination event while requesting input emulation
             _ = wait_for_termination(&mut self.request_rx, &mut self.settings) => return Ok(()),
         };

@@ -164,7 +164,7 @@ Asked for 2026-12-16. Design and order: [ADR 0007](decisions/0007-sound-camera-f
 
 Dragging files comes first: [ADR 0008](decisions/0008-dragging-files.md). Built for both systems and both directions, and reviewed on 2026-12-25 (the service and the helper `perry --files` apart; no blocking or high findings, the medium and six of the low ones fixed, two low ones written down in the ADR). Off by default: "Drag files between devices" on the page General, on both machines.
 
-Tested by the user on 2026-12-25 with the Mac's trackpad: between Finder and Explorer both directions work. Dropping into other apps works since they get copies (ADR 0008). Then asked for: from anywhere to anywhere, both ways. Built the same day, to be tested: files that an app only promises or describes (browser pictures, attachments, mails, zip folders) as the source on both systems, and programs on the PC that only take files on the disk.
+Tested by the user on 2026-12-25 with the Mac's trackpad: between Finder and Explorer both directions work. Dropping into other apps works since they get copies (ADR 0008). Then asked for: from anywhere to anywhere, both ways. Built the same day, and confirmed by the user in both directions: files that an app only promises or describes (browser pictures, attachments, mails, zip folders) as the source on both systems, and programs on the PC that only take files on the disk.
 
 To check on the machines, in this order:
 - **Before switching it on:** crossing, dragging windows, selecting text up to the edge, and clicks are as before.
@@ -181,14 +181,19 @@ To check on the machines, in this order:
 Known: with swapped mouse buttons on Windows the press reaches the card as a right click (`input-emulation` injects the physical left button); two Windows machines cannot exchange files; paths over 259 characters within a drag are left out.
 
 - **Files**: src/files/, perry-tray/src/drag/, peer-link/, file-transfer/, input-capture/src/hand.rs
-- **Status**: Active (dragging files: to be tested on both machines; then sound and camera)
+- **Status**: Active (dragging files works in both directions; the rarer cases above are open; next are sound and camera)
 
 ### [P1] Take over upstream's release of 2026-12-24
 
-69 commits since our base. Of interest: Windows capture from raw input (may matter for losing control in fullscreen apps), pointer stranded off screen after a display change and barrier crossing on macOS, scroll accumulation, releasing buttons when a peer leaves, IPC on Windows. Several overlap with Perry's own changes, so after the test of dragging files.
+v0.12.0 (69 commits) merged on 2026-12-25; what it brought and where Perry differs is under "Upstream baseline" in `planning/TECHNICAL_DESIGN.md`. To check on the machines:
+- **PC's mouse on the Mac:** movement (now without Windows' pointer speed and acceleration; `pointer_speed` makes up for it), clicks, double clicks, wheel, dragging a window and a file to the Mac.
+- **Mac's trackpad on the PC:** as before, also scrolling and gestures.
+- **Crossing** in both directions, at the corners too, and after connecting or removing a display.
+- **Fullscreen apps on the PC:** whether control is still lost.
+- F1 to F12 and the media keys on the Mac from the PC's keyboard.
 
 - **Files**: input-capture/, input-emulation/, lan-mouse-ipc/, src/
-- **Status**: Ready
+- **Status**: Active (merged, to be tested on both machines)
 
 ### [P1] Device names, and finding a device again
 

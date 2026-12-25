@@ -97,7 +97,7 @@ DragArrived { drag: u64, fingerprint: String },
 DragCancelled { drag: u64 },
 ```
 
-Everything the helper injects carries `input_event::FILE_HELPER_MARK`, in `kCGEventSourceUserData` on macOS (posted at the HID or session tap) and in `dwExtraInfo` on Windows. It has 32 bits, because that is all a mouse hook of Windows gets of `dwExtraInfo` (measured on 2026-12-25; a keyboard hook gets all 64). The capture passes it on to the system and does not take it for the user's. `TakeDrag` is only followed after it has seen the marked release of the left button.
+Everything the helper injects carries `input_event::FILE_HELPER_MARK`, in `kCGEventSourceUserData` on macOS (posted at the HID or session tap) and in `dwExtraInfo` on Windows. It has 32 bits, because that is all a mouse hook of Windows gets of `dwExtraInfo` (measured on 2026-12-25; a keyboard hook gets all 64). The capture passes it on to the system and does not take it for the user's. `TakeDrag` is only followed after it has seen the marked release of the left button. Raw input on Windows (since v0.12.0) does not have the mark, so injected input is only taken from the hook.
 
 `drag` is chosen at random by the source's service and is also the id of the offer.
 

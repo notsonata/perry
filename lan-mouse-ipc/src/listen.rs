@@ -34,6 +34,7 @@ pub struct AsyncFrontendListener {
     listener: UnixListener,
     #[cfg(unix)]
     socket_path: PathBuf,
+    /// lines received per connection, `None` once it is closed or failed
     line_streams: SelectAll<BoxStream<'static, (FrontendId, Option<String>)>>,
     #[cfg(unix)]
     tx_streams: Vec<(FrontendId, WriteHalf<UnixStream>)>,
@@ -164,10 +165,16 @@ impl Stream for AsyncFrontendListener {
         if std::mem::take(&mut self.files_cut_off) && self.files.take().is_some() {
             return Poll::Ready(Some(Ok(FrontendRequest::FilesReady(None))));
         }
+        // Has to be polled until it is pending (or empty), otherwise we are not
+        // woken up for further requests.
         while let Poll::Ready(Some((id, line))) = self.line_streams.poll_next_unpin(cx) {
             let request = match line {
                 Some(line) => serde_json::from_str(line.as_str()),
-                None => Ok(FrontendRequest::FilesReady(None)),
+                None => {
+                    // drops the connection, which tells the frontend that we read everything
+                    self.tx_streams.retain(|(tx_id, _)| *tx_id != id);
+                    Ok(FrontendRequest::FilesReady(None))
+                }
             };
             match request {
                 Ok(FrontendRequest::FilesReady(Some(_))) => self.files = Some(id),
@@ -285,5 +292,89 @@ mod tests {
         let limit = std::time::Duration::from_secs(5);
         let end = tokio::time::timeout(limit, helper.read_to_end(&mut vec![])).await;
         assert!(end.is_ok(), "it still waits for events");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use crate::connect_async::{finish, split};
+    use futures::future;
+    use std::time::Duration;
+    use tokio::{io::AsyncReadExt, time::timeout};
+
+    async fn listener() -> (AsyncFrontendListener, std::net::SocketAddr) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let listener = AsyncFrontendListener {
+            listener,
+            line_streams: SelectAll::new(),
+            tx_streams: vec![],
+            next_id: 0,
+            files: None,
+            files_cut_off: false,
+        };
+        (listener, addr)
+    }
+
+    async fn next(listener: &mut AsyncFrontendListener) -> FrontendRequest {
+        timeout(Duration::from_secs(2), listener.next())
+            .await
+            .expect("request not received")
+            .unwrap()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn reset_connection_does_not_block_others() {
+        let (mut listener, addr) = listener().await;
+        let mut gui = TcpStream::connect(addr).await.unwrap();
+        assert_eq!(next(&mut listener).await, FrontendRequest::Sync);
+
+        // closing a connection with unread data resets it
+        for _ in 0..2 {
+            let mut other = TcpStream::connect(addr).await.unwrap();
+            assert_eq!(next(&mut listener).await, FrontendRequest::Sync);
+            listener.broadcast(FrontendEvent::Deleted(0)).await;
+            other.read_exact(&mut [0; 1]).await.unwrap();
+            other.write_all(b"\"SaveConfiguration\"\n").await.unwrap();
+            drop(other);
+            // this request may or may not be received
+            let _ = timeout(Duration::from_millis(100), listener.next()).await;
+        }
+
+        // a separate task, so that only the requests themselves wake up the listener
+        tokio::spawn(async move {
+            for _ in 0..3 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                gui.write_all(b"\"Create\"\n").await.unwrap();
+            }
+            future::pending::<()>().await;
+        });
+        for _ in 0..3 {
+            assert_eq!(next(&mut listener).await, FrontendRequest::Create);
+        }
+        assert_eq!(listener.tx_streams.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn finished_requests_are_received() {
+        let (mut listener, addr) = listener().await;
+        for _ in 0..20 {
+            let request = async {
+                let (rx, mut tx) = split(TcpStream::connect(addr).await.unwrap());
+                tx.request(FrontendRequest::Create).await.unwrap();
+                finish(rx, tx).await.unwrap();
+            };
+            let receive = async {
+                assert_eq!(next(&mut listener).await, FrontendRequest::Sync);
+                listener.broadcast(FrontendEvent::Deleted(0)).await;
+                assert_eq!(next(&mut listener).await, FrontendRequest::Create);
+                // process the end of the connection
+                let _ = timeout(Duration::from_millis(50), listener.next()).await;
+            };
+            tokio::join!(request, receive);
+        }
+        assert!(listener.tx_streams.is_empty());
     }
 }

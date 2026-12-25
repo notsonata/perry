@@ -61,20 +61,26 @@ The `ClipboardEvent` sketched above was not used: clipboard text has its own mes
 - **Every key combo a gesture presses is released in the same action.** No action may leave a modifier held.
 - **The recognizer is pure and deterministic.** Given the same trace, it emits the same events. This is what makes it testable without hardware.
 
-## Upstream baseline (as of `69958c6`)
+## Upstream baseline (v0.12.0, `77d6a20`)
 
-Facts from the code that the phases build on. Re-check after each rebase.
+Facts from the code that the phases build on. Re-check after each merge. The first base was `69958c6`; v0.12.0 was merged on 2026-12-25.
 
 - Pipeline: `input-capture` → `lan-mouse-proto` → `input-emulation`. Peers talk over DTLS on UDP only (default port 4242; `src/connect.rs`, `src/listen.rs`); upstream's AGENTS.md mention of TCP connection requests is outdated. The local CLI reaches the daemon over a Unix socket (macOS) or TCP `127.0.0.1:5252` (Windows). Shared types live in `input-event` (`PointerEvent`, `KeyboardEvent`, scancodes).
 - macOS capture (`input-capture/src/macos.rs`) uses one active `CGEventTap` at `Session` / `HeadInsertEventTap`. Its mask covers mouse buttons, moves and drags, `ScrollWheel`, `KeyDown`/`KeyUp` and `FlagsChanged` only. Gesture-family event types are not in the mask. While the cursor is on a remote client, matched events are dropped locally.
 - macOS scroll capture already reads field 137 (natural scrolling) and normalizes the sign; continuous (trackpad) scroll becomes `PointerEvent::Axis`, line scroll becomes `AxisDiscrete120`. Spike S2 checks whether any extra inversion is needed by default.
 - Emulation tracks pressed keys per client and releases them on disconnect; the README roadmap marks liveness-based key release as done. Phase 1 still has to verify release on edge-cross, not only on disconnect.
-- Upstream defects that affect a Mac ↔ Windows pair, fixed in Perry on 2026-12-15 (none are in upstream `main`):
+- Upstream defects that affect a Mac ↔ Windows pair, fixed in Perry on 2026-12-15. Upstream has fixed some of them since in its own way; Perry's versions were kept in the merge:
   - Outgoing DTLS connections did not verify the peer. Both directions now share one fingerprint check inside the handshake (`src/crypto.rs`).
   - Windows capture could drop key releases through a 10-slot channel. It now uses a queue that only merges consecutive motion (`input-capture/src/coalesce.rs`).
   - Windows emulation retried `SendInput` forever when refused. It now tries once and remembers refused releases (`input-emulation/src/held_input.rs`).
   - Held mouse buttons were not released when control left (`input-emulation/src/transform.rs`).
 - Both machines must run the same build: a current-`main` sender breaks a v0.11.0 receiver ([#559](https://github.com/feschber/lan-mouse/issues/559)).
+- Taken over with v0.12.0:
+  - **Windows capture from raw input.** Movement, buttons and wheel come from `WM_INPUT`, so before Windows' pointer speed and acceleration. The hook still swallows the events and sends its own only after 32 of them without raw input. Perry's difference: what programs inject, and input without a device (precision touchpads), always comes from the hook.
+  - The listening side starts the version handshake; the connecting side only answers.
+  - macOS crosses an edge only when the pointer moves towards it.
+  - The names of some keys changed (`KeyRightalt` is now `KeyRightAlt`), which matters for `release_bind`.
+  - Perry forwards a release whose press it never saw; upstream drops it.
 - Config already has `release_bind`, per-client `enter_hook` / `leave_hook`, `activate_on_startup`, `ips`, `port`, and `authorized_fingerprints`.
 - The GTK frontend is an optional feature (`gtk`); without it the binary runs as a daemon. A GTK-free build is verified on macOS (see [../reference/BUILD.md](../reference/BUILD.md)). Without GTK there are no macOS permission prompts (the daemon only logs) and no way to see TLS fingerprints except computing them with openssl.
 - The daemon reloads `config.toml` on change and `Config::write_back` (`src/config.rs`) re-serializes `ConfigToml` over the file, dropping comments and any keys the structs don't know. Perry's `remap` / `scroll` / `gestures` sections must therefore be real fields of the config structs, or they get erased on the first write-back.

@@ -59,9 +59,9 @@ impl Modifier {
             (Modifier::Shift, Side::Left) => Linux::KeyLeftShift,
             (Modifier::Shift, Side::Right) => Linux::KeyRightShift,
             (Modifier::Alt, Side::Left) => Linux::KeyLeftAlt,
-            (Modifier::Alt, Side::Right) => Linux::KeyRightalt,
+            (Modifier::Alt, Side::Right) => Linux::KeyRightAlt,
             (Modifier::Meta, Side::Left) => Linux::KeyLeftMeta,
-            (Modifier::Meta, Side::Right) => Linux::KeyRightmeta,
+            (Modifier::Meta, Side::Right) => Linux::KeyRightMeta,
         }) as u32
     }
 
@@ -467,9 +467,9 @@ mod tests {
     const RCTRL: u32 = Linux::KeyRightCtrl as u32;
     const LSHIFT: u32 = Linux::KeyLeftShift as u32;
     const LALT: u32 = Linux::KeyLeftAlt as u32;
-    const RALT: u32 = Linux::KeyRightalt as u32;
+    const RALT: u32 = Linux::KeyRightAlt as u32;
     const LMETA: u32 = Linux::KeyLeftMeta as u32;
-    const RMETA: u32 = Linux::KeyRightmeta as u32;
+    const RMETA: u32 = Linux::KeyRightMeta as u32;
 
     fn key(key: u32, state: u8) -> Event {
         Event::Keyboard(KeyboardEvent::Key {

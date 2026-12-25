@@ -117,12 +117,18 @@ impl InputCaptureState {
         let relative_x = event.get_double_value_field(EventField::MOUSE_EVENT_DELTA_X);
         let relative_y = event.get_double_value_field(EventField::MOUSE_EVENT_DELTA_Y);
 
-        self.active_clients.iter().copied().find(|&position| {
-            (position == Position::Left && (location.x + relative_x) <= self.bounds.xmin)
-                || (position == Position::Right && (location.x + relative_x) >= self.bounds.xmax)
-                || (position == Position::Top && (location.y + relative_y) <= self.bounds.ymin)
-                || (position == Position::Bottom && (location.y + relative_y) >= self.bounds.ymax)
-        })
+        // The cursor can rest exactly on the left / top bound, so the motion
+        // must also point towards the barrier. Otherwise moving along the
+        // edge would count as crossing it.
+        self.active_clients
+            .iter()
+            .copied()
+            .find(|position| match position {
+                Position::Left => relative_x < 0.0 && location.x + relative_x <= self.bounds.xmin,
+                Position::Right => relative_x > 0.0 && location.x + relative_x >= self.bounds.xmax,
+                Position::Top => relative_y < 0.0 && location.y + relative_y <= self.bounds.ymin,
+                Position::Bottom => relative_y > 0.0 && location.y + relative_y >= self.bounds.ymax,
+            })
     }
 
     /// Capture with what the user drags, if that is possible. Returns what to report.

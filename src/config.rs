@@ -46,7 +46,7 @@ pub fn local_commit() -> [u8; 8] {
 const CONFIG_FILE_NAME: &str = "config.toml";
 const CERT_FILE_NAME: &str = "lan-mouse.pem";
 
-fn default_path() -> Result<PathBuf, VarError> {
+pub(crate) fn default_path() -> Result<PathBuf, VarError> {
     #[cfg(unix)]
     let default_path = {
         let xdg_config_home =
@@ -384,6 +384,11 @@ struct Args {
     #[arg(short, long)]
     port: Option<u16>,
 
+    /// wait for a window to overlay the capture / emulation dialogs
+    /// used internally
+    #[arg(long, hide = true)]
+    pub(crate) wait_for_window: bool,
+
     /// non-default config file location
     #[arg(short, long)]
     config: Option<PathBuf>,
@@ -550,9 +555,9 @@ pub struct Config {
     config_dir: PathBuf,
     /// the (optional) toml config and it's path
     config_toml: Option<ConfigToml>,
-    // filesystem watcher
+    /// filesystem watcher
     watcher: notify::RecommendedWatcher,
-    // channel for filesystem events
+    /// channel for filesystem events
     watch_rx: tokio::sync::mpsc::UnboundedReceiver<Result<notify::Event, notify::Error>>,
     /// When a change to the config file was seen, the time at which it is read.
     /// Kept here (not in `changed`) so that dropping the `changed` future in a
@@ -658,6 +663,17 @@ pub enum ConfigError {
 
 const DEFAULT_RELEASE_KEYS: [scancode::Linux; 4] =
     [KeyLeftCtrl, KeyLeftShift, KeyLeftMeta, KeyLeftAlt];
+
+/// Name of the log file for the command we were started with, `None` for
+/// commands that do not keep running.
+#[cfg(windows)]
+pub(crate) fn log_name() -> Option<&'static str> {
+    match Args::try_parse().ok()?.command {
+        None => Some("gui"),
+        Some(Command::Daemon) => Some("daemon"),
+        Some(_) => None,
+    }
+}
 
 impl Config {
     pub fn new() -> Result<Self, ConfigError> {
@@ -874,6 +890,10 @@ impl Config {
             .unwrap_or(DEFAULT_PORT)
     }
 
+    pub fn wait_for_window(&self) -> bool {
+        self.args.wait_for_window
+    }
+
     /// list of configured clients
     pub fn clients(&self) -> Vec<ConfigClient> {
         self.config_toml
@@ -988,6 +1008,14 @@ impl Config {
             .as_mut()
             .expect("config")
             .authorized_fingerprints = Some(fingerprints);
+    }
+
+    /// set the listen port
+    pub fn set_port(&mut self, port: u16) {
+        if self.config_toml.is_none() {
+            self.config_toml = Some(Default::default());
+        }
+        self.config_toml.as_mut().expect("config").port = Some(port);
     }
 
     pub fn read_from_disk(&mut self) -> Result<bool, io::Error> {

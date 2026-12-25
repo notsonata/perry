@@ -1,12 +1,14 @@
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 use futures::StreamExt;
 use input_capture::{
     CaptureError, CaptureEvent, CaptureHandle, Holder, InputCapture, InputCaptureError, Position,
+    WindowIdentifier,
 };
 use input_event::{Event, KeyboardEvent, PointerEvent, scancode};
 use lan_mouse_proto::ProtoEvent;
@@ -90,6 +92,8 @@ impl Capture {
         backend: Option<input_capture::Backend>,
         conn: LanMouseConnection,
         release_bind: Vec<scancode::Linux>,
+        window_identifier: Arc<Mutex<Option<WindowIdentifier>>>,
+        notify_startup: Option<CancellationToken>,
     ) -> Self {
         let (request_tx, request_rx) = channel();
         let (event_tx, event_rx) = channel();
@@ -105,6 +109,8 @@ impl Capture {
             event_tx,
             request_rx,
             release_bind: Rc::new(RefCell::new(release_bind)),
+            window_identifier,
+            notify_startup,
         };
         let task = spawn_local(capture_task.run());
         Self {
@@ -207,6 +213,8 @@ struct CaptureTask {
     event_tx: Sender<ICaptureEvent>,
     release_bind: Rc<RefCell<Vec<scancode::Linux>>>,
     request_rx: Receiver<CaptureRequest>,
+    window_identifier: Arc<Mutex<Option<WindowIdentifier>>>,
+    notify_startup: Option<CancellationToken>,
 }
 
 impl CaptureTask {
@@ -241,6 +249,12 @@ impl CaptureTask {
     }
 
     async fn run(mut self) {
+        if let Some(startup) = self.notify_startup.clone() {
+            tokio::select! {
+                _ = startup.cancelled() => {}
+                _ = self.cancellation_token.cancelled() => return,
+            }
+        }
         loop {
             if let Err(e) = self.do_capture().await {
                 log::warn!("input capture exited: {e}");
@@ -270,7 +284,7 @@ impl CaptureTask {
     async fn do_capture(&mut self) -> Result<(), InputCaptureError> {
         /* allow cancelling capture request */
         let mut capture = tokio::select! {
-            r = InputCapture::new(self.backend) => r?,
+            r = InputCapture::new(self.backend, self.window_identifier.clone()) => r?,
             _ = self.cancellation_token.cancelled() => return Ok(()),
         };
 
@@ -537,8 +551,10 @@ impl CaptureTask {
             // Funnel through release_capture so the leave_hook
             // fires and active_client is cleared (without this the
             // active_client field would stay stale until the next
-            // Begin from a different handle).
-            self.release_capture(capture).await?;
+            // Begin from a different handle). The send just failed, so
+            // skip the key-ups: they fail the same way and each logs a
+            // warning on every edge crossing.
+            self.release_capture_with(capture, false).await?;
         } else if let Crossed::With { drag, yours } = drag {
             // without the drag, the peer would get a release it cannot make sense of
             if !activated || !self.conn.send_drag(handle, drag, yours) {
@@ -554,6 +570,15 @@ impl CaptureTask {
     }
 
     async fn release_capture(&mut self, capture: &mut InputCapture) -> Result<(), CaptureError> {
+        self.release_capture_with(capture, true).await
+    }
+
+    /// `reachable`: whether the client can still be told what to release
+    async fn release_capture_with(
+        &mut self,
+        capture: &mut InputCapture,
+        reachable: bool,
+    ) -> Result<(), CaptureError> {
         let drag = self.source.released();
         self.drag_cancelled(drag);
         // If we have an active client, notify them we're leaving
@@ -565,6 +590,16 @@ impl CaptureTask {
             self.event_tx
                 .send(ICaptureEvent::ClientLeft(handle))
                 .expect("channel closed");
+            if !reachable {
+                capture.take_pressed_keys();
+                capture.take_pressed_buttons();
+                // Still ends the visit: an input stream releases everything with it.
+                if let Err(e) = self.conn.send(ProtoEvent::Leave(0), handle).await {
+                    log::debug!("no Leave for client {handle}: {e}");
+                }
+                self.leave_others(handle).await;
+                return capture.release().await;
+            }
             // Synthesize key-up events for every key still held in the
             // capture's pressed_keys set BEFORE sending Leave. Without
             // this, pressing the release-bind chord (typically all four
@@ -617,13 +652,17 @@ impl CaptureTask {
             if let Err(e) = self.conn.send(ProtoEvent::Leave(0), handle).await {
                 log::warn!("failed to send Leave to client {handle}: {e}");
             }
-            // Clients sharing the screen edge got the same input. Their visits have to be
-            // ended too; the Leave releases whatever is held there.
-            for other in self.conn.also_visited(handle) {
-                let _ = self.conn.send(ProtoEvent::Leave(0), other).await;
-            }
+            self.leave_others(handle).await;
         }
         capture.release().await
+    }
+
+    /// Clients sharing the screen edge got the same input. Their visits have to be
+    /// ended too; the Leave releases whatever is held there.
+    async fn leave_others(&self, handle: CaptureHandle) {
+        for other in self.conn.also_visited(handle) {
+            let _ = self.conn.send(ProtoEvent::Leave(0), other).await;
+        }
     }
 }
 
@@ -900,8 +939,10 @@ mod tests {
             event_tx,
             release_bind: Rc::new(RefCell::new(vec![scancode::Linux::KeyEsc])),
             request_rx,
+            window_identifier: Default::default(),
+            notify_startup: None,
         };
-        let capture = InputCapture::new(Some(input_capture::Backend::Dummy))
+        let capture = InputCapture::new(Some(input_capture::Backend::Dummy), Default::default())
             .await
             .expect("dummy backend");
         (task, capture, event_rx)

@@ -14,8 +14,8 @@ path = "src/main.rs"
 
 [dependencies]
 device-names = { path = "../device-names", version = "0.1.0" }
-input-event = { path = "../input-event", version = "0.4.0" }
-lan-mouse-ipc = { path = "../lan-mouse-ipc", version = "0.3.0" }
+input-event = { path = "../input-event", version = "0.5.0" }
+lan-mouse-ipc = { path = "../lan-mouse-ipc", version = "0.4.0" }
 log = "0.4"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
