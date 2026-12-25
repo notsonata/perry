@@ -112,4 +112,15 @@ Between the helpers: `file-transfer` over `peer-link`. The connection is made wh
 | Drag | `NSDraggingSession` with one `NSFilePromiseProvider` for each item | `DoDragDrop` on an own STA thread, `CFSTR_FILEDESCRIPTORW` and `CFSTR_FILECONTENTS` as `IStream`, `IDataObjectAsyncCapability` |
 | Card | icon by type, name, "+2 more" | the same, through `IDragSourceHelper` |
 | After the drop | placeholders at once, `NSProgress` published on them | Explorer's own progress; files appear one after the other |
-| Programs that want finished files | not served in the first version | not served in the first version |
+| Programs that want finished files | copies, see below | not served yet; many take the streams |
+
+### Apps that only take files on the disk (macOS, 2026-12-25)
+
+Tried by the user: Finder took the files, other apps did not. Most apps ignore promises and ask for `public.file-url`, usually while the drag is still over them.
+
+- Each promise also has a provider for `public.file-url`. macOS asks it when an app does, and makes that app wait. So **the copy starts before the drop, but only if an app asks**; Finder keeps getting promises. `NSFilePromiseProvider` has `setDataProvider:forTypes:` like `NSPasteboardItem`, though it is not documented; a type added in the documented way (`writableTypes`, `.promised`) is never asked for. Without that method everything is as before.
+- All items are copied into `~/Library/Application Support/Perry/Dropped files/<number>/`. The drag stands still meanwhile, so for at most 100 MB and 10 s for all items together. More than that is only for promises.
+- What is answered once stays for that drag, also "nothing". Before the drag runs nothing is given, as the service waits for that.
+- Not dropped: the copies are removed, and the other device shows the transfer as cancelled. Dropped: they stay for 30 days, because many apps only remember where a file is, and longer if something in them was changed.
+- If the target then redeems the promise after all, it gets a copy of the copy, as contents are sent only once.
+- ADR 0007 had planned Downloads for this. That would need a permission in the middle of a drag, and would fill the folder with everything that is only passed on to an app.

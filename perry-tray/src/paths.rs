@@ -65,6 +65,14 @@ pub fn settings_file(windows: bool, env: impl Fn(&str) -> Option<String>) -> Opt
     Some(PathBuf::from(path))
 }
 
+/// Copies of files that were dragged here into apps that only take files on the disk:
+/// `~/Library/Application Support/Perry/Dropped files` or `%LOCALAPPDATA%\Perry\Dropped files`
+pub fn dropped_files(windows: bool, env: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    let settings = settings_file(windows, env)?;
+    let settings = settings.to_str()?.strip_suffix("settings.json")?;
+    Some(PathBuf::from(format!("{settings}Dropped files")))
+}
+
 fn local_app_data(env: impl Fn(&str) -> Option<String>) -> Option<String> {
     env("LOCALAPPDATA").or_else(|| env("USERPROFILE").map(|p| format!("{p}\\AppData\\Local")))
 }

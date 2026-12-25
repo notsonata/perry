@@ -164,7 +164,7 @@ Asked for 2026-12-16. Design and order: [ADR 0007](decisions/0007-sound-camera-f
 
 Dragging files comes first: [ADR 0008](decisions/0008-dragging-files.md). Built for both systems and both directions, and reviewed on 2026-12-25 (the service and the helper `perry --files` apart; no blocking or high findings, the medium and six of the low ones fixed, two low ones written down in the ADR). Off by default: "Drag files between devices" on the page General, on both machines.
 
-Tested by the user on 2026-12-25 with the Mac's trackpad: Mac to PC works. PC to Mac came over without the files, as Windows cut the mark on the helper's button release to 32 bits; fixed, to be tested again.
+Tested by the user on 2026-12-25 with the Mac's trackpad: between Finder and Explorer both directions work. Other apps on the Mac did not take the files, as they only take files on the disk; they get copies now (ADR 0008), to be tested in a browser, a chat and an editor. Whether apps on the PC take what comes from the Mac is not known yet.
 
 To check on the machines, in this order:
 - **Before switching it on:** crossing, dragging windows, selecting text up to the edge, and clicks are as before.

@@ -1,9 +1,14 @@
 //! What is dragged: one promise for each item, which the target redeems after the drop.
+//!
+//! Finder and some others take promises. Most apps only take files that are on the disk, and ask
+//! where they are while the drag is still over them. macOS makes such an app wait for the answer,
+//! and so there are only copies for those that ask.
 
 use std::{
     path::{Path, PathBuf},
     ptr::null_mut,
-    sync::OnceLock,
+    sync::{OnceLock, mpsc},
+    time::Duration,
 };
 
 use block2::{DynBlock, RcBlock};
@@ -11,18 +16,23 @@ use objc2::{
     AnyThread, DefinedClass, Message, define_class, msg_send,
     rc::Retained,
     runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject},
+    sel,
 };
-use objc2_app_kit::{NSFilePromiseProvider, NSFilePromiseProviderDelegate};
+use objc2_app_kit::{
+    NSFilePromiseProvider, NSFilePromiseProviderDelegate, NSPasteboard, NSPasteboardItem,
+    NSPasteboardItemDataProvider, NSPasteboardType, NSPasteboardTypeFileURL,
+};
 use objc2_foundation::{
-    NSCocoaErrorDomain, NSDictionary, NSError, NSLocalizedDescriptionKey, NSOperationQueue,
-    NSString, NSURL, ns_string,
+    NSArray, NSCocoaErrorDomain, NSDictionary, NSError, NSLocalizedDescriptionKey,
+    NSOperationQueue, NSString, NSURL, ns_string,
 };
 use objc2_uniform_type_identifiers::{UTType, UTTypeData, UTTypeDirectory, UTTypeFolder};
 
+use super::with_main;
 use crate::drag::{
     Events,
     flow::Drag,
-    system::{Done, Event, Item, Save, Unsaved},
+    system::{Done, Event, Item, Locate, Save, Unsaved},
 };
 
 /// `NSUserCancelledError`: there is nothing to complain about
@@ -81,7 +91,48 @@ define_class!(
             QUEUE.get_or_init(NSOperationQueue::new).clone()
         }
     }
+
+    unsafe impl NSPasteboardItemDataProvider for Promise {
+        /// Asked once, on the main thread; what is answered then, also nothing, stays.
+        #[unsafe(method(pasteboard:item:provideDataForType:))]
+        fn provide(
+            &self,
+            _: Option<&NSPasteboard>,
+            provider: &NSPasteboardItem,
+            kind: &NSPasteboardType,
+        ) {
+            let mut may_wait = None;
+            with_main(|main| may_wait = main.may_wait(self.ivars().drag));
+            let Some(may_wait) = may_wait else {
+                return log::info!("the files are asked for too early or too late");
+            };
+            if let Some(url) = self.locate(may_wait) {
+                // it is the provider of the promise, which has this method as well
+                provider.setString_forType(&url, kind);
+            }
+        }
+    }
 );
+
+impl Promise {
+    fn locate(&self, may_wait: Duration) -> Option<Retained<NSString>> {
+        let (told, tell) = mpsc::channel();
+        let Promised { drag, item, .. } = *self.ivars();
+        self.ivars().events.system(Event::Locate(Locate {
+            drag,
+            item,
+            done: Box::new(move |path| {
+                let _ = told.send(path);
+            }),
+        }));
+        let path = tell.recv_timeout(may_wait).unwrap_or_else(|e| {
+            log::warn!("an app does not get the files: {e}");
+            None
+        });
+        let path = NSString::from_str(path?.to_str()?);
+        NSURL::fileURLWithPath(&path).absoluteString()
+    }
+}
 
 struct Completion(RcBlock<dyn Fn(*mut NSError)>);
 
@@ -168,6 +219,15 @@ pub fn provider(
     // The provider only has a weak reference to its delegate, but a strong one to this.
     // SAFETY: any object will do
     unsafe { provider.setUserInfo(Some(&promise)) };
+    // Works like that of `NSPasteboardItem`, but is not in the documentation. A type that is
+    // added in the documented way is never asked for.
+    if provider.respondsToSelector(sel!(setDataProvider:forTypes:)) {
+        // SAFETY: a constant of the system; the signature is that of `NSPasteboardItem`
+        let _: bool = unsafe {
+            let kinds = NSArray::from_slice(&[NSPasteboardTypeFileURL]);
+            msg_send![&*provider, setDataProvider: &*promise, forTypes: &*kinds]
+        };
+    }
     provider
 }
 
@@ -204,6 +264,53 @@ mod tests {
             let kind = kind(&item(name, folder)).identifier().to_string();
             assert_eq!(kind, expected, "{name}");
         }
+    }
+
+    /// The method for that is not documented for promises, so it could be gone one day.
+    #[test]
+    fn apps_can_ask_where_the_files_are() {
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let provider = provider(7, 3, &item("a.txt", false), &Events(sender));
+        let board = NSPasteboard::pasteboardWithUniqueName();
+        let kinds = provider.writableTypesForPasteboard(&board);
+        // SAFETY: our own pasteboard, which is not used after this
+        unsafe {
+            let _: () = msg_send![&*board, releaseGlobally];
+        }
+        assert!(
+            kinds
+                .iter()
+                .any(|kind| kind.to_string() == "public.file-url")
+        );
+
+        let promise = provider.userInfo().expect("set");
+        let promise = promise.downcast::<Promise>().expect("set to this");
+        for (path, expected) in [
+            (
+                Some("/tmp/a place/a.txt"),
+                Some("file:///tmp/a%20place/a.txt"),
+            ),
+            (None, None),
+        ] {
+            let answer = std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let Some(Any::System(Event::Locate(locate))) = receiver.blocking_recv() else {
+                        panic!("not asked for");
+                    };
+                    assert_eq!((locate.drag, locate.item), (7, 3));
+                    (locate.done)(path.map(PathBuf::from));
+                });
+                promise
+                    .locate(Duration::from_secs(5))
+                    .map(|url| url.to_string())
+            });
+            assert_eq!(answer.as_deref(), expected);
+        }
+        // it takes too long; what is there at once is still taken
+        assert_eq!(promise.locate(Duration::ZERO), None);
+        // nobody is left to answer
+        drop(receiver);
+        assert_eq!(promise.locate(Duration::from_secs(5)), None);
     }
 
     /// Runs the methods that AppKit calls, on a pasteboard that nobody else sees.

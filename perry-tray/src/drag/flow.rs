@@ -170,6 +170,12 @@ impl Flow {
         self.catching.is_none() && self.target.is_none()
     }
 
+    /// The native drag goes on, or was just dropped.
+    pub fn is_running(&self, drag: Drag) -> bool {
+        let target = self.target.as_ref();
+        target.is_some_and(|t| t.drag == drag && t.phase == Phase::Running)
+    }
+
     /// Contents are asked for: whether the drag was really dropped.
     pub fn may_save(&mut self, drag: Drag) -> bool {
         let target = self.target.as_mut();

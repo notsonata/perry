@@ -6,6 +6,7 @@
 //!   other devices ([`link`]), the system ([`system`]) and the app (stdin and stdout).
 //! - [`catch`] decides how a drag is taken over, for the system's part, and [`contents`] reads
 //!   files for a system that asks for them.
+//! - [`early`] has the copies for apps that want them before the drop.
 //!
 //! The main thread runs the system's event loop, as windows and drags need it, and a tokio
 //! runtime the rest.
@@ -16,6 +17,7 @@ mod catch;
 // only Windows reads the contents by itself
 #[cfg_attr(not(windows), allow(dead_code))]
 mod contents;
+mod early;
 mod engine;
 mod flow;
 mod link;
@@ -39,7 +41,10 @@ use std::{
 };
 
 use file_transfer::RateLimit;
-use perry_tray::control::{FromFiles, ToFiles};
+use perry_tray::{
+    control::{FromFiles, ToFiles},
+    paths,
+};
 use tokio::sync::mpsc::UnboundedSender;
 
 #[cfg(target_os = "macos")]
@@ -131,6 +136,7 @@ fn start() -> io::Result<()> {
         announce: !cfg!(windows),
         // the socket is marked as background traffic, which makes way for input
         limit: RateLimit::default(),
+        dropped_files: paths::dropped_files(cfg!(windows), |key| std::env::var(key).ok()),
         connect: Box::new(service::connect),
     };
     let system = Arc::new(ThisSystem::new(events.clone()));

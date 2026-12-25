@@ -4,7 +4,7 @@
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use block2::RcBlock;
@@ -32,6 +32,8 @@ const SIZE: NSSize = NSSize::new(230., 44.);
 const GRIP: NSPoint = NSPoint::new(22., 22.);
 /// how often the card follows the pointer
 const FOLLOW: Duration = Duration::from_millis(8);
+/// How long an app waits for the files, and with it the drag. The connection may be slow.
+const WAIT: Duration = Duration::from_secs(10);
 /// how long the system may take to end a native drag that was cancelled
 const END: Duration = Duration::from_millis(500);
 
@@ -50,6 +52,9 @@ struct Card {
     shown: Cell<bool>,
     /// pressed, so that the native drag runs or is about to
     dragging: Cell<bool>,
+    begun: Cell<bool>,
+    /// an app has asked for the files, and waits until then at most
+    wait_until: Cell<Option<Instant>>,
     /// release the button when the drag has ended
     release: Cell<bool>,
     cancelled: Cell<bool>,
@@ -91,6 +96,8 @@ impl Main {
             view,
             shown: Cell::new(false),
             dragging: Cell::new(false),
+            begun: Cell::new(false),
+            wait_until: Cell::new(None),
             release: Cell::new(false),
             cancelled: Cell::new(false),
             over: Cell::new(false),
@@ -182,6 +189,9 @@ impl Main {
     /// the native drag is about to run
     fn begun(&self, drag: Drag) {
         let card = self.cards.get(drag);
+        if let Some(card) = &card {
+            card.begun.set(true);
+        }
         if card.is_none_or(|card| card.cancelled.get()) {
             // the Escape may have come too early to find a drag
             input::escape();
@@ -234,6 +244,19 @@ impl Main {
         // the end, as it is the source of the drag.
         card.panel.setAlphaValue(0.);
         card.panel.setIgnoresMouseEvents(true);
+    }
+
+    /// How long an app that asks for the files at once can be made to wait, for all of them
+    /// together. Not before the drag runs: the service waits for that.
+    pub fn may_wait(&self, drag: Drag) -> Option<Duration> {
+        let card = self.cards.get(drag)?;
+        if !card.begun.get() || card.cancelled.get() || card.over.get() {
+            return None;
+        }
+        let now = Instant::now();
+        let until = card.wait_until.get().unwrap_or(now + WAIT);
+        card.wait_until.set(Some(until));
+        Some(until.saturating_duration_since(now))
     }
 
     fn ended(&self, drag: Drag, dropped: bool) {

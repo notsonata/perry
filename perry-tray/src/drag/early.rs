@@ -1,0 +1,243 @@
+//! Copies for apps that only take files that are on the disk already, and so ask for them
+//! before the drop. They are in a folder of Perry's own, each drag in one of its own there.
+//!
+//! What was dropped into an app stays there for a while: many an app only remembers where a
+//! file is. Everything else goes with the drag.
+
+use std::{
+    fs,
+    io::{self, ErrorKind},
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, SystemTime},
+};
+
+use file_transfer::IncomingOffer;
+use tokio::task::{JoinSet, spawn_blocking};
+
+use super::{system::Unsaved, transfers};
+
+/// More than this is not copied before the drop: the drag stands still meanwhile.
+pub const LIMIT: u64 = 100_000_000;
+/// how long copies stay that were dropped into an app
+const KEEP: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// how old something unfinished has to be to come from a crash
+const LEFT: Duration = Duration::from_secs(24 * 60 * 60);
+/// Is written when everything is there. What was changed later than that is the user's work.
+const COMPLETE: &str = ".perry-complete";
+/// how exact the times of a file system may be
+const EXACT: Duration = Duration::from_secs(3);
+
+/// The items of a drag. They are removed with this, unless they are kept.
+pub struct Copies {
+    folder: Folder,
+    /// in the order of the items
+    paths: Vec<PathBuf>,
+    /// files that could not be read on the other device
+    pub missing: u32,
+}
+
+struct Folder {
+    path: PathBuf,
+    keep: AtomicBool,
+}
+
+impl Copies {
+    pub async fn make(
+        offer: Arc<IncomingOffer>,
+        base: PathBuf,
+        device: &str,
+    ) -> Result<Self, Unsaved> {
+        let failed = |e| transfers::failed(&e, device);
+        let summary = offer.complete().await.map_err(failed)?;
+        if summary.bytes > LIMIT {
+            return Err(Unsaved::Failed("they are too large for that".to_owned()));
+        }
+        let folder = blocking(move || Folder::new(&base)).await.map_err(failed)?;
+        let mut saving = JoinSet::new();
+        for (item, entry) in (0..).zip(offer.entries(0..summary.items)) {
+            let (offer, path) = (offer.clone(), folder.path.join(entry.name));
+            saving.spawn(async move { (item, offer.save_item(item, &path).await) });
+        }
+        let mut saved = Vec::new();
+        while let Some(result) = saving.join_next().await {
+            let (item, result) = result.map_err(|e| failed(io::Error::from(e).into()))?;
+            saved.push((item, result.map_err(failed)?));
+        }
+        saved.sort_by_key(|(item, _): &(u32, _)| *item);
+        let missing: usize = saved.iter().map(|(_, saved)| saved.missing.len()).sum();
+        let missing = u32::try_from(missing).unwrap_or(u32::MAX);
+        let paths = saved.into_iter().map(|(_, saved)| saved.path).collect();
+        fs::write(folder.path.join(COMPLETE), "").map_err(|e| failed(e.into()))?;
+        Ok(Self {
+            folder,
+            paths,
+            missing,
+        })
+    }
+
+    pub fn path(&self, item: u32) -> Option<&Path> {
+        self.paths.get(item as usize).map(PathBuf::as_path)
+    }
+
+    pub fn keep(&self) {
+        self.folder.keep.store(true, Ordering::Relaxed);
+    }
+
+    /// For a target that wants an item at a place of its own after all. Waits for the disk.
+    pub fn copy(&self, item: u32, to: &Path) -> io::Result<()> {
+        let from = self.path(item).ok_or(ErrorKind::NotFound)?;
+        // never over something that is there, and only what was begun is removed again
+        if to.symlink_metadata().is_ok() {
+            return Err(ErrorKind::AlreadyExists.into());
+        }
+        copy(from, to).inspect_err(|_| remove(to))
+    }
+}
+
+impl Folder {
+    fn new(base: &Path) -> io::Result<Self> {
+        fs::create_dir_all(base)?;
+        sweep(base, SystemTime::now());
+        let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+        let path = base.join(now.unwrap_or_default().as_nanos().to_string());
+        fs::create_dir(&path)?;
+        let keep = AtomicBool::new(false);
+        Ok(Self { path, keep })
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        if !self.keep.load(Ordering::Relaxed) {
+            remove(&self.path);
+        }
+    }
+}
+
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> Result<T, file_transfer::Error> {
+    Ok(spawn_blocking(work).await.map_err(io::Error::from)??)
+}
+
+fn copy(from: &Path, to: &Path) -> io::Result<()> {
+    if !from.symlink_metadata()?.is_dir() {
+        return fs::copy(from, to).map(|_| ());
+    }
+    fs::create_dir(to)?;
+    for entry in fs::read_dir(from)? {
+        let name = entry?.file_name();
+        copy(&from.join(&name), &to.join(&name))?;
+    }
+    Ok(())
+}
+
+fn remove(path: &Path) {
+    let removed = match path.symlink_metadata() {
+        Ok(about) if about.is_dir() => fs::remove_dir_all(path),
+        Ok(_) => fs::remove_file(path),
+        Err(e) => Err(e),
+    };
+    if let Err(e) = removed.or_else(|e| match e.kind() {
+        ErrorKind::NotFound => Ok(()),
+        _ => Err(e),
+    }) {
+        log::warn!("a copy could not be removed: {}", e.kind());
+    }
+}
+
+/// Removes old copies, but nothing that was changed or added by the user, and nothing that is
+/// not from here.
+fn sweep(base: &Path, now: SystemTime) {
+    let Ok(entries) = fs::read_dir(base) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let (name, path) = (entry.file_name(), entry.path());
+        let is_ours = name
+            .to_str()
+            .is_some_and(|name| name.bytes().all(|b| b.is_ascii_digit()));
+        let is_folder = entry.file_type().is_ok_and(|kind| kind.is_dir());
+        if is_ours && is_folder && is_old(&path, now).unwrap_or(false) {
+            remove(&path);
+        }
+    }
+}
+
+fn is_old(folder: &Path, now: SystemTime) -> io::Result<bool> {
+    let age = |time: SystemTime| now.duration_since(time).unwrap_or_default();
+    match folder.join(COMPLETE).symlink_metadata() {
+        Ok(complete) => {
+            let complete = complete.modified()?;
+            Ok(age(complete) > KEEP && !is_changed(folder, complete + EXACT)?)
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            Ok(age(folder.symlink_metadata()?.modified()?) > LEFT)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn is_changed(path: &Path, since: SystemTime) -> io::Result<bool> {
+    let about = path.symlink_metadata()?;
+    if about.modified()? > since {
+        return Ok(true);
+    }
+    if about.is_dir() {
+        for entry in fs::read_dir(path)? {
+            if is_changed(&entry?.path(), since)? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+// Windows does not open folders to set their time
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    fn set_modified(path: &Path, time: SystemTime) {
+        let file = fs::File::open(path).unwrap();
+        file.set_modified(time).unwrap();
+    }
+
+    #[test]
+    fn only_old_copies_that_nobody_has_changed_are_removed() {
+        let base = tempfile::tempdir().unwrap();
+        let now = SystemTime::now();
+        let day = Duration::from_secs(24 * 60 * 60);
+        // name, complete since, and when the file in it was changed
+        for (name, complete, changed) in [
+            ("1", Some(31), 40),
+            ("2", Some(29), 40),
+            ("3", Some(31), 5),
+            ("4", None, 2),
+            ("5", None, 0),
+            ("notes", Some(31), 40),
+        ] {
+            let folder = base.path().join(name);
+            let deep = folder.join("folder");
+            fs::create_dir_all(&deep).unwrap();
+            fs::write(deep.join("file"), "text").unwrap();
+            set_modified(&deep.join("file"), now - day * changed);
+            set_modified(&deep, now - day * 40);
+            if let Some(complete) = complete {
+                fs::write(folder.join(COMPLETE), "").unwrap();
+                set_modified(&folder.join(COMPLETE), now - day * complete);
+            }
+            set_modified(&folder, now - day * complete.unwrap_or(changed));
+        }
+        fs::write(base.path().join("6"), "a file").unwrap();
+        sweep(base.path(), now);
+        let left = fs::read_dir(base.path()).unwrap();
+        let mut left: Vec<_> = left.map(|entry| entry.unwrap().file_name()).collect();
+        left.sort();
+        assert_eq!(left, ["2", "3", "5", "6", "notes"]);
+    }
+}

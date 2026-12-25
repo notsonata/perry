@@ -32,7 +32,7 @@ use super::{
     engine::{Engine, Options},
     flow::Drag,
     service,
-    system::{self, Command, Contents, Item, List, Open, Save, Shown, System, Unsaved},
+    system::{self, Command, Contents, Item, List, Locate, Open, Save, Shown, System, Unsaved},
 };
 
 const DRAG: Drag = u64::MAX - 7;
@@ -81,6 +81,8 @@ struct Device {
     progress: Progress,
     port: u16,
     folder: TempDir,
+    /// for apps that want the files before the drop
+    copies: TempDir,
     engine: JoinHandle<()>,
 }
 
@@ -106,11 +108,13 @@ impl Device {
             commands: told,
             progress: progress.clone(),
         };
+        let copies = tempfile::tempdir().unwrap();
         let options = Options {
             certificate: Box::new(identity),
             listen: SocketAddr::from(([127, 0, 0, 1], 0)),
             announce: true,
             limit: RateLimit::new(Some(RATE)),
+            dropped_files: Some(copies.path().to_owned()),
             connect: Box::new(|_| Err(io::ErrorKind::Unsupported.into())),
         };
         let app_side = Box::new(move |message| {
@@ -128,6 +132,7 @@ impl Device {
             progress,
             port: 0,
             folder: tempfile::tempdir().unwrap(),
+            copies,
             engine,
         }
     }
@@ -264,6 +269,30 @@ impl Device {
             }),
         }));
         tell
+    }
+
+    /// An app wants to have an item on the disk.
+    fn locate(&self, item: u32) -> oneshot::Receiver<Option<PathBuf>> {
+        let (told, tell) = oneshot::channel();
+        self.system(system::Event::Locate(Locate {
+            drag: DRAG,
+            item,
+            done: Box::new(move |path| {
+                let _ = told.send(path);
+            }),
+        }));
+        tell
+    }
+
+    /// until no copy for an app is left
+    async fn no_copies(&self) {
+        let is_empty = || fs::read_dir(self.copies.path()).unwrap().next().is_none();
+        soon(async {
+            while !is_empty() {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
     }
 
     /// The system wants to know what is in the items, as Windows does.
@@ -865,4 +894,107 @@ async fn a_connection_lost_right_after_the_drop_is_told() {
     target.allow(&[]);
     let state = target.over().await.state;
     assert!(matches!(state, TransferState::Failed { .. }), "{state:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_app_gets_the_files_before_the_drop() {
+    let (mut source, mut target) = pair().await;
+    let file = source.path("notes.txt");
+    fs::write(&file, "some notes").unwrap();
+    let folder = source.path("folder");
+    fs::create_dir_all(folder.join("deep")).unwrap();
+    fs::write(folder.join("deep/file"), "more").unwrap();
+    source.take(&target, vec![file, folder]).await;
+    target.arrive(&source).await;
+
+    let (notes, folder) = (target.locate(0), target.locate(1));
+    let notes = soon(notes).await.unwrap().unwrap();
+    let folder = soon(folder).await.unwrap().unwrap();
+    assert!(notes.starts_with(target.copies.path()) && notes.ends_with("notes.txt"));
+    assert_eq!(fs::read_to_string(&notes).unwrap(), "some notes");
+    let deep = |folder: &Path| fs::read_to_string(folder.join("deep/file")).unwrap();
+    assert_eq!(deep(&folder), "more");
+    target.ended(true).await;
+    for device in [&mut source, &mut target] {
+        let copied = device.over().await;
+        assert!(is_copied(&copied), "{copied:?}");
+        assert_eq!((copied.files, copied.folders), (1, 1));
+    }
+    // The app may open them any time later, or want them at a place of its own after all.
+    let place = target.path("folder");
+    assert_eq!(soon(target.save(1, &place)).await.unwrap(), Ok(()));
+    assert_eq!(deep(&place), "more");
+    let again = soon(target.save(1, &place)).await.unwrap();
+    assert!(matches!(again, Err(Unsaved::Failed(_))), "{again:?}");
+    assert_eq!(deep(&place), "more");
+    assert!(notes.exists() && folder.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn nothing_stays_of_files_that_an_app_got_but_that_were_not_dropped() {
+    // it is cancelled before they are there, or after
+    for size in [1000, SLOW / 4] {
+        let (mut source, mut target) = pair().await;
+        let file = source.large("file", size);
+        source.take(&target, vec![file]).await;
+        target.arrive(&source).await;
+        let mut located = target.locate(0);
+        if size == 1000 {
+            assert!(soon(located).await.unwrap().unwrap().exists());
+            target.ended(false).await;
+        } else {
+            let begun = source.transfer(|transfer| transfer.is_running());
+            tokio::select! {
+                _ = &mut located => panic!("too fast"),
+                _ = begun => {}
+            }
+            target.ended(false).await;
+            assert_eq!(soon(located).await, Ok(None));
+        }
+        target.no_copies().await;
+        let state = source.over().await.state;
+        assert!(
+            matches!(state, TransferState::Cancelled { .. }),
+            "{state:?}"
+        );
+        assert_eq!(soon(target.locate(0)).await, Ok(None), "the drag is over");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_target_that_takes_them_after_the_drop_gets_what_an_app_on_the_way_wanted() {
+    let (mut source, mut target) = pair().await;
+    let file = source.large("file", RATE / 2);
+    source.take(&target, vec![file]).await;
+    target.arrive(&source).await;
+    let mut located = target.locate(0);
+    let begun = source.transfer(|transfer| transfer.is_running());
+    tokio::select! {
+        _ = &mut located => panic!("too fast"),
+        _ = begun => {}
+    }
+    let place = target.path("file");
+    let saved = target.save(0, &place);
+    target.ended(true).await;
+    assert_eq!(soon(saved).await.unwrap(), Ok(()));
+    assert_eq!(fs::metadata(&place).unwrap().len(), RATE / 2);
+    for device in [&mut source, &mut target] {
+        let copied = device.over().await;
+        assert!(is_copied(&copied), "{copied:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_that_take_too_long_are_only_copied_after_the_drop() {
+    let (mut source, mut target) = pair().await;
+    let file = source.large("file", 100_000_001);
+    source.take(&target, vec![file]).await;
+    target.arrive(&source).await;
+    assert_eq!(soon(target.locate(0)).await, Ok(None));
+    target.no_copies().await;
+    let saved = target.save(0, &target.path("file"));
+    target.ended(true).await;
+    target.transfer(|transfer| transfer.is_running()).await;
+    drop(source);
+    assert!(soon(saved).await.unwrap().is_err());
 }

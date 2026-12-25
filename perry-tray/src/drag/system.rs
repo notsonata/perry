@@ -4,7 +4,8 @@
 //! Contents go one of two ways after the drop, whichever the system knows. On macOS, the target
 //! names a place for each item: [`Event::Save`]. On Windows, it wants to know about every file
 //! and folder, and reads the files itself: [`Event::List`], [`Event::Open`] for each file, and
-//! [`Event::Finished`].
+//! [`Event::Finished`]. Apps that want to have the files before the drop get copies of Perry's
+//! own: [`Event::Locate`].
 
 use std::path::{Path, PathBuf};
 
@@ -85,6 +86,8 @@ pub enum Event {
     },
     #[cfg_attr(windows, allow(dead_code))]
     Save(Save),
+    #[cfg_attr(windows, allow(dead_code))]
+    Locate(Locate),
     #[cfg_attr(not(windows), allow(dead_code))]
     List(List),
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -124,6 +127,7 @@ impl Event {
     pub fn refuse(self) {
         match self {
             Self::Save(save) => (save.done)(Err(Unsaved::Cancelled)),
+            Self::Locate(locate) => (locate.done)(None),
             Self::List(list) => (list.done)(Err(Unsaved::Cancelled)),
             Self::Open(open) => (open.done)(Err(Unsaved::Cancelled)),
             _ => {}
@@ -137,6 +141,16 @@ pub struct Save {
     pub item: u32,
     pub path: PathBuf,
     pub done: Done,
+}
+
+/// An app under the pointer only takes files that are on the disk already, and asks where this
+/// item is, before the drop or during it.
+pub struct Locate {
+    pub drag: Drag,
+    pub item: u32,
+    /// Has to be called, from any thread, and must not wait. `None`: it is nowhere, and the app
+    /// has to do with what else there is.
+    pub done: Box<dyn FnOnce(Option<PathBuf>) + Send>,
 }
 
 /// Tells the target how it went. Has to be called, from any thread.

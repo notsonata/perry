@@ -22,17 +22,19 @@ use perry_tray::{
 };
 use tokio::{
     runtime::Handle,
-    sync::mpsc::UnboundedReceiver,
+    sync::{mpsc::UnboundedReceiver, watch},
+    task::spawn_blocking,
     time::{sleep, sleep_until, timeout},
 };
 
 use super::{
     Event as Any, Events,
     contents::{Listing, MAX_LISTED},
+    early::{self, Copies},
     flow::{Drag, Flow, Input, Output},
     link::{self, Links},
     service::{self, Requests},
-    system::{self, Command, Contents, Item, List, Open, Save, Shown, System, Unsaved},
+    system::{self, Command, Contents, Item, List, Locate, Open, Save, Shown, System, Unsaved},
     transfers::{self, Transfers},
 };
 use crate::ipc;
@@ -60,6 +62,8 @@ pub struct Options {
     pub announce: bool,
     /// how fast files are sent
     pub limit: RateLimit,
+    /// where copies go for apps that want them before the drop
+    pub dropped_files: Option<PathBuf>,
     pub connect: Box<dyn Fn(Events) -> io::Result<ipc::Reconnect> + Send>,
 }
 
@@ -91,6 +95,10 @@ pub enum Event {
     Saved {
         drag: Drag,
         result: Result<u32, Unsaved>,
+    },
+    /// the copies that an app wanted before the drop are there, or have failed
+    Early {
+        drag: Drag,
     },
     /// everything that is offered is known, and described to the system
     Listed {
@@ -154,6 +162,16 @@ struct Incoming {
     saves: Saves,
     /// the progress of each item that is being saved
     shown: AllShown,
+    /// an app wanted to have the files before the drop
+    early: Option<Early>,
+}
+
+/// `None` as long as they are being made
+type Copied = watch::Receiver<Option<Result<Arc<Copies>, Unsaved>>>;
+
+struct Early {
+    copied: Copied,
+    dropped: bool,
 }
 
 /// what became of the items of an offer that was dropped here
@@ -209,6 +227,8 @@ pub struct Engine {
 
     outgoing: HashMap<Drag, Outgoing>,
     incoming: HashMap<Drag, Incoming>,
+    /// the last ones that were dropped into an app, which may still ask for them otherwise
+    kept: Option<(Drag, Copied)>,
     transfers: Transfers,
 }
 
@@ -234,6 +254,7 @@ impl Engine {
             problem: None,
             outgoing: HashMap::new(),
             incoming: HashMap::new(),
+            kept: None,
             transfers: Transfers::default(),
         }
     }
@@ -273,7 +294,7 @@ impl Engine {
         for incoming in self.incoming.values() {
             incoming.offer.cancel();
         }
-        let saving = |engine: &Self| engine.incoming.values().any(|i| i.saves.running > 0);
+        let saving = |engine: &Self| engine.incoming.values().any(Incoming::is_saving);
         let _ = timeout(FAREWELL, async {
             while (saving(&self) || !self.flow.is_idle()) && self.step(&mut events).await {}
             if let Some(links) = self.links.take() {
@@ -614,6 +635,7 @@ impl Engine {
             device: device.clone(),
             saves: Saves::default(),
             shown,
+            early: None,
         };
         self.incoming.insert(drag, incoming);
         self.flow(Input::Offered { drag, device });
@@ -628,6 +650,9 @@ impl Engine {
             system::Event::Ended { drag, dropped } => {
                 log::info!("the drag has ended, dropped: {dropped}");
                 self.flow(Input::Ended { drag, dropped });
+                if dropped && self.dropped_early(drag) {
+                    return;
+                }
                 // it would have been refused if that did not count
                 if let Some(incoming) = self.incoming.get_mut(&drag).filter(|_| dropped) {
                     incoming.saves.rest();
@@ -637,6 +662,7 @@ impl Engine {
                 }
             }
             system::Event::Save(save) => self.save(save),
+            system::Event::Locate(locate) => self.locate(locate),
             system::Event::List(list) => self.list(list),
             system::Event::Open(open) => self.open(open),
             system::Event::Finished { drag, result } => self.finished(drag, result),
@@ -670,6 +696,9 @@ impl Engine {
 
     fn save(&mut self, save: Save) {
         let (drag, system) = (save.drag, self.system.clone());
+        if let Some(copied) = self.early(drag) {
+            return self.save_early(save, copied);
+        }
         let Some((incoming, name)) = self.begin(drag) else {
             return (save.done)(Err(Unsaved::Cancelled));
         };
@@ -688,6 +717,124 @@ impl Engine {
             events.transfer(Event::Saved { drag, result });
         });
         self.tell();
+    }
+
+    // --- files that an app wants before the drop ---
+
+    /// Everything is copied when the first item is asked for.
+    fn locate(&mut self, locate: Locate) {
+        let Locate { drag, item, done } = locate;
+        let incoming = self.incoming.get_mut(&drag);
+        let (Some(incoming), Some(base)) = (
+            incoming.filter(|_| self.flow.is_running(drag)),
+            &self.options.dropped_files,
+        ) else {
+            return done(None);
+        };
+        // the target has already asked for them in the other way, or they would take too long
+        let bytes = incoming.offer.summary().bytes;
+        if incoming.early.is_none() && (incoming.saves.has_begun() || bytes > early::LIMIT) {
+            log::info!("an app wants files at once, but not these: {bytes} bytes");
+            return done(None);
+        }
+        let early = incoming.early.get_or_insert_with(|| {
+            log::info!("an app wants the files before they are dropped");
+            let (tell, copied) = watch::channel(None);
+            let (offer, base) = (incoming.offer.clone(), base.clone());
+            let name = self.names.of(&incoming.device);
+            let events = self.events.clone();
+            tokio::spawn(async move {
+                let copies = Copies::make(offer, base, &name).await;
+                if let Err(Unsaved::Failed(why)) = &copies {
+                    log::warn!("they could not be copied before the drop: {why}");
+                }
+                tell.send_replace(Some(copies.map(Arc::new)));
+                events.transfer(Event::Early { drag });
+            });
+            Early {
+                copied,
+                dropped: false,
+            }
+        });
+        let copied = early.copied.clone();
+        tokio::spawn(async move {
+            let copies = copies(copied).await.ok();
+            done(copies.and_then(|copies| copies.path(item).map(Path::to_owned)));
+        });
+    }
+
+    fn early(&self, drag: Drag) -> Option<Copied> {
+        let early = self.incoming.get(&drag).and_then(|i| i.early.as_ref());
+        let kept = self.kept.as_ref().filter(|(kept, _)| *kept == drag);
+        early
+            .map(|early| &early.copied)
+            .or(kept.map(|(_, copied)| copied))
+            .cloned()
+    }
+
+    /// The target names a place, although there are copies already. They are not sent twice.
+    fn save_early(&mut self, save: Save, copied: Copied) {
+        let drag = save.drag;
+        let is_dropped = self.flow.may_save(drag)
+            || self.incoming.get(&drag).is_none_or(|incoming| {
+                let early = incoming.early.as_ref();
+                early.is_some_and(|early| early.dropped)
+            });
+        if !is_dropped {
+            return (save.done)(Err(Unsaved::Cancelled));
+        }
+        tokio::spawn(async move {
+            let result = match copies(copied).await {
+                Ok(copies) => {
+                    let copying = spawn_blocking(move || copies.copy(save.item, &save.path));
+                    let copied = copying.await.map_err(io::Error::from).flatten();
+                    copied.map_err(|e| transfers::failed(&e.into(), "this device"))
+                }
+                Err(why) => Err(why),
+            };
+            (save.done)(result);
+        });
+        self.dropped_early(drag);
+    }
+
+    /// Returns whether these are files that an app has asked for before.
+    fn dropped_early(&mut self, drag: Drag) -> bool {
+        let Some(incoming) = self.incoming.get_mut(&drag) else {
+            return self.early(drag).is_some();
+        };
+        let Some(early) = &mut incoming.early else {
+            return false;
+        };
+        if !std::mem::replace(&mut early.dropped, true) {
+            let name = self.names.of(&incoming.device);
+            self.transfers.start(drag, name, true, incoming.chosen());
+            self.tell();
+            self.copied_early(drag);
+        }
+        true
+    }
+
+    /// Dropped and copied, in either order.
+    fn copied_early(&mut self, drag: Drag) {
+        let Some(incoming) = self.incoming.get_mut(&drag) else {
+            return;
+        };
+        let Some(early) = incoming.early.as_ref().filter(|early| early.dropped) else {
+            return;
+        };
+        let copied = early.copied.clone();
+        let result = copied.borrow().clone();
+        match result {
+            None => return,
+            Some(Ok(copies)) => {
+                log::info!("the files were dropped into an app");
+                copies.keep();
+                incoming.saves.missing = copies.missing;
+                self.kept = Some((drag, copied));
+            }
+            Some(Err(why)) => incoming.saves.why = Some(why),
+        }
+        self.finish(drag);
     }
 
     /// describe everything that is in the items, once it is known
@@ -1010,6 +1157,10 @@ impl Engine {
                     return;
                 };
                 incoming.saves.gone = true;
+                // the copies fail by themselves, and say why
+                if incoming.early.as_ref().is_some_and(|early| early.dropped) {
+                    return;
+                }
                 // What is being saved fails by itself, and says why. A target that reads only
                 // notices it when it goes on.
                 if incoming.saves.running > 0 && incoming.saves.reads.is_none() {
@@ -1033,6 +1184,7 @@ impl Engine {
                 self.flow(Input::OfferGone { drag });
             }
             Event::Saved { drag, result } => self.saved(drag, result),
+            Event::Early { drag } => self.copied_early(drag),
             Event::Listed { drag, about } => {
                 let incoming = self.incoming.get_mut(&drag);
                 if let Some(reads) = incoming.and_then(|i| i.saves.reads.as_mut()) {
@@ -1093,7 +1245,19 @@ impl Reads {
     }
 }
 
+/// once they are there
+async fn copies(mut copied: Copied) -> Result<Arc<Copies>, Unsaved> {
+    let copies = copied.wait_for(Option::is_some).await;
+    let copies = copies.ok().and_then(|copies| copies.clone());
+    copies.unwrap_or(Err(Unsaved::Cancelled))
+}
+
 impl Incoming {
+    fn is_saving(&self) -> bool {
+        let early = self.early.as_ref();
+        self.saves.running > 0 || early.is_some_and(|early| early.copied.borrow().is_none())
+    }
+
     /// how many files and folders were chosen
     fn chosen(&self) -> (u32, u32) {
         let items = self.offer.entries(0..self.offer.summary().items);
