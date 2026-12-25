@@ -93,12 +93,45 @@ impl Test {
     }
 
     fn drag(&mut self, drag: u64) -> Vec<Output> {
+        self.drag_held(drag, false)
+    }
+
+    /// `yours`: the user of this device holds the button
+    fn drag_held(&mut self, drag: u64, yours: bool) -> Vec<Output> {
         let addr = addr();
         self.input(Input::Drag {
             addr,
             drag,
+            yours,
             possible: true,
         })
+    }
+
+    /// a drag held here has arrived, but the capture has not told about the button yet
+    fn own() -> Self {
+        let mut test = Self::new();
+        assert_eq!(test.drag_held(DRAG, true).len(), 1);
+        assert!(test.target.is_own());
+        test
+    }
+
+    fn own_pressed() -> Self {
+        let mut test = Self::own();
+        assert_eq!(test.hand(Some(true)), []);
+        assert_eq!(test.ready(DRAG), [emulated(left_button(1))]);
+        test
+    }
+
+    fn own_running() -> Self {
+        let mut test = Self::own_pressed();
+        assert_eq!(test.runs(DRAG), []);
+        test
+    }
+
+    /// what the capture says about the own left button
+    fn hand(&mut self, holds: Option<bool>) -> Vec<Output> {
+        self.target.own_hand(holds, self.now);
+        self.target.take_output()
     }
 
     fn event(&mut self, event: Event) -> Vec<Output> {
@@ -355,6 +388,7 @@ fn a_drag_that_cannot_go_on_here_drops_nothing() {
     let drag = Input::Drag {
         addr: other(),
         drag: 8,
+        yours: false,
         possible: true,
     };
     assert_eq!(test.input(drag), []);
@@ -395,6 +429,149 @@ fn the_end_of_the_emulation_ends_the_drag() {
     }
 }
 
+#[test]
+fn the_own_hand_presses_only_once_the_capture_is_given_up() {
+    // whatever comes first, the card or the capture
+    let mut test = Test::own();
+    assert_eq!(test.ready(DRAG), [], "it would be captured");
+    assert_eq!(test.after(499 * MS), []);
+    assert_eq!(test.hand(Some(true)), [emulated(left_button(1))]);
+    assert_eq!(test.hand(Some(true)), []);
+    assert_eq!(test.runs(DRAG), []);
+
+    let mut test = Test::own_pressed();
+    assert_eq!(test.runs(DRAG), []);
+    // as long as the user likes, and movement of the peer does no harm
+    assert_eq!(test.after(Duration::from_secs(60)), []);
+    assert_eq!(test.event(motion()), [emulated(motion())]);
+    assert_eq!(test.hand(Some(false)), [emulated(left_button(0))]);
+    assert!(!test.target.is_dragging());
+    assert_eq!(test.ended(DRAG), [], "released once");
+}
+
+#[test]
+fn a_capture_that_says_nothing_presses_nothing() {
+    let mut test = Test::own();
+    assert_eq!(test.ready(DRAG), []);
+    assert_eq!(test.after(500 * MS), [CANCELLED]);
+    assert_eq!(test.hand(Some(true)), []);
+    assert!(!test.target.is_dragging());
+}
+
+#[test]
+fn an_own_hand_that_holds_nothing_any_more_drops_nothing() {
+    for card_first in [false, true] {
+        let mut test = Test::own();
+        if card_first {
+            assert_eq!(test.ready(DRAG), []);
+        }
+        assert_eq!(test.hand(Some(false)), [CANCELLED]);
+        assert!(!test.target.is_dragging());
+        assert_eq!(test.ready(DRAG), []);
+        assert_eq!(test.runs(DRAG), []);
+    }
+}
+
+#[test]
+fn an_own_release_before_the_drag_runs_is_made_up_for() {
+    // before the press
+    let mut test = Test::own();
+    assert_eq!(test.hand(Some(true)), []);
+    assert_eq!(test.hand(Some(false)), []);
+    assert_eq!(test.ready(DRAG), [emulated(left_button(1))]);
+    assert_eq!(test.runs(DRAG), [emulated(left_button(0))]);
+    assert!(!test.target.is_dragging());
+    // after it, and with a key of the peer that has waited
+    let mut test = Test::own_pressed();
+    assert_eq!(test.event(key(A, 1)), []);
+    assert_eq!(test.hand(Some(false)), []);
+    let wanted = [key(A, 1), left_button(0)].map(emulated);
+    assert_eq!(test.runs(DRAG), wanted);
+    // it never runs: the helper has to end it first
+    let mut test = Test::own_pressed();
+    assert_eq!(test.hand(Some(false)), []);
+    assert_eq!(test.after(500 * MS), [CANCELLED]);
+    assert_eq!(test.after(199 * MS), []);
+    assert_eq!(test.after(MS), [emulated(left_button(0))]);
+}
+
+#[test]
+fn an_own_drag_is_cancelled_before_the_button_goes_up() {
+    for mut test in [Test::own_pressed(), Test::own_running()] {
+        assert_eq!(test.event(key(ESC, 1)), [CANCELLED]);
+        // the system has seen this one, but the helper still needs the other
+        assert_eq!(test.hand(Some(false)), []);
+        assert_eq!(test.after(199 * MS), []);
+        assert_eq!(test.ended(DRAG), [emulated(left_button(0))]);
+        // the peer holds nothing: its next click is a usual one
+        for event in [left_button(1), left_button(0)] {
+            assert_eq!(test.event(event), [emulated(event)]);
+        }
+    }
+    // the end of the visit, and a capture that has missed something
+    for mut test in [Test::own_pressed(), Test::own_running()] {
+        assert_eq!(test.leave(End::Remove), [CANCELLED]);
+        let wanted = [emulated(left_button(0)), end(End::Remove)];
+        assert_eq!(test.after(CANCEL), wanted);
+    }
+    for mut test in [Test::own_pressed(), Test::own_running()] {
+        assert_eq!(test.hand(None), [CANCELLED]);
+        assert_eq!(test.after(CANCEL), [emulated(left_button(0))]);
+    }
+}
+
+#[test]
+fn the_left_button_of_the_peer_means_nothing_to_an_own_drag() {
+    // the release of what the peer has pressed for us
+    let mut test = Test::own_running();
+    assert_eq!(test.event(left_button(0)), []);
+    assert!(test.target.is_dragging());
+    // a click there, of which only the press comes in time
+    assert_eq!(test.event(left_button(1)), []);
+    assert_eq!(test.event(right(1)), [emulated(right(1))]);
+    assert_eq!(test.hand(Some(false)), [emulated(left_button(0))]);
+    assert_eq!(test.event(left_button(0)), []);
+    assert_eq!(test.event(left_button(1)), [emulated(left_button(1))]);
+}
+
+#[test]
+fn the_own_hand_does_not_matter_to_a_drag_of_the_peer() {
+    let mut test = Test::arrived();
+    assert_eq!(test.hand(Some(false)), []);
+    assert_eq!(test.ready(DRAG), [emulated(left_button(1))]);
+    assert_eq!(test.hand(Some(true)), []);
+    assert_eq!(test.runs(DRAG), []);
+    assert_eq!(test.hand(Some(false)), []);
+    assert_eq!(test.hand(None), []);
+    assert_eq!(test.event(left_button(0)), [emulated(left_button(0))]);
+}
+
+#[test]
+fn an_own_drag_right_after_another_knows_the_hand_already() {
+    // the pointer is held here all the time, so the capture does not tell it again
+    for holds in [true, false] {
+        let mut test = Test::own_running();
+        assert_eq!(test.leave(End::Remove), [CANCELLED]);
+        test.input(Input::Enter(addr()));
+        assert_eq!(test.drag_held(8, true), []);
+        if !holds {
+            assert_eq!(test.hand(Some(false)), []);
+        }
+        let out = test.ended(DRAG);
+        let cancelled = out.contains(&Output::Cancelled { drag: 8 });
+        assert_eq!(cancelled, !holds);
+        assert_eq!(test.ready(8).len(), usize::from(holds));
+    }
+    // after a pause nothing is known
+    let mut test = Test::own_running();
+    test.hand(Some(false));
+    test.leave(End::Remove);
+    test.input(Input::Enter(addr()));
+    assert_eq!(test.drag_held(8, true).len(), 1);
+    assert_eq!(test.ready(8), []);
+    assert_eq!(test.hand(Some(true)), [emulated(left_button(1))]);
+}
+
 /// Anything in any order. The button never goes up by accident, and never stays down.
 #[test]
 fn whatever_happens_nothing_is_dropped_or_held() {
@@ -405,16 +582,18 @@ fn whatever_happens_nothing_is_dropped_or_held() {
         random ^= random << 17;
         random % below
     };
-    let (mut pressed, mut dropped, mut cancelled) = (0, 0, 0);
+    let (mut pressed, mut own, mut dropped, mut cancelled) = (0, 0, 0, 0);
     for _ in 0..5000 {
         let mut test = Test::new();
         // is the button down here because of a drag, and since when was it to be cancelled
         let (mut down, mut cancel) = (None::<SocketAddr>, None::<Instant>);
         let mut drag = 0;
+        // whether the capture has told about the own button during this drag
+        let mut told = false;
         for step in 0..60 {
             let who = if next(5) == 0 { other() } else { addr() };
             // in the end everybody leaves
-            let what = if step < 50 { next(17) } else { 99 };
+            let what = if step < 50 { next(19) } else { 99 };
             let id = if next(4) == 0 { drag ^ 1 } else { drag };
             let event = |event| Input::Event(who, event);
             let (mut ended, mut let_go) = (false, false);
@@ -425,10 +604,17 @@ fn whatever_happens_nothing_is_dropped_or_held() {
                     test.input(Input::Drag {
                         addr: who,
                         drag,
+                        yours: next(2) == 0,
                         possible: next(10) > 0,
                     })
                 }
                 4 | 5 => test.ready(id),
+                17 | 18 => {
+                    let hand = [Some(true), Some(false), None][next(5) as usize / 2];
+                    told = hand.is_some();
+                    let_go = test.target.is_own() && hand == Some(false);
+                    test.hand(hand)
+                }
                 6 | 7 => {
                     // what was kept back may contain the release
                     let_go = true;
@@ -467,8 +653,12 @@ fn whatever_happens_nothing_is_dropped_or_held() {
                         cancelled += 1;
                     }
                     Output::Emulate(Input::Event(who, event)) => match button_of(&event) {
-                        Some((BTN_LEFT, true)) if matches!(what, 4 | 5) && down.is_none() => {
+                        Some((BTN_LEFT, true))
+                            if matches!(what, 4 | 5 | 17 | 18) && down.is_none() =>
+                        {
+                            assert!(told || !test.target.is_own(), "it would be captured");
                             down = Some(who);
+                            own += u32::from(test.target.is_own());
                             pressed += 1;
                         }
                         Some((BTN_LEFT, false)) if down == Some(who) => {
@@ -485,6 +675,7 @@ fn whatever_happens_nothing_is_dropped_or_held() {
                     Output::Emulate(_) => {}
                 }
             }
+            told &= test.target.is_dragging();
         }
         let rest = test.after(CANCEL);
         assert!(!test.target.is_dragging());
@@ -495,7 +686,7 @@ fn whatever_happens_nothing_is_dropped_or_held() {
     }
     // all of it has been tried
     assert!(
-        pressed > 500 && dropped > 50 && cancelled > 500,
-        "{pressed} {dropped} {cancelled}"
+        pressed > 500 && own > 100 && dropped > 50 && cancelled > 500,
+        "{pressed} {own} {dropped} {cancelled}"
     );
 }

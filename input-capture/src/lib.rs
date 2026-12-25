@@ -52,10 +52,23 @@ pub enum CaptureEvent {
     Input(Event),
     /// The user pushes against the edge while the left button is down. Nothing is captured.
     /// Reported again only after the pointer has left the edge or the button was released.
-    Pushed,
+    Pushed(Holder),
     /// The button of the last `Pushed` was released here, or [`InputCapture::cross`] is not
     /// possible. Nothing is captured.
     LetGo,
+    /// While [`InputCapture::hold`] is on and nothing is captured (any more): whether the left
+    /// button of this computer's own mouse is down. Reported once, then whenever it changes.
+    /// `None`: events were missed, it is not known. The handle means nothing.
+    Holds(Option<bool>),
+}
+
+/// whose hand holds the mouse buttons that are down
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Holder {
+    /// this computer's own mouse or trackpad
+    Own,
+    /// the input that is emulated here for another device
+    Peer,
 }
 
 impl Display for CaptureEvent {
@@ -63,11 +76,16 @@ impl Display for CaptureEvent {
         match self {
             CaptureEvent::Begin => write!(f, "begin capture"),
             CaptureEvent::Input(e) => write!(f, "{e}"),
-            CaptureEvent::Pushed => write!(f, "pushed with a button down"),
+            CaptureEvent::Pushed(_) => write!(f, "pushed with a button down"),
             CaptureEvent::LetGo => write!(f, "let go"),
+            CaptureEvent::Holds(_) => write!(f, "the own left button"),
         }
     }
 }
+
+/// what goes with [`CaptureEvent::Holds`], which is about no position
+#[cfg(any(windows, target_os = "macos"))]
+const NO_POSITION: Position = Position::Left;
 
 #[derive(Debug, Clone, Copy, Eq, Hash, PartialEq)]
 pub enum Position {
@@ -209,7 +227,8 @@ impl InputCapture {
         }
     }
 
-    /// Keep the pointer on this computer, until this is called with `false`.
+    /// Keep the pointer on this computer, until this is called with `false`. Meanwhile the
+    /// own left button is reported, see [`CaptureEvent::Holds`].
     pub fn hold(&mut self, hold: bool) {
         self.capture.hold(hold);
     }
@@ -295,6 +314,11 @@ impl Stream for InputCapture {
             Ok(e) => e,
             Err(e) => return Poll::Ready(Some(Err(e))),
         };
+
+        // about this computer, not about a client
+        if matches!(event, CaptureEvent::Holds(_)) {
+            return Poll::Ready(Some(Ok((CaptureHandle::MAX, event))));
+        }
 
         // handle key presses
         if let CaptureEvent::Input(Event::Keyboard(KeyboardEvent::Key { key, state, .. })) = event {

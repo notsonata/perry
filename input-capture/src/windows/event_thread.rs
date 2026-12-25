@@ -40,6 +40,7 @@ use input_event::{
 use super::{CaptureEvent, Position, display_util};
 use crate::coalesce::Sender;
 use crate::hand::{EDGE, Hand};
+use crate::{Holder, NO_POSITION};
 
 pub(crate) struct EventThread {
     request_buffer: Arc<Mutex<Vec<ClientUpdate>>>,
@@ -112,7 +113,7 @@ enum RequestType {
 enum ClientUpdate {
     Create(Position),
     Destroy(Position),
-    /// capture although the user holds the left button
+    /// capture although the left button is held
     Cross(Position),
     /// whether the pointer has to stay here
     Hold(bool),
@@ -143,7 +144,7 @@ thread_local! {
     static ENTRY_POINT: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
     /// previous mouse position
     static PREV_POS: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
-    /// what the user holds
+    /// what is held, by the user or for a peer
     static HAND: RefCell<Hand> = RefCell::default();
     /// the pointer must not cross
     static HOLD: Cell<bool> = const { Cell::new(false) };
@@ -266,6 +267,7 @@ fn start_routine(
                 x if x == RequestType::Exit as usize => break,
                 x if x == RequestType::Release as usize => {
                     ACTIVE_CLIENT.take();
+                    report_hand();
                 }
                 x if x == RequestType::ClientUpdate as usize => {
                     let requests = {
@@ -361,41 +363,68 @@ fn check_push(entered: Option<Position>, pointer: (i32, i32)) {
         DISPLAYS.with_borrow(|(displays, _)| display_util::is_near(pointer, displays, pos, EDGE))
     };
     let report = HAND.with_borrow_mut(|hand| hand.moved(pushed, is_near));
-    if let Some(pos) = report {
-        send_event(pos, CaptureEvent::Pushed);
+    if let Some((pos, event)) = report {
+        send_event(pos, event);
     }
 }
 
-/// Keep track of what the user holds. Returns whether the event is one of Perry's file helper,
-/// which is for the system only.
-fn check_hand(wparam: WPARAM, lparam: LPARAM) -> bool {
+/// Tell about the user's own left button if that is wanted and there is something new.
+fn report_hand() {
+    let captured = ACTIVE_CLIENT.get().is_some();
+    if let Some(report) = HAND.with_borrow_mut(|hand| hand.report(captured)) {
+        send_event(NO_POSITION, report);
+    }
+}
+
+/// who gets an event of the mouse
+enum For {
+    /// one of Perry's file helper
+    System,
+    /// the client if something is captured, otherwise the system
+    Either,
+    Nobody,
+}
+
+/// Keep track of what is held.
+fn check_hand(wparam: WPARAM, lparam: LPARAM) -> For {
     let info: MSLLHOOKSTRUCT = unsafe { *(lparam.0 as *const MSLLHOOKSTRUCT) };
-    if info.flags & LLMHF_INJECTED != 0 {
-        // also what the emulation does for another device
-        if info.dwExtraInfo != FILE_HELPER_MARK as usize {
-            return false;
-        }
+    let is_injected = info.flags & LLMHF_INJECTED != 0;
+    if is_injected && info.dwExtraInfo == FILE_HELPER_MARK as usize {
         match wparam.0 as u32 {
             WM_LBUTTONUP => HAND.with_borrow_mut(|hand| hand.released_by_helper()),
             WM_MOUSEMOVE => PREV_POS.set(Some((info.pt.x, info.pt.y))),
             _ => {}
         }
-        return true;
+        return For::System;
     }
     if matches!(
         wparam.0 as u32,
         WM_MOUSEMOVE | WM_MOUSEWHEEL | WM_MOUSEHWHEEL
     ) {
-        return false;
+        return For::Either;
     }
     if let Some(PointerEvent::Button { button, state, .. }) = to_mouse_event(wparam, lparam) {
-        let let_go = HAND.with_borrow_mut(|hand| hand.button(button, state != 0));
+        // Another program may have injected it as well. Nothing comes of that: the service knows
+        // what the peers hold.
+        let holder = match is_injected {
+            true => Holder::Peer,
+            false => Holder::Own,
+        };
+        let (captured, down) = (ACTIVE_CLIENT.get().is_some(), state != 0);
+        let (is_spent, let_go) = HAND.with_borrow_mut(|hand| {
+            let is_spent = captured && hand.is_spent(holder, button, down);
+            (is_spent, hand.button(holder, button, down))
+        });
         // while captured, the release is input like any other
-        if let Some(pos) = let_go.filter(|_| ACTIVE_CLIENT.get().is_none()) {
+        if let Some(pos) = let_go.filter(|_| !captured) {
             send_event(pos, CaptureEvent::LetGo);
         }
+        report_hand();
+        if is_spent {
+            return For::Nobody;
+        }
     }
-    false
+    For::Either
 }
 
 /// whether a mouse button is down for this PC, also one that a peer holds
@@ -412,8 +441,10 @@ unsafe extern "system" fn mouse_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM)
         return CallNextHookEx(None, ncode, wparam, lparam);
     }
 
-    if check_hand(wparam, lparam) {
-        return CallNextHookEx(None, ncode, wparam, lparam);
+    match check_hand(wparam, lparam) {
+        For::System => return CallNextHookEx(None, ncode, wparam, lparam),
+        For::Nobody => return LRESULT(1),
+        For::Either => {}
     }
 
     let active = check_client_activation(wparam, lparam);
@@ -548,6 +579,7 @@ fn update_clients(request: ClientUpdate) {
                 }
             }
             CLIENTS.with_borrow_mut(|clients| clients.remove(&pos));
+            report_hand();
         }
         ClientUpdate::Cross(pos) => {
             let event = match cross(pos) {
@@ -556,7 +588,11 @@ fn update_clients(request: ClientUpdate) {
             };
             send_event(pos, event);
         }
-        ClientUpdate::Hold(hold) => HOLD.set(hold),
+        ClientUpdate::Hold(hold) => {
+            HOLD.set(hold);
+            HAND.with_borrow_mut(|hand| hand.watch(hold));
+            report_hand();
+        }
     }
 }
 

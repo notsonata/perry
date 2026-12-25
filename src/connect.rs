@@ -187,13 +187,13 @@ impl Streams {
         }
     }
 
-    /// Say that the pointer brings the files of `drag`, right after [`Self::begin`]. Returns
-    /// `false` if the visit does not use a stream.
-    fn drag(&self, handle: ClientHandle, drag: u64) -> bool {
+    /// Say that the pointer brings the files of `drag`, right after [`Self::begin`]. `yours`: the
+    /// peer itself holds the button. Returns `false` if the visit does not use a stream.
+    fn drag(&self, handle: ClientHandle, drag: u64, yours: bool) -> bool {
         let mut streams = self.streams.borrow_mut();
         match streams.get_mut(&handle).map(|visit| &mut visit.mode) {
             Some(Mode::Stream(sender)) => {
-                sender.drag(drag);
+                sender.drag(drag, yours);
                 self.changed.notify_one();
                 true
             }
@@ -594,8 +594,8 @@ impl LanMouseConnection {
     }
 
     /// see [`Streams::drag`]
-    pub(crate) fn send_drag(&self, handle: ClientHandle, drag: u64) -> bool {
-        self.streams.drag(handle, drag)
+    pub(crate) fn send_drag(&self, handle: ClientHandle, drag: u64, yours: bool) -> bool {
+        self.streams.drag(handle, drag, yours)
     }
 
     /// Whether `handle` is being controlled over an input stream, so that input may be

@@ -119,8 +119,9 @@ impl Screen for System<'_> {
 /// no local events for 0.25 s after each event posted with it, nor during a drag. The setting
 /// belongs to this source, so what the capture sets on its own has no effect here.
 ///
-/// During a drag the trackpad stays muted, so that a resting hand does not disturb it.
-fn permit_local_events(event_source: &CGEventSource) {
+/// During a drag the trackpad stays muted, so that a resting hand does not disturb it, unless
+/// it is the user's own hand that drags (`during_drag`).
+fn permit_local_events(event_source: &CGEventSource, during_drag: bool) {
     const MOUSE: u32 = 1;
     const KEYBOARD: u32 = 2;
     const SYSTEM_DEFINED: u32 = 4;
@@ -129,7 +130,10 @@ fn permit_local_events(event_source: &CGEventSource) {
     let source: *const CGEventSourceRef = &**event_source;
     for (state, filter) in [
         (SUPPRESSION_INTERVAL, MOUSE | KEYBOARD | SYSTEM_DEFINED),
-        (REMOTE_MOUSE_DRAG, KEYBOARD | SYSTEM_DEFINED),
+        (
+            REMOTE_MOUSE_DRAG,
+            KEYBOARD | SYSTEM_DEFINED | if during_drag { MOUSE } else { 0 },
+        ),
     ] {
         // SAFETY: `event_source` is valid for the call, the other two are plain numbers.
         unsafe {
@@ -162,7 +166,7 @@ impl MacOSEmulation {
 
         let event_source = CGEventSource::new(CGEventSourceStateID::CombinedSessionState)
             .map_err(|_| MacOSEmulationCreationError::EventSourceCreation)?;
-        permit_local_events(&event_source);
+        permit_local_events(&event_source, false);
         Ok(Self {
             event_source,
             pointer: Pointer::default(),
@@ -449,6 +453,10 @@ fn clamp_to_screen_space(
 
 #[async_trait]
 impl Emulation for MacOSEmulation {
+    fn permit_own_mouse(&mut self, permit: bool) {
+        permit_local_events(&self.event_source, permit);
+    }
+
     async fn consume(
         &mut self,
         event: Event,
@@ -798,7 +806,7 @@ mod tests {
     }
 
     #[test]
-    fn this_macs_own_input_is_permitted_but_not_its_pointer_during_a_drag() {
+    fn this_macs_own_pointer_is_only_permitted_during_a_drag_that_it_holds() {
         extern "C" {
             fn CGEventSourceGetLocalEventsFilterDuringSuppressionState(
                 source: *const c_void,
@@ -806,12 +814,14 @@ mod tests {
             ) -> u32;
         }
         let owned = source();
-        permit_local_events(&owned);
         let source: *const CGEventSourceRef = &*owned;
-        // SAFETY: the source lives until the end of this test.
-        let filters = [0, 1].map(|state| unsafe {
-            CGEventSourceGetLocalEventsFilterDuringSuppressionState(source.cast(), state)
-        });
-        assert_eq!(filters, [7, 6]);
+        for (during_drag, wanted) in [(false, [7, 6]), (true, [7, 7]), (false, [7, 6])] {
+            permit_local_events(&owned, during_drag);
+            // SAFETY: the source lives until the end of this test.
+            let filters = [0, 1].map(|state| unsafe {
+                CGEventSourceGetLocalEventsFilterDuringSuppressionState(source.cast(), state)
+            });
+            assert_eq!(filters, wanted);
+        }
     }
 }

@@ -1,5 +1,5 @@
 use super::{
-    Capture, CaptureError, CaptureEvent, Position,
+    Capture, CaptureError, CaptureEvent, Holder, NO_POSITION, Position,
     error::MacosCaptureCreationError,
     hand::{EDGE, Hand},
 };
@@ -77,7 +77,7 @@ struct InputCaptureState {
     bounds: Bounds,
     /// current state of modifier keys
     modifier_state: XMods,
-    /// what the user holds
+    /// what is held, by the user or for a peer
     hand: Hand,
     /// the pointer must not cross
     hold: bool,
@@ -89,7 +89,7 @@ enum ProducerEvent {
     Create(Position),
     Destroy(Position),
     Grab(Position),
-    /// capture although the user holds the left button
+    /// capture although the left button is held
     Cross(Position),
     /// whether the pointer has to stay here
     Hold(bool),
@@ -215,7 +215,10 @@ impl InputCaptureState {
                 // Before any input: the tap waits for `self`. Only fails during shutdown.
                 let _ = event_tx.send((pos, event)).await;
             }
-            ProducerEvent::Hold(hold) => self.hold = hold,
+            ProducerEvent::Hold(hold) => {
+                self.hold = hold;
+                self.hand.watch(hold);
+            }
             ProducerEvent::Create(p) => {
                 self.active_clients.insert(p);
             }
@@ -254,6 +257,10 @@ impl InputCaptureState {
                 }
             }
         };
+        // a capture may have ended
+        if let Some(report) = self.hand.report(self.current_pos.is_some()) {
+            let _ = event_tx.send((NO_POSITION, report)).await;
+        }
         Ok(())
     }
 }
@@ -570,8 +577,12 @@ fn create_event_tap<'a>(
 
         if matches!(event_type, CGEventType::TapDisabledByTimeout) {
             // the user may have let go meanwhile
-            if let Some(pos) = state.hand.forget().filter(|_| state.current_pos.is_none()) {
+            let (let_go, report) = state.hand.forget();
+            if let Some(pos) = let_go.filter(|_| state.current_pos.is_none()) {
                 let _ = event_tx.blocking_send((pos, CaptureEvent::LetGo));
+            }
+            if let Some(report) = report {
+                let _ = event_tx.blocking_send((NO_POSITION, report));
             }
             // The kernel disables the tap when our callback runs
             // longer than ~1s on a single event — typical causes
@@ -613,6 +624,9 @@ fn create_event_tap<'a>(
                 let _ = CGDisplay::show_cursor(&CGDisplay::main());
                 state.current_pos = None;
             }
+            if let (_, Some(report)) = state.hand.forget() {
+                let _ = event_tx.blocking_send((NO_POSITION, report));
+            }
             notify_tx
                 .blocking_send(ProducerEvent::EventTapDisabled)
                 .unwrap_or_else(|e| {
@@ -627,11 +641,24 @@ fn create_event_tap<'a>(
             }
             return CallbackResult::Keep;
         }
-        if let Some((button, down)) = button_of(event_type, cg_ev).filter(|_| !is_emulated(cg_ev)) {
-            let let_go = state.hand.button(button, down);
+        if let Some((button, down)) = button_of(event_type, cg_ev) {
+            let holder = match is_emulated(cg_ev) {
+                true => Holder::Peer,
+                false => Holder::Own,
+            };
+            let captured = state.current_pos.is_some();
+            let is_spent = captured && state.hand.is_spent(holder, button, down);
+            let let_go = state.hand.button(holder, button, down);
             // while captured, the release is input like any other
-            if let Some(pos) = let_go.filter(|_| state.current_pos.is_none()) {
+            if let Some(pos) = let_go.filter(|_| !captured) {
                 let _ = event_tx.blocking_send((pos, CaptureEvent::LetGo));
+            }
+            if let Some(report) = state.hand.report(captured) {
+                let _ = event_tx.blocking_send((NO_POSITION, report));
+            }
+            if is_spent {
+                cg_ev.set_type(CGEventType::Null);
+                return CallbackResult::Drop;
             }
         }
 
@@ -664,8 +691,8 @@ fn create_event_tap<'a>(
             let pushed = state.crossed(cg_ev);
             let state = &mut *state;
             let is_near = |pos| state.bounds.is_near(cg_ev.location(), pos);
-            if let Some(pos) = state.hand.moved(pushed, is_near) {
-                let _ = event_tx.blocking_send((pos, CaptureEvent::Pushed));
+            if let Some(pushed) = state.hand.moved(pushed, is_near) {
+                let _ = event_tx.blocking_send(pushed);
             }
         } else if matches!(event_type, CGEventType::MouseMoved) && state.hand.may_cross() {
             // Did we cross a barrier?

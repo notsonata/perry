@@ -56,13 +56,14 @@ service: crosses; Enter, then Drag{drag, yours} --> service: gives its capture u
                                                     DragRuns: as above
                                                  the real movement drives the native drag
                                                  user lets go: the system drops by itself,
-                                                    the service only notes it
+                                                    the service only releases what it pressed
 ```
 
 - `yours` in the `Drag` record says that the receiver's own user holds the button.
 - Only to the device that holds the button. With a third device nothing happens at the edge, as today.
-- The user may let go before the native drag runs. If the release still went to the source, the source cancels. If it came after the crossing, the target's capture reports it; the service treats it like a peer's release that it kept back, and releases the button it has pressed once the drag runs.
-- The source must not inject a second release when the visit of the target ends there, and nothing of it may reach the target as input.
+- The user may let go before the native drag runs. If the release still went to the source, the source cancels. If it came after the crossing, but before the target had given its capture up, the target cancels and nothing is dropped. After that, the target's capture reports it; the service treats it like a peer's release that it kept back, and releases the button it has pressed once the drag runs.
+- The target presses the button only after its capture has been given up and has said whether the own button is down: before, the press would be captured. Without that within the 500 ms for `DragReady`, it gives the drag up.
+- The source must not inject a second release when the visit of the target ends there, and nothing of it may reach the target as input. So the source's capture swallows the emulated release of the button that the helper has already released.
 
 ## Interfaces
 
@@ -100,7 +101,7 @@ Everything the helper injects carries `input_event::FILE_HELPER_MARK`, in `kCGEv
 
 `drag` is chosen at random by the source's service and is also the id of the offer.
 
-Between the services: `0xF3, version u8, port u16` in answer to each announcement of the settings sync, so twice a second, only while the helper is ready (old versions skip it; without one for 2 s the helper counts as gone), and the discrete record `Drag { drag: u64 }` in `input-stream` right after `Enter` (old versions skip records they don't know, but it is only sent to peers that have announced 0xF3).
+Between the services: `0xF3, version u8, port u16` in answer to each announcement of the settings sync, so twice a second, only while the helper is ready (old versions skip it; without one for 2 s the helper counts as gone), and the discrete record `Drag { drag: u64, yours: bool }` in `input-stream` right after `Enter` (old versions skip records they don't know, but it is only sent to peers that have announced 0xF3).
 
 Between the helpers: `file-transfer` over `peer-link`. The connection is made when both are ready and kept, so that an offer arrives before the pointer. Windows only dials and announces port 0, so that its firewall has nothing to ask; two Windows machines cannot exchange files in the first version.
 

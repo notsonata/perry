@@ -1,9 +1,12 @@
 use crate::config::{IncomingConfig, local_commit};
-use crate::files::target::{self, End, Output, Target};
+use crate::files::{
+    Files,
+    target::{self, End, Output, Target},
+};
 use crate::listen::{LanMouseListener, ListenEvent, ListenerCreationError};
 use futures::StreamExt;
 use input_emulation::{EmulationHandle, InputEmulation, InputEmulationError, PeerSettings};
-use input_event::{Event, KeyboardEvent, PointerEvent, scancode};
+use input_event::{BTN_LEFT, Event, KeyboardEvent, PointerEvent, scancode};
 use input_stream::{CAPABILITY, StreamEvent};
 use lan_mouse_proto::{Position, ProtoEvent};
 use local_channel::mpsc::{Receiver, Sender, channel};
@@ -94,6 +97,8 @@ enum EmulationRequest {
     /// the `[incoming]` config was (re)loaded
     SetIncoming(IncomingConfig),
     FileHelper(FileHelper),
+    /// see [`input_capture::CaptureEvent::Holds`]
+    OwnHand(Option<bool>),
     CancelDrag,
     Terminate,
 }
@@ -103,6 +108,7 @@ impl Emulation {
         backend: Option<input_emulation::Backend>,
         listener: LanMouseListener,
         incoming: IncomingConfig,
+        files: Files,
     ) -> Self {
         let emulation_proxy = EmulationProxy::new(backend);
         let (request_tx, request_rx) = channel();
@@ -116,8 +122,10 @@ impl Emulation {
             fingerprints: HashMap::new(),
             input_gate: Default::default(),
             streams: Default::default(),
+            files,
             drag: Default::default(),
             dragging: false,
+            own_drag: false,
         };
         let task = spawn_local(emulation_task.run());
         Self {
@@ -150,6 +158,14 @@ impl Emulation {
     pub(crate) fn file_helper(&self, message: FileHelper) {
         self.request_tx
             .send(EmulationRequest::FileHelper(message))
+            .expect("channel closed");
+    }
+
+    /// Whether the user holds the left button of this computer's own mouse, `None` if that is
+    /// not known. Reported while [`EmulationEvent::Dragging`] is `true`.
+    pub(crate) fn own_hand(&self, holds: Option<bool>) {
+        self.request_tx
+            .send(EmulationRequest::OwnHand(holds))
             .expect("channel closed");
     }
 
@@ -194,10 +210,14 @@ struct ListenTask {
     input_gate: InputGate,
     /// input stream of every connected peer that uses one, by address
     streams: HashMap<SocketAddr, input_stream::Receiver>,
+    /// is told who holds the left button
+    files: Files,
     /// everything for `emulation_proxy` goes through this
     drag: Target,
     /// what was reported last
     dragging: bool,
+    /// what the emulation was told last about [`Target::is_own`]
+    own_drag: bool,
 }
 
 impl ListenTask {
@@ -225,6 +245,20 @@ impl ListenTask {
         for output in self.drag.take_output() {
             let event = match output {
                 Output::Emulate(input) => {
+                    // before it is emulated, because the capture sees it then
+                    match &input {
+                        Input::Event(
+                            addr,
+                            Event::Pointer(PointerEvent::Button { button, state, .. }),
+                        ) if *button == BTN_LEFT => {
+                            let holder = self.fingerprints.get(addr).filter(|_| *state != 0);
+                            self.files.set_holder(*addr, holder.cloned());
+                        }
+                        Input::End(addr, _) | Input::Settings(addr, None) => {
+                            self.files.set_holder(*addr, None)
+                        }
+                        _ => {}
+                    }
                     match input {
                         Input::Enter(addr) => proxy.new_session(addr),
                         Input::Event(addr, event) => proxy.consume(event, addr),
@@ -242,6 +276,11 @@ impl ListenTask {
                 Output::Cancelled { drag } => EmulationEvent::DragCancelled { drag },
             };
             self.event_tx.send(event).expect("channel closed");
+        }
+        // at the arrival, long before anything is pressed, and after the release
+        let own_drag = self.drag.is_own();
+        if std::mem::replace(&mut self.own_drag, own_drag) != own_drag {
+            proxy.permit_own_mouse(own_drag);
         }
         let dragging = self.drag.is_dragging();
         if std::mem::replace(&mut self.dragging, dragging) != dragging {
@@ -331,13 +370,14 @@ impl ListenTask {
         self.emulate(target::Input::End(addr, End::Remove));
     }
 
-    /// The pointer of the peer brings dragged files.
-    fn drag(&mut self, addr: SocketAddr, drag: u64) {
+    /// The pointer of the peer brings dragged files. `yours`: they are held here.
+    fn drag(&mut self, addr: SocketAddr, drag: u64, yours: bool) {
         if self.input_gate.is_open(addr) {
             let possible = self.emulation_proxy.emulation_active.get();
             self.emulate(target::Input::Drag {
                 addr,
                 drag,
+                yours,
                 possible,
             });
         }
@@ -373,7 +413,7 @@ impl ListenTask {
                         return;
                     }
                 }
-                StreamEvent::Drag(drag) => self.drag(addr, drag),
+                StreamEvent::Drag { drag, yours } => self.drag(addr, drag, yours),
                 StreamEvent::Input(event) => self.input(addr, event),
                 StreamEvent::Leave => self.leave(addr),
             }
@@ -541,6 +581,10 @@ impl ListenTask {
                         }
                     }
                     EmulationRequest::FileHelper(message) => self.file_helper(message),
+                    EmulationRequest::OwnHand(holds) => {
+                        self.drag.own_hand(holds, Instant::now());
+                        self.carry_out();
+                    }
                     EmulationRequest::CancelDrag => {
                         self.drag.cancel(Instant::now());
                         self.carry_out();
@@ -589,6 +633,8 @@ enum ProxyRequest {
     NewSession(SocketAddr),
     /// how input from this peer is transformed; `None` once the peer is gone
     Settings(SocketAddr, Option<PeerSettings>),
+    /// see [`InputEmulation::permit_own_mouse`]
+    PermitOwnMouse(bool),
     Terminate,
     Reenable,
 }
@@ -665,6 +711,12 @@ impl EmulationProxy {
             .expect("channel closed");
     }
 
+    fn permit_own_mouse(&self, permit: bool) {
+        self.request_tx
+            .send(ProxyRequest::PermitOwnMouse(permit))
+            .expect("channel closed");
+    }
+
     fn reenable(&self) {
         self.request_tx
             .send(ProxyRequest::Reenable)
@@ -707,8 +759,9 @@ impl EmulationTask {
                     ProxyRequest::Terminate => return,
                     ProxyRequest::Input(..) => { /* emulation inactive => ignore */ }
                     ProxyRequest::Remove(..) => { /* emulation inactive => ignore */ }
-                    ProxyRequest::ReleaseKeys(..) | ProxyRequest::NewSession(..) => { /* emulation inactive => ignore */
-                    }
+                    ProxyRequest::ReleaseKeys(..)
+                    | ProxyRequest::NewSession(..)
+                    | ProxyRequest::PermitOwnMouse(_) => { /* emulation inactive => ignore */ }
                     ProxyRequest::Settings(addr, settings) => {
                         cache_settings(&mut self.settings, addr, settings)
                     }
@@ -810,6 +863,7 @@ impl EmulationTask {
                             emulation.set_settings(handle, settings).await?;
                         }
                     }
+                    ProxyRequest::PermitOwnMouse(permit) => emulation.permit_own_mouse(permit),
                     ProxyRequest::Terminate => break Ok(()),
                     ProxyRequest::Reenable => continue,
                 },
@@ -899,7 +953,9 @@ async fn wait_for_termination(
             ProxyRequest::Terminate => return,
             ProxyRequest::Input(_, _) => continue,
             ProxyRequest::Remove(_) => continue,
-            ProxyRequest::ReleaseKeys(_) | ProxyRequest::NewSession(_) => continue,
+            ProxyRequest::ReleaseKeys(_)
+            | ProxyRequest::NewSession(_)
+            | ProxyRequest::PermitOwnMouse(_) => continue,
             ProxyRequest::Reenable => continue,
             ProxyRequest::Settings(addr, s) => cache_settings(settings, addr, s),
         }
@@ -946,7 +1002,7 @@ pub(crate) mod tests {
         Local, Lose, certificate, enter, key, keys, local, lossy_relay, relay_to, until,
     };
     use crate::settings_sync::SettingsSync;
-    use input_event::{BTN_FORWARD, BTN_LEFT};
+    use input_event::BTN_FORWARD;
     use std::net::UdpSocket;
     use tokio::time::timeout;
 
@@ -989,6 +1045,7 @@ pub(crate) mod tests {
                 let socket = UdpSocket::bind("127.0.0.1:0").expect("bind");
                 socket.local_addr().expect("addr").port()
             };
+            let files = settings.files().clone();
             let listener = LanMouseListener::new(port, cert, keys.clone(), clipboard, settings)
                 .await
                 .expect("listen");
@@ -1011,8 +1068,10 @@ pub(crate) mod tests {
                 fingerprints: Default::default(),
                 input_gate: Default::default(),
                 streams: Default::default(),
+                files,
                 drag: Default::default(),
                 dragging: false,
+                own_drag: false,
             };
             spawn_local(task.run());
             Self {
@@ -1038,7 +1097,9 @@ pub(crate) mod tests {
             while inputs.len() < count {
                 match self.next().await {
                     ProxyRequest::Input(event, _) => inputs.push(event),
-                    ProxyRequest::Settings(..) | ProxyRequest::NewSession(_) => {}
+                    ProxyRequest::Settings(..)
+                    | ProxyRequest::NewSession(_)
+                    | ProxyRequest::PermitOwnMouse(_) => {}
                     _ => panic!("released after {} events", inputs.len()),
                 }
             }
@@ -1051,17 +1112,44 @@ pub(crate) mod tests {
             self.requests.send(request).unwrap();
         }
 
+        /// what the capture of the remote device would say about its own left button
+        pub(crate) fn own_hand(&self, holds: Option<bool>) {
+            self.requests
+                .send(EmulationRequest::OwnHand(holds))
+                .unwrap();
+        }
+
         /// the next thing its file helper is told: a drag, and whether it arrived
         pub(crate) async fn drag(&mut self) -> (u64, bool) {
+            let mut released = false;
             loop {
                 let event = timeout(Duration::from_secs(10), self.events.recv()).await;
                 match event.expect("no drag").expect("channel closed") {
+                    EmulationEvent::ReleaseNotify => released = true,
                     EmulationEvent::DragArrived { drag, fingerprint } => {
                         assert!(!fingerprint.is_empty());
+                        // before the capture is told to hold the pointer and to report the button
+                        assert!(released, "the capture is not given up yet");
                         return (drag, true);
                     }
                     EmulationEvent::DragCancelled { drag } => return (drag, false),
                     _ => {}
+                }
+            }
+        }
+
+        /// give up the drag, as before the end of the service
+        pub(crate) fn cancel_drag(&self) {
+            self.requests.send(EmulationRequest::CancelDrag).unwrap();
+        }
+
+        /// a visit has begun, and nothing was emulated before
+        pub(crate) async fn new_session(&mut self) {
+            loop {
+                match self.next().await {
+                    ProxyRequest::NewSession(_) => break,
+                    ProxyRequest::Settings(..) | ProxyRequest::PermitOwnMouse(_) => {}
+                    _ => panic!("expected a visit to begin"),
                 }
             }
         }
@@ -1097,7 +1185,9 @@ pub(crate) mod tests {
         /// nothing is emulated or released; connecting is all that may have happened
         pub(crate) async fn assert_no_input(&mut self) {
             let quiet = timeout(Duration::from_millis(200), async {
-                while let Some(ProxyRequest::Settings(..)) = self.emulated.recv().await {}
+                while let Some(ProxyRequest::Settings(..) | ProxyRequest::PermitOwnMouse(_)) =
+                    self.emulated.recv().await
+                {}
             });
             assert!(quiet.await.is_err());
         }

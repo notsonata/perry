@@ -15,8 +15,12 @@ pub enum StreamEvent {
     /// the peer took control, entering at this position
     Enter(Position),
     /// The pointer brings the files of this drag. A well-behaved peer sends it right after
-    /// `Enter`; that is not checked here.
-    Drag(u64),
+    /// `Enter`; that is not checked here. `yours`: the button is held on this side, so its
+    /// release will not come from the peer.
+    Drag {
+        drag: u64,
+        yours: bool,
+    },
     Input(Event),
     /// The peer gave up control. Also reported if that message was lost and the peer
     /// enters again.
@@ -138,8 +142,8 @@ impl Receiver {
                 (State::Open, Discrete::Enter(position)) => {
                     received.events.push(StreamEvent::Enter(position))
                 }
-                (State::Open, Discrete::Drag(drag)) => {
-                    received.events.push(StreamEvent::Drag(drag))
+                (State::Open, Discrete::Drag { drag, yours }) => {
+                    received.events.push(StreamEvent::Drag { drag, yours })
                 }
                 (State::Open, Discrete::Input(event)) => {
                     received.events.push(StreamEvent::Input(event))

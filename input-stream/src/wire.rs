@@ -113,8 +113,11 @@ pub(crate) enum Discrete {
     Enter(Position),
     /// key, modifiers or button
     Input(Event),
-    /// the pointer brings the files of this drag
-    Drag(u64),
+    /// The pointer brings the files of this drag. `yours`: the receiver's own user holds them.
+    Drag {
+        drag: u64,
+        yours: bool,
+    },
     Leave,
     /// sent by a newer peer
     Unknown,
@@ -297,8 +300,9 @@ impl Record {
                 }
                 BUTTON
             }
-            Discrete::Drag(drag) => {
+            Discrete::Drag { drag, yours } => {
                 payload.extend(drag.to_be_bytes());
+                payload.push(yours.into());
                 DRAG
             }
             Discrete::Leave => LEAVE,
@@ -337,7 +341,14 @@ impl Record {
                 button: payload.u32()?,
                 state: payload.u32()?,
             })),
-            DRAG => Discrete::Drag(u64::from_be_bytes(payload.array()?)),
+            DRAG => Discrete::Drag {
+                drag: u64::from_be_bytes(payload.array()?),
+                yours: match payload.u8()? {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(InvalidFrame::Malformed("unknown holder")),
+                },
+            },
             LEAVE => Discrete::Leave,
             _ => {
                 payload = Reader(&[]);

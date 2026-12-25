@@ -163,7 +163,8 @@ impl Service {
         let capture_backend = config.capture_backend().map(|b| b.into());
         let capture = Capture::new(capture_backend, conn, config.release_bind());
         let emulation_backend = config.emulation_backend().map(|b| b.into());
-        let emulation = Emulation::new(emulation_backend, listener, config.incoming());
+        let files = settings_sync.files().clone();
+        let emulation = Emulation::new(emulation_backend, listener, config.incoming(), files);
 
         // create dns resolver
         let resolver = DnsResolver::new()?;
@@ -690,7 +691,9 @@ impl Service {
             ICaptureEvent::DragCancelled(drag) => {
                 self.notify_frontend(FrontendEvent::DragCancelled { drag });
             }
+            ICaptureEvent::Holds(holds) => self.emulation.own_hand(holds),
             ICaptureEvent::CaptureDisabled => {
+                self.emulation.own_hand(None);
                 self.capture_status = Status::Disabled;
                 self.notify_frontend(FrontendEvent::CaptureStatus(self.capture_status));
                 // a disabled capture controls nothing, whatever it reported before

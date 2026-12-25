@@ -24,7 +24,7 @@ use crate::crypto::{self, AuthorizedKeys};
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
-    net::IpAddr,
+    net::{IpAddr, SocketAddr},
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -63,6 +63,8 @@ struct Inner {
     helper: Cell<Option<u16>>,
     /// of each connection, in the order in which they first announced one
     announced: RefCell<Vec<Announced>>,
+    /// the peers that hold the left button of this device, in terms of connections
+    holders: RefCell<Vec<(SocketAddr, String)>>,
     /// what [`Files::changed`] returned last
     reported: RefCell<Vec<Peer>>,
     changed: Notify,
@@ -74,6 +76,7 @@ impl Files {
             authorized_keys,
             helper: Default::default(),
             announced: Default::default(),
+            holders: Default::default(),
             reported: Default::default(),
             changed: Default::default(),
         }))
@@ -164,6 +167,22 @@ impl Files {
     pub(crate) fn is_ready_at(&self, fingerprint: &str) -> bool {
         let peers = self.peers(Instant::now());
         peers.iter().any(|p| p.fingerprint == fingerprint)
+    }
+
+    /// The peer with this certificate pressed the left button of this device over `addr`, or
+    /// (`None`) does not hold it any more.
+    pub(crate) fn set_holder(&self, addr: SocketAddr, fingerprint: Option<String>) {
+        let mut holders = self.0.holders.borrow_mut();
+        holders.retain(|(a, _)| *a != addr);
+        holders.extend(fingerprint.map(|fingerprint| (addr, fingerprint)));
+    }
+
+    /// the peer that holds the left button of this device, if it is only one
+    pub(crate) fn holder(&self) -> Option<String> {
+        match &self.0.holders.borrow()[..] {
+            [(_, fingerprint)] => Some(fingerprint.clone()),
+            _ => None,
+        }
     }
 
     /// Look again: which devices are allowed has changed.

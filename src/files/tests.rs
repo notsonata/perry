@@ -77,6 +77,20 @@ fn the_oldest_connection_of_a_device_counts() {
     assert_eq!(files.peers(now), [peer("a", 6)]);
 }
 
+#[test]
+fn only_a_single_peer_is_the_one_that_holds_the_button() {
+    let files = files(&["a", "b"]);
+    let [first, second] = [1, 2].map(|port| SocketAddr::new(ADDR, port));
+    assert_eq!(files.holder(), None);
+    files.set_holder(first, Some("a".to_owned()));
+    files.set_holder(first, Some("a".to_owned()));
+    assert_eq!(files.holder().as_deref(), Some("a"));
+    files.set_holder(second, Some("b".to_owned()));
+    assert_eq!(files.holder(), None);
+    files.set_holder(first, None);
+    assert_eq!(files.holder().as_deref(), Some("b"));
+}
+
 async fn changed(files: &Files) -> Vec<Peer> {
     let changed = timeout(Duration::from_secs(10), files.changed()).await;
     changed.expect("no change");

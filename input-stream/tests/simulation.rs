@@ -139,10 +139,14 @@ impl Record {
                 self.totals = Default::default();
                 self.discrete(format!("enter {position}"));
             }
-            StreamEvent::Drag(drag) => self.discrete(format!("drag {drag}")),
+            StreamEvent::Drag { drag, yours } => self.discrete(drag_of(drag, yours)),
             StreamEvent::Leave => self.discrete("leave".to_owned()),
         }
     }
+}
+
+fn drag_of(drag: u64, yours: bool) -> String {
+    format!("drag {drag} {yours}")
 }
 
 fn random_event(rng: &mut Rng) -> Event {
@@ -216,6 +220,11 @@ fn everything_arrives_once_and_in_order_over_a_bad_link() {
         for epoch in 1..4 {
             let mut sender = Sender::begin(epoch, Position::Left);
             sent.apply(StreamEvent::Enter(Position::Left));
+            if epoch > 1 {
+                let (drag, yours) = (sim.rng.next(), epoch == 2);
+                sender.drag(drag, yours);
+                sent.apply(StreamEvent::Drag { drag, yours });
+            }
             let mut accepted = 0;
             for _ in 0..300 {
                 // several events at once now and then
@@ -899,22 +908,45 @@ fn frames_with_times_stay_below_the_size_limit() {
 
 #[test]
 fn a_drag_arrives_once_and_right_after_the_enter() {
-    let now = Instant::now();
-    let mut sender = Sender::begin(1, Position::Left).for_version(CAPABILITY[1]);
-    sender.drag(0xFEDC_BA98_7654_3210);
-    let mut receiver = Receiver::default();
-    let frame = sender.frame(now).unwrap();
-    // kind, length, no totals, payload
-    let record = [7, 8, 0, 0xFE, 0xDC, 0xBA, 0x98, 0x76, 0x54, 0x32, 0x10];
-    assert!(frame.windows(record.len()).any(|bytes| bytes == record));
-    let events = receiver.frame(&frame, now).unwrap().events;
-    assert!(matches!(
-        events[..],
-        [
+    for yours in [false, true] {
+        let now = Instant::now();
+        let mut sender = Sender::begin(1, Position::Left).for_version(CAPABILITY[1]);
+        sender.drag(0xFEDC_BA98_7654_3210, yours);
+        let mut receiver = Receiver::default();
+        let frame = sender.frame(now).unwrap();
+        // kind, length, no totals, payload
+        let record = [
+            7,
+            9,
+            0,
+            0xFE,
+            0xDC,
+            0xBA,
+            0x98,
+            0x76,
+            0x54,
+            0x32,
+            0x10,
+            yours.into(),
+        ];
+        let at = (frame.windows(record.len())).position(|bytes| bytes == record);
+        let holder = at.expect("no record") + record.len() - 1;
+        let events = receiver.frame(&frame, now).unwrap().events;
+        let [
             StreamEvent::Enter(_),
-            StreamEvent::Drag(0xFEDC_BA98_7654_3210)
-        ]
-    ));
-    let again = sender.frame(now + Duration::from_secs(1)).unwrap();
-    assert!(receiver.frame(&again, now).unwrap().events.is_empty());
+            StreamEvent::Drag {
+                drag: 0xFEDC_BA98_7654_3210,
+                yours: received,
+            },
+        ] = events[..]
+        else {
+            panic!("{events:?}");
+        };
+        assert_eq!(received, yours);
+        let again = sender.frame(now + Duration::from_secs(1)).unwrap();
+        assert!(receiver.frame(&again, now).unwrap().events.is_empty());
+        let mut unknown = frame;
+        unknown[holder] = 2;
+        assert!(Receiver::default().frame(&unknown, now).is_err());
+    }
 }

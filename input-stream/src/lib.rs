@@ -44,7 +44,8 @@
 //! 3 modifiers     depressed u32, latched u32, locked u32, group u32
 //! 4 button        time u32, button u32, state u32
 //! 6 leave         nothing
-//! 7 drag          drag u64; the pointer brings dragged files (ADR 0008), second in its epoch
+//! 7 drag          drag u64, yours u8; the pointer brings dragged files (ADR 0008), second in its
+//!                 epoch. yours is 1 if the receiver's own user holds the button, otherwise 0
 //! ```
 //!
 //! `sequence` numbers the frames of an epoch, `first` is the number of the first record.

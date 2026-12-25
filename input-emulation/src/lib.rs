@@ -276,6 +276,12 @@ impl InputEmulation {
         }
     }
 
+    /// Whether the user's own mouse or trackpad may move something that is dragged by an emulated
+    /// button, because the user's hand holds it (ADR 0008). To be called before the press.
+    pub fn permit_own_mouse(&mut self, permit: bool) {
+        self.emulation.permit_own_mouse(permit);
+    }
+
     pub fn has_pressed_keys(&self, handle: EmulationHandle) -> bool {
         self.peers
             .get(&handle)
@@ -307,6 +313,8 @@ trait Emulation: Send {
     async fn terminate(&mut self);
     /// Whether what `handle` drags is to be moved more smoothly. Only Windows does anything.
     fn set_smooth_drag(&mut self, _handle: EmulationHandle, _smooth: bool) {}
+    /// see [`InputEmulation::permit_own_mouse`]; only macOS mutes it
+    fn permit_own_mouse(&mut self, _permit: bool) {}
 }
 
 #[cfg(test)]

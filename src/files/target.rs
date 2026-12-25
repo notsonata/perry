@@ -11,6 +11,18 @@
 //! | `Running` | the peer releases the left button | passed on |
 //! | `Cancelling`: only once the button was pressed | `DragEnded`, at most [`CANCEL`] | wait |
 //!
+//! The button may also be held by this device's own user, who controlled the peer until the drag
+//! came back from there. Then it is the same, except for the release:
+//!
+//! - The capture tells about the own button once it has given up, see [`Target::own_hand`].
+//!   `Arrived` waits for that as well: before, the press would be captured.
+//! - The system has seen the release when it is reported. Until the drag runs, it is kept back
+//!   like that of a peer. Afterwards it has dropped by itself, and what is injected then only
+//!   releases what was pressed here.
+//! - The left button of the peer means nothing.
+//!
+//! In both cases:
+//!
 //! - Movement and scrolling never wait.
 //! - **Nothing is dropped by accident:** except for the user's own release, the button goes up
 //!   only after the file helper has ended the drag or had [`CANCEL`] to do so. Whatever else
@@ -43,6 +55,8 @@ pub(crate) enum Input {
     Drag {
         addr: SocketAddr,
         drag: u64,
+        /// this device's own user holds the button, not that of the peer
+        yours: bool,
         possible: bool,
     },
     Event(SocketAddr, Event),
@@ -82,6 +96,8 @@ pub(crate) struct Target {
     fresh: HashSet<SocketAddr>,
     /// buttons whose release is not to be passed on
     swallow: HashSet<(SocketAddr, u32)>,
+    /// what was last reported about the own left button during this drag
+    own_hand: Option<bool>,
     out: Vec<Output>,
 }
 
@@ -89,6 +105,8 @@ pub(crate) struct Target {
 struct Drag {
     id: u64,
     addr: SocketAddr,
+    /// this device's own user holds the button
+    yours: bool,
     /// the release of the left button has not arrived yet
     user_holds: bool,
     stage: Stage,
@@ -98,10 +116,21 @@ struct Drag {
 
 #[derive(Debug)]
 enum Stage {
-    Arrived { until: Instant, kept: Vec<Event> },
-    Pressed { until: Instant, kept: Vec<Event> },
+    Arrived {
+        until: Instant,
+        kept: Vec<Event>,
+        /// the helper shows its card
+        card: bool,
+    },
+    Pressed {
+        until: Instant,
+        kept: Vec<Event>,
+    },
     Running,
-    Cancelling { until: Instant, later: Vec<Input> },
+    Cancelling {
+        until: Instant,
+        later: Vec<Input>,
+    },
 }
 
 fn left_button(state: u32) -> Event {
@@ -132,12 +161,21 @@ fn is_escape_press(event: &Event) -> bool {
 
 impl Target {
     pub(crate) fn take_output(&mut self) -> Vec<Output> {
+        if self.drag.is_none() {
+            // only reported during a drag, so it is outdated by the next one
+            self.own_hand = None;
+        }
         std::mem::take(&mut self.out)
     }
 
     /// Whether a drag is under way. The pointer has to stay on this device meanwhile.
     pub(crate) fn is_dragging(&self) -> bool {
         self.drag.is_some()
+    }
+
+    /// Whether there is one that this device's own user holds.
+    pub(crate) fn is_own(&self) -> bool {
+        self.drag.as_ref().is_some_and(|drag| drag.yours)
     }
 
     /// when [`Self::tick`] has to be called
@@ -180,6 +218,7 @@ impl Target {
             Input::Drag {
                 addr,
                 drag,
+                yours,
                 possible,
             } => {
                 if !self.fresh.remove(&addr) {
@@ -188,17 +227,24 @@ impl Target {
                     log::info!("{addr} brings a drag, but it cannot be taken over");
                     self.swallow.insert((addr, BTN_LEFT));
                 } else {
+                    if yours {
+                        // the peer pressed it for us and may still release it
+                        self.swallow.insert((addr, BTN_LEFT));
+                    }
                     self.drag = Some(Drag {
                         id: drag,
                         addr,
+                        yours,
                         user_holds: true,
                         stage: Stage::Arrived {
                             until: now + READY,
                             kept: vec![],
+                            card: false,
                         },
                         settings: None,
                     });
                     self.out.push(Output::Arrived { addr, drag });
+                    self.own_hand(self.own_hand, now);
                 }
             }
             Input::Event(addr, event) => {
@@ -241,6 +287,12 @@ impl Target {
         if is_movement(&event) {
             return self.emulate(Input::Event(addr, event));
         }
+        if let (true, Some((BTN_LEFT, down))) = (drag.yours, button_of(&event)) {
+            if down {
+                self.swallow.insert((addr, BTN_LEFT));
+            }
+            return;
+        }
         if is_escape_press(&event) {
             // Not passed on: on Windows it would not cancel the drag, but reach a program.
             return self.cancel(now);
@@ -254,11 +306,48 @@ impl Target {
             Stage::Running => {
                 self.emulate(Input::Event(addr, event));
                 if let_go {
-                    // dropped
-                    let settings = self.drag.take().and_then(|drag| drag.settings);
-                    settings.into_iter().for_each(|s| self.emulate(s));
+                    self.dropped();
                 }
             }
+        }
+    }
+
+    fn dropped(&mut self) {
+        let settings = self.drag.take().and_then(|drag| drag.settings);
+        settings.into_iter().for_each(|s| self.emulate(s));
+    }
+
+    /// The capture has nothing captured any more and tells whether the left button of this
+    /// device's own mouse is down: at first, and whenever it changes. `None`: it cannot tell.
+    /// To be reported while [`Self::is_dragging`].
+    pub(crate) fn own_hand(&mut self, holds: Option<bool>, now: Instant) {
+        let before = std::mem::replace(&mut self.own_hand, holds);
+        let Some(drag) = self.drag.as_mut().filter(|drag| drag.yours) else {
+            return;
+        };
+        match holds {
+            Some(true) => self.press(now),
+            Some(false) => {
+                drag.user_holds = false;
+                match drag.stage {
+                    // the user let go before the drag was here
+                    Stage::Arrived { .. } if before != Some(true) => self.cancel(now),
+                    Stage::Running => self.release(),
+                    _ => {}
+                }
+            }
+            // nothing told us yet
+            None if before.is_none() && matches!(drag.stage, Stage::Arrived { .. }) => {}
+            // the release would be missed
+            None => self.cancel(now),
+        }
+    }
+
+    /// The own hand has let go, and the native drag runs.
+    fn release(&mut self) {
+        if let Some(Drag { addr, .. }) = self.drag {
+            self.emulate(Input::Event(addr, left_button(0)));
+            self.dropped();
         }
     }
 
@@ -275,12 +364,25 @@ impl Target {
         let Some(drag) = self.drag.as_mut().filter(|drag| drag.id == id) else {
             return;
         };
-        if let Stage::Arrived { kept, .. } = &mut drag.stage {
-            let kept = std::mem::take(kept);
-            let until = now + RUN;
-            drag.stage = Stage::Pressed { until, kept };
-            let addr = drag.addr;
-            self.emulate(Input::Event(addr, left_button(1)));
+        if let Stage::Arrived { card, .. } = &mut drag.stage {
+            *card = true;
+            self.press(now);
+        }
+    }
+
+    /// Press the button once everything is ready for it.
+    fn press(&mut self, now: Instant) {
+        let Some(drag) = &mut self.drag else { return };
+        // Whether it still holds does not matter: a release is kept back.
+        let is_released = !drag.yours || self.own_hand.is_some();
+        if let Stage::Arrived { kept, card, .. } = &mut drag.stage {
+            if *card && is_released {
+                let kept = std::mem::take(kept);
+                let until = now + RUN;
+                drag.stage = Stage::Pressed { until, kept };
+                let addr = drag.addr;
+                self.emulate(Input::Event(addr, left_button(1)));
+            }
         }
     }
 
@@ -291,9 +393,13 @@ impl Target {
         };
         if let Stage::Pressed { kept, .. } = &mut drag.stage {
             let (addr, kept) = (drag.addr, std::mem::take(kept));
+            let let_go = drag.yours && !drag.user_holds;
             drag.stage = Stage::Running;
             for event in kept {
                 self.event(addr, event, now);
+            }
+            if let_go {
+                self.release();
             }
         }
     }
@@ -344,7 +450,7 @@ impl Target {
         if !matches!(drag.stage, Stage::Arrived { .. }) {
             self.emulate(Input::Event(addr, left_button(0)));
         }
-        if drag.user_holds {
+        if drag.user_holds && !drag.yours {
             self.swallow.insert((addr, BTN_LEFT));
         }
         drag.settings.into_iter().for_each(|s| self.emulate(s));

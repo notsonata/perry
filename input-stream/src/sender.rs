@@ -118,10 +118,11 @@ impl Sender {
     }
 
     /// The pointer brings the files of this drag. To be called right after [`Self::begin`], and
-    /// only for peers that can do something with it; others skip it.
-    pub fn drag(&mut self, drag: u64) {
+    /// only for peers that can do something with it; others skip it. `yours`: the peer's own user
+    /// holds the button.
+    pub fn drag(&mut self, drag: u64, yours: bool) {
         if !self.left && !self.failed {
-            self.discrete(Discrete::Drag(drag));
+            self.discrete(Discrete::Drag { drag, yours });
         }
     }
 

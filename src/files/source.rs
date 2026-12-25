@@ -1,4 +1,6 @@
-//! A drag that leaves this device: from the push against the edge until the user lets go.
+//! A drag that leaves this device: from the push against the edge until the user lets go. If the
+//! button is held by the peer that controls this device, only until the drag has crossed to it:
+//! the rest happens there, whatever becomes of the capture here.
 //!
 //! Pure, the caller passes the time in. [`crate::capture`] does what it says.
 
@@ -20,6 +22,8 @@ pub(crate) struct Source(Option<Drag>);
 struct Drag {
     id: u64,
     client: CaptureHandle,
+    /// The client itself holds the button, with this certificate. Otherwise the user does.
+    peer: Option<String>,
     stage: Stage,
 }
 
@@ -31,7 +35,7 @@ enum Stage {
     Crossing,
     /// meanwhile the capture was released: the pointer has to stay
     Aborted,
-    /// the client was entered, and the user still holds the button
+    /// the client was entered, and the button is still held
     Away,
 }
 
@@ -39,15 +43,25 @@ enum Stage {
 #[derive(Debug, PartialEq)]
 pub(crate) enum Crossed {
     WithoutDrag,
-    With(u64),
+    /// `yours`: the client itself holds the button
+    With {
+        drag: u64,
+        yours: bool,
+    },
     /// it has to be released at once
     Aborted,
 }
 
 impl Source {
-    /// The user pushes against the edge to `client`. Returns the number of the drag to ask the
-    /// file helper about, unless it is still busy with the last one.
-    pub(crate) fn pushed(&mut self, client: CaptureHandle, now: Instant) -> Option<u64> {
+    /// Something is pushed against the edge to `client`, by that `peer` or by the user. Returns
+    /// the number of the drag to ask the file helper about, unless it is still busy with the
+    /// last one.
+    pub(crate) fn pushed(
+        &mut self,
+        client: CaptureHandle,
+        peer: Option<String>,
+        now: Instant,
+    ) -> Option<u64> {
         let is_busy = self.0.as_ref().is_some_and(|drag| match drag.stage {
             Stage::Offered(at) => now.saturating_duration_since(at) < TAKE,
             _ => true,
@@ -60,19 +74,27 @@ impl Source {
         self.0 = Some(Drag {
             id,
             client,
+            peer,
             stage: Stage::Offered(now),
         });
         Some(id)
     }
 
-    /// The file helper has taken the drag over. Returns the client to cross to, or `None` if it
-    /// is too late for that.
-    pub(crate) fn take(&mut self, id: u64, now: Instant) -> Option<CaptureHandle> {
+    /// The file helper has taken the drag over. `holder`: the peer that holds the left button
+    /// here. Returns the client to cross to, or `None` if it is too late for that.
+    pub(crate) fn take(
+        &mut self,
+        id: u64,
+        holder: Option<&str>,
+        now: Instant,
+    ) -> Option<CaptureHandle> {
         let drag = self.0.as_mut().filter(|drag| drag.id == id)?;
         let Stage::Offered(at) = drag.stage else {
             return None;
         };
-        if now.saturating_duration_since(at) >= TAKE {
+        // its release may not have got to the capture yet
+        let is_let_go = drag.peer.is_some() && drag.peer.as_deref() != holder;
+        if now.saturating_duration_since(at) >= TAKE || is_let_go {
             self.0 = None;
             return None;
         }
@@ -86,7 +108,7 @@ impl Source {
             .take_if(|drag| drag.id == id && matches!(drag.stage, Stage::Offered(_)));
     }
 
-    /// The user let go before the pointer crossed, or it cannot cross. Like the functions below,
+    /// The button went up before the pointer crossed, or it cannot cross. Like the functions below,
     /// it returns the drag if the file helper has to be told that it is over.
     pub(crate) fn let_go(&mut self) -> Option<u64> {
         let drag = self.0.take_if(|drag| drag.stage != Stage::Away)?;
@@ -98,7 +120,10 @@ impl Source {
         match &mut self.0 {
             Some(drag) if drag.client == client && drag.stage == Stage::Crossing => {
                 drag.stage = Stage::Away;
-                Crossed::With(drag.id)
+                Crossed::With {
+                    drag: drag.id,
+                    yours: drag.peer.is_some(),
+                }
             }
             Some(drag) if drag.stage == Stage::Aborted => {
                 self.0 = None;
@@ -109,6 +134,11 @@ impl Source {
                 Crossed::WithoutDrag
             }
         }
+    }
+
+    /// The client was told that the pointer brings the drag.
+    pub(crate) fn handed_over(&mut self) {
+        self.0.take_if(|drag| drag.peer.is_some());
     }
 
     /// This was sent to the client.
@@ -159,8 +189,8 @@ mod tests {
 
     fn crossing(now: Instant) -> (Source, u64) {
         let mut source = Source::default();
-        let id = source.pushed(1, now).unwrap();
-        assert_eq!(source.take(id, now), Some(1));
+        let id = source.pushed(1, None, now).unwrap();
+        assert_eq!(source.take(id, None, now), Some(1));
         (source, id)
     }
 
@@ -168,14 +198,20 @@ mod tests {
     fn a_drag_goes_along_and_ends_with_the_release() {
         let now = Instant::now();
         let (mut source, id) = crossing(now);
-        assert_eq!(source.pushed(1, now), None);
-        assert_eq!(source.take(id, now), None, "only once");
-        assert_eq!(source.crossed(1), Crossed::With(id));
+        assert_eq!(source.pushed(1, None, now), None);
+        assert_eq!(source.take(id, None, now), None, "only once");
+        assert_eq!(
+            source.crossed(1),
+            Crossed::With {
+                drag: id,
+                yours: false
+            }
+        );
         assert_eq!(source.let_go(), None);
         source.sent(&left(0));
         assert_eq!(source.released(), None);
         // the next one
-        let next = source.pushed(1, now).unwrap();
+        let next = source.pushed(1, None, now).unwrap();
         assert_ne!(next, id);
     }
 
@@ -183,28 +219,28 @@ mod tests {
     fn the_helper_has_two_seconds() {
         let now = Instant::now();
         let mut source = Source::default();
-        let id = source.pushed(1, now).unwrap();
-        assert_eq!(source.pushed(1, now + 1999 * MS), None);
-        assert_eq!(source.take(id ^ 1, now), None);
-        assert_eq!(source.take(id, now + 2000 * MS), None);
-        let id = source.pushed(1, now).unwrap();
-        let next = source.pushed(2, now + 2000 * MS).unwrap();
-        assert_eq!(source.take(id, now + 2000 * MS), None);
-        assert_eq!(source.take(next, now + 2001 * MS), Some(2));
+        let id = source.pushed(1, None, now).unwrap();
+        assert_eq!(source.pushed(1, None, now + 1999 * MS), None);
+        assert_eq!(source.take(id ^ 1, None, now), None);
+        assert_eq!(source.take(id, None, now + 2000 * MS), None);
+        let id = source.pushed(1, None, now).unwrap();
+        let next = source.pushed(2, None, now + 2000 * MS).unwrap();
+        assert_eq!(source.take(id, None, now + 2000 * MS), None);
+        assert_eq!(source.take(next, None, now + 2001 * MS), Some(2));
     }
 
     #[test]
     fn what_is_left_or_let_go_is_forgotten() {
         let now = Instant::now();
         let mut source = Source::default();
-        let id = source.pushed(1, now).unwrap();
+        let id = source.pushed(1, None, now).unwrap();
         source.leave(id ^ 1);
-        assert_eq!(source.pushed(1, now), None);
+        assert_eq!(source.pushed(1, None, now), None);
         source.leave(id);
-        assert_eq!(source.take(id, now), None);
-        let id = source.pushed(1, now).unwrap();
+        assert_eq!(source.take(id, None, now), None);
+        let id = source.pushed(1, None, now).unwrap();
         assert_eq!(source.let_go(), None);
-        assert_eq!(source.take(id, now), None);
+        assert_eq!(source.take(id, None, now), None);
         // after it was taken over, the helper has to know
         let (mut source, id) = crossing(now);
         source.leave(id);
@@ -243,8 +279,54 @@ mod tests {
         let (mut source, id) = crossing(now);
         assert_eq!(source.reset(Some(2)), None);
         assert_eq!(source.reset(Some(1)), Some(id));
-        let offered = source.pushed(1, now).unwrap();
+        let offered = source.pushed(1, None, now).unwrap();
         assert_eq!(source.reset(None), None);
-        assert_eq!(source.take(offered, now), None);
+        assert_eq!(source.take(offered, None, now), None);
+    }
+
+    #[test]
+    fn a_drag_of_the_peer_is_over_once_it_has_crossed() {
+        let now = Instant::now();
+        let peer = || Some("peer".to_owned());
+        let crossed = || {
+            let mut source = Source::default();
+            let id = source.pushed(1, peer(), now).unwrap();
+            assert_eq!(source.take(id, Some("peer"), now), Some(1));
+            let with = Crossed::With {
+                drag: id,
+                yours: true,
+            };
+            assert_eq!(source.crossed(1), with);
+            (source, id)
+        };
+        let (mut source, _) = crossed();
+        source.handed_over();
+        assert_eq!(source.let_go(), None);
+        assert_eq!(source.released(), None);
+        assert_eq!(source.reset(None), None);
+        assert!(source.pushed(1, peer(), now).is_some());
+        // the client could not be told
+        let (mut source, id) = crossed();
+        assert_eq!(source.released(), Some(id));
+        // that of the user goes on
+        let (mut source, id) = crossing(now);
+        source.crossed(1);
+        source.handed_over();
+        assert_eq!(source.released(), Some(id));
+    }
+
+    #[test]
+    fn a_drag_of_the_peer_needs_its_hand_until_it_crosses() {
+        let now = Instant::now();
+        for holder in [None, Some("other")] {
+            let mut source = Source::default();
+            let id = source.pushed(1, Some("peer".to_owned()), now).unwrap();
+            assert_eq!(source.take(id, holder, now), None);
+            assert!(source.pushed(1, None, now).is_some(), "it is forgotten");
+        }
+        let mut source = Source::default();
+        let id = source.pushed(1, Some("peer".to_owned()), now).unwrap();
+        source.take(id, Some("peer"), now);
+        assert_eq!(source.let_go(), Some(id));
     }
 }
