@@ -16,8 +16,10 @@ pub const BTN_FORWARD: u32 = 0x114;
 
 /// Marks the input that Perry's file helper injects (ADR 0008), so that the capture passes it on
 /// to the system and does not take it for the user's. On macOS the helper sets it as
-/// `kCGEventSourceUserData` of the event, on Windows as `dwExtraInfo`.
-pub const FILE_HELPER_MARK: i64 = 0x5065_7272_7946;
+/// `kCGEventSourceUserData` of the event, on Windows as `dwExtraInfo`. Of that, the hooks of
+/// Windows only get 32 bits.
+pub const FILE_HELPER_MARK: i64 = 0x5065_7272;
+const _: () = assert!(0 < FILE_HELPER_MARK && FILE_HELPER_MARK <= i32::MAX as i64);
 
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub enum PointerEvent {

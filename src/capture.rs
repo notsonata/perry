@@ -427,6 +427,7 @@ impl CaptureTask {
     async fn take_drag(&mut self, capture: &mut InputCapture, drag: u64) {
         let holder = self.conn.files().holder();
         let Some(handle) = self.source.take(drag, holder.as_deref(), Instant::now()) else {
+            log::info!("dragged files were taken over, but nothing is held for them any more");
             return self.drag_cancelled(Some(drag));
         };
         if self.session.active.is_some() || self.conn.takes_files(handle).await.is_none() {

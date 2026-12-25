@@ -108,9 +108,4 @@ mod tests {
         // no display at all
         scaled(5, 0, 0);
     }
-
-    #[test]
-    fn the_mark_fits() {
-        assert_eq!(FILE_HELPER_MARK as usize as i64, FILE_HELPER_MARK);
-    }
 }
