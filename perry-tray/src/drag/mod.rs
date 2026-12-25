@@ -4,28 +4,28 @@
 //! - [`flow`] decides what happens to a drag, on both sides.
 //! - [`engine`] carries it out: it connects the flow with the service ([`service`]), the
 //!   other devices ([`link`]), the system ([`system`]) and the app (stdin and stdout).
-//! - [`catch`] decides how a drag is taken over, for the system's part.
+//! - [`catch`] decides how a drag is taken over, for the system's part, and [`contents`] reads
+//!   files for a system that asks for them.
 //!
 //! The main thread runs the system's event loop, as windows and drags need it, and a tokio
 //! runtime the rest.
 //!
 //! Names and paths of files are never logged.
 
-// until there is a part for Windows
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod catch;
+// only Windows reads the contents by itself
+#[cfg_attr(not(windows), allow(dead_code))]
+mod contents;
 mod engine;
 mod flow;
 mod link;
 #[cfg(target_os = "macos")]
 mod macos;
 mod service;
-// until there is a part for Windows
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod system;
 mod transfers;
-#[cfg(not(target_os = "macos"))]
-mod unavailable;
+#[cfg(windows)]
+mod windows;
 
 #[cfg(test)]
 mod tests;
@@ -43,9 +43,9 @@ use perry_tray::control::{FromFiles, ToFiles};
 use tokio::sync::mpsc::UnboundedSender;
 
 #[cfg(target_os = "macos")]
-use macos::Mac as ThisSystem;
-#[cfg(not(target_os = "macos"))]
-use unavailable::Unavailable as ThisSystem;
+use self::macos::Mac as ThisSystem;
+#[cfg(windows)]
+use self::windows::Windows as ThisSystem;
 
 use crate::child;
 use engine::{Engine, Options};
@@ -76,8 +76,8 @@ impl Events {
     fn system(&self, event: system::Event) {
         // one that is not answered, as nobody is left, would have the target wait
         if let Err(e) = self.0.send(Event::System(event)) {
-            if let Event::System(system::Event::Save(save)) = e.0 {
-                (save.done)(Err(system::Unsaved::Cancelled));
+            if let Event::System(event) = e.0 {
+                event.refuse();
             }
         }
     }
@@ -185,6 +185,7 @@ fn leave() -> ! {
     unsafe {
         libc::_exit(0)
     }
-    #[cfg(not(unix))]
-    process::exit(0)
+    // It would also wait for what other programs still ask of the windows.
+    #[cfg(windows)]
+    self::windows::end(0)
 }

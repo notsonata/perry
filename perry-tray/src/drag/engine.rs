@@ -10,7 +10,9 @@ use std::{
 };
 
 use device_names::Names;
-use file_transfer::{End, Error, IncomingOffer, OfferOptions, OutgoingOffer, RateLimit};
+use file_transfer::{
+    End, EntryReader, Error, IncomingOffer, OfferOptions, OutgoingOffer, RateLimit,
+};
 use lan_mouse_ipc::{FilesPeer, FrontendEvent, FrontendRequest};
 use peer_link::{Fingerprint, Identity};
 use perry_tray::{
@@ -19,16 +21,18 @@ use perry_tray::{
     paths,
 };
 use tokio::{
+    runtime::Handle,
     sync::mpsc::UnboundedReceiver,
     time::{sleep, sleep_until, timeout},
 };
 
 use super::{
     Event as Any, Events,
+    contents::{Listing, MAX_LISTED},
     flow::{Drag, Flow, Input, Output},
     link::{self, Links},
     service::{self, Requests},
-    system::{self, Command, Item, Save, Shown, System, Unsaved},
+    system::{self, Command, Contents, Item, List, Open, Save, Shown, System, Unsaved},
     transfers::{self, Transfers},
 };
 use crate::ipc;
@@ -88,10 +92,43 @@ pub enum Event {
         drag: Drag,
         result: Result<u32, Unsaved>,
     },
+    /// everything that is offered is known, and described to the system
+    Listed {
+        drag: Drag,
+        about: About,
+    },
+    /// it cannot be described
+    Unlisted {
+        drag: Drag,
+        why: Unsaved,
+    },
+    /// a file was read by the target
+    Read {
+        drag: Drag,
+        entry: u32,
+        read: Read,
+    },
     /// the connection could not be set up; try again
     Retry,
     /// the waiting for contents may be over
     Look,
+}
+
+/// what was described to a target that reads the files itself
+#[derive(Clone, Copy, Debug)]
+pub struct About {
+    files: usize,
+    bytes: u64,
+    /// files that could not be described
+    left_out: u32,
+}
+
+/// how the reading of a file ended
+pub enum Read {
+    Whole,
+    /// the target did not want the rest
+    Partly,
+    Failed(Unsaved),
 }
 
 struct Outgoing {
@@ -122,6 +159,8 @@ struct Incoming {
 /// what became of the items of an offer that was dropped here
 #[derive(Default)]
 struct Saves {
+    /// something was asked for
+    begun: bool,
     running: u32,
     saved: u32,
     /// files that could not be read there
@@ -133,6 +172,18 @@ struct Saves {
     gone: bool,
     /// since when nothing is being saved, after the drop
     idle: Option<Instant>,
+    /// The target reads the files itself, and says when it is done.
+    reads: Option<Reads>,
+}
+
+#[derive(Default)]
+struct Reads {
+    about: Option<About>,
+    whole: HashSet<u32>,
+    /// not read to the end
+    partly: HashSet<u32>,
+    /// what the target says about it
+    finished: Option<Result<(), Unsaved>>,
 }
 
 type AllShown = Arc<Mutex<HashMap<u32, Box<dyn Shown>>>>;
@@ -578,44 +629,54 @@ impl Engine {
                 // it would have been refused if that did not count
                 if let Some(incoming) = self.incoming.get_mut(&drag).filter(|_| dropped) {
                     incoming.saves.rest();
-                    self.look_after(ASK);
+                    if incoming.saves.reads.is_none() {
+                        self.look_after(ASK);
+                    }
                 }
             }
             system::Event::Save(save) => self.save(save),
+            system::Event::List(list) => self.list(list),
+            system::Event::Open(open) => self.open(open),
+            system::Event::Finished { drag, result } => self.finished(drag, result),
         }
     }
 
-    fn save(&mut self, save: Save) {
-        let drag = save.drag;
+    /// Something is asked for: whether that is allowed. The first time, it is shown as being
+    /// copied from now on. Also returns the name of the other device.
+    fn begin(&mut self, drag: Drag) -> Option<(&mut Incoming, String)> {
         // the first one may come before the drag is said to have ended
         let allowed = self.flow.may_save(drag)
             || self.incoming.get(&drag).is_some_and(|incoming| {
                 incoming.saves.idle.is_some() || incoming.saves.has_begun()
             });
-        let Some(incoming) = self.incoming.get_mut(&drag).filter(|_| allowed) else {
-            return (save.done)(Err(Unsaved::Cancelled));
-        };
+        let incoming = self.incoming.get_mut(&drag).filter(|_| allowed)?;
         let name = self.names.of(&incoming.device);
-        if !incoming.saves.has_begun() {
+        if !std::mem::replace(&mut incoming.saves.begun, true) {
             // the other device shows it from now on as well
             incoming.offer.dropped();
-            let items = incoming.offer.entries(0..incoming.offer.summary().items);
-            let folders = items.iter().filter(|item| item.folder).count() as u32;
-            let files = items.len() as u32 - folders;
+            let (files, folders) = incoming.chosen();
             log::info!(
                 "copying {} item(s) from {}",
-                items.len(),
+                files + folders,
                 device_names::short(&incoming.device)
             );
             self.transfers
                 .start(drag, name.clone(), true, (files, folders));
         }
+        Some((incoming, name))
+    }
+
+    fn save(&mut self, save: Save) {
+        let (drag, system) = (save.drag, self.system.clone());
+        let Some((incoming, name)) = self.begin(drag) else {
+            return (save.done)(Err(Unsaved::Cancelled));
+        };
         incoming.saves.running += 1;
         incoming.saves.idle = None;
         let saving = save_item(
             incoming.offer.clone(),
             (save.item, save.path),
-            self.system.clone(),
+            system,
             incoming.shown.clone(),
         );
         let events = self.events.clone();
@@ -625,6 +686,154 @@ impl Engine {
             events.transfer(Event::Saved { drag, result });
         });
         self.tell();
+    }
+
+    /// describe everything that is in the items, once it is known
+    fn list(&mut self, list: List) {
+        let List { drag, done } = list;
+        let Some(incoming) = self.incoming.get_mut(&drag) else {
+            return done(Err(Unsaved::Cancelled));
+        };
+        incoming.saves.reads.get_or_insert_default();
+        let name = self.names.of(&incoming.device);
+        let (offer, events) = (incoming.offer.clone(), self.events.clone());
+        tokio::spawn(async move {
+            let summary = match offer.complete().await {
+                Ok(summary) => summary,
+                // the end of the offer is dealt with by itself
+                Err(e) => return done(Err(transfers::failed(&e, &name))),
+            };
+            if summary.files + summary.folders > MAX_LISTED as u64 {
+                let why = transfers::ended(&End::TooMany, &name);
+                events.transfer(Event::Unlisted {
+                    drag,
+                    why: why.clone(),
+                });
+                return done(Err(why));
+            }
+            let listing = Listing::new(&offer.entries(0..u32::MAX));
+            let about = About {
+                files: listing.files(),
+                bytes: listing.bytes(),
+                left_out: listing.too_long,
+            };
+            // before anything can be read
+            events.transfer(Event::Listed { drag, about });
+            done(Ok(listing));
+        });
+    }
+
+    /// the target wants to read a file
+    fn open(&mut self, open: Open) {
+        let Open { drag, entry, done } = open;
+        let Some((incoming, name)) = self.begin(drag) else {
+            return done(Err(Unsaved::Cancelled));
+        };
+        incoming.saves.running += 1;
+        incoming.saves.idle = None;
+        let (offer, events) = (incoming.offer.clone(), self.events.clone());
+        tokio::spawn(async move {
+            // reports it, whatever becomes of it
+            let mut report = Report {
+                drag,
+                entry,
+                events: Some(events),
+            };
+            match offer.open(entry).await {
+                Ok(reader) => done(Ok(contents(reader, report, Handle::current(), name))),
+                Err(e) => {
+                    let why = transfers::failed(&e, &name);
+                    report.send(Read::Failed(why.clone()));
+                    done(Err(why));
+                }
+            }
+        });
+        self.tell();
+    }
+
+    fn read(&mut self, drag: Drag, entry: u32, read: Read) {
+        let Some(incoming) = self.incoming.get_mut(&drag) else {
+            return;
+        };
+        let saves = &mut incoming.saves;
+        saves.running = saves.running.saturating_sub(1);
+        let reads = saves.reads.get_or_insert_default();
+        match read {
+            Read::Whole => {
+                reads.partly.remove(&entry);
+                reads.whole.insert(entry);
+            }
+            Read::Partly if reads.whole.contains(&entry) => {}
+            Read::Partly => {
+                reads.partly.insert(entry);
+            }
+            Read::Failed(why) => {
+                saves.why.get_or_insert(why);
+            }
+        }
+        // The target may say that it is done before it lets go of the last file, and need not
+        // say it at all if there is nothing more to read.
+        if saves.running == 0 && (reads.finished.is_some() || reads.is_whole() || saves.gone) {
+            self.finish_reads(drag);
+        }
+    }
+
+    /// The target is done, or nothing is left of the drop.
+    fn finished(&mut self, drag: Drag, result: Result<(), Unsaved>) {
+        let Some(incoming) = self.incoming.get_mut(&drag) else {
+            return;
+        };
+        let saves = &mut incoming.saves;
+        let Some(reads) = &mut saves.reads else {
+            return;
+        };
+        let was_read = saves.begun;
+        // nothing has to be read of empty files and folders
+        let empty = reads.about.is_some_and(|about| about.bytes == 0);
+        let running = saves.running;
+        reads.finished.get_or_insert(result.clone());
+        if was_read || (empty && result.is_ok() && self.begin(drag).is_some()) {
+            if running == 0 {
+                self.finish_reads(drag);
+            }
+        } else if let Some(incoming) = self.incoming.remove(&drag) {
+            log::info!("the files were dropped, but not asked for");
+            incoming.offer.refuse();
+        }
+    }
+
+    /// Decides what became of all files together.
+    fn finish_reads(&mut self, drag: Drag) {
+        let Some(incoming) = self.incoming.get_mut(&drag) else {
+            return;
+        };
+        let saves = &mut incoming.saves;
+        if let Some(reads) = &saves.reads {
+            saves.missing = reads.about.map_or(0, |about| about.left_out);
+            if saves.why.is_none() && !reads.is_whole() {
+                let said = reads.finished.clone().and_then(Result::err);
+                // without a word, but not everything was wanted
+                let left = (!reads.partly.is_empty()).then_some(Unsaved::Cancelled);
+                saves.why = said.or(left);
+            }
+        }
+        self.finish(drag);
+    }
+
+    /// The files cannot be described to the target.
+    fn unlisted(&mut self, drag: Drag, why: Unsaved) {
+        let Some(incoming) = self.incoming.remove(&drag) else {
+            return;
+        };
+        log::warn!("the files cannot be described");
+        if !incoming.saves.has_begun() {
+            let name = self.names.of(&incoming.device);
+            self.transfers.start(drag, name, true, incoming.chosen());
+        }
+        incoming.offer.fail();
+        self.transfers.unsaved(drag, why);
+        self.tell();
+        self.flow(Input::OfferGone { drag });
     }
 
     fn saved(&mut self, drag: Drag, result: Result<u32, Unsaved>) {
@@ -693,6 +902,10 @@ impl Engine {
     fn look(&mut self) {
         let waited = |(drag, incoming): (&Drag, &Incoming)| {
             let saves = &incoming.saves;
+            // a target that reads says when it is done
+            if saves.reads.is_some() {
+                return None;
+            }
             let limit = if saves.has_begun() { REST } else { ASK };
             saves.idle.filter(|idle| idle.elapsed() >= limit)?;
             Some((*drag, saves.has_begun()))
@@ -786,8 +999,9 @@ impl Engine {
                     return;
                 };
                 incoming.saves.gone = true;
-                // what is being saved fails by itself, and says why
-                if incoming.saves.running > 0 {
+                // What is being saved fails by itself, and says why. A target that reads only
+                // notices it when it goes on.
+                if incoming.saves.running > 0 && incoming.saves.reads.is_none() {
                     return;
                 }
                 if incoming.saves.has_begun() {
@@ -800,6 +1014,14 @@ impl Engine {
                 self.flow(Input::OfferGone { drag });
             }
             Event::Saved { drag, result } => self.saved(drag, result),
+            Event::Listed { drag, about } => {
+                let incoming = self.incoming.get_mut(&drag);
+                if let Some(reads) = incoming.and_then(|i| i.saves.reads.as_mut()) {
+                    reads.about = Some(about);
+                }
+            }
+            Event::Unlisted { drag, why } => self.unlisted(drag, why),
+            Event::Read { drag, entry, read } => self.read(drag, entry, read),
             Event::Retry => self.connect(),
             Event::Look => self.look(),
         }
@@ -833,7 +1055,7 @@ impl Engine {
 
 impl Saves {
     fn has_begun(&self) -> bool {
-        self.running > 0 || self.saved > 0 || self.failed > 0
+        self.begun
     }
 
     /// wait for the next one from now on, unless something is being saved
@@ -842,6 +1064,71 @@ impl Saves {
             self.idle = Some(Instant::now());
         }
     }
+}
+
+impl Reads {
+    /// every file was read to its end
+    fn is_whole(&self) -> bool {
+        self.about
+            .is_some_and(|about| self.whole.len() >= about.files)
+    }
+}
+
+impl Incoming {
+    /// how many files and folders were chosen
+    fn chosen(&self) -> (u32, u32) {
+        let items = self.offer.entries(0..self.offer.summary().items);
+        let folders = items.iter().filter(|item| item.folder).count() as u32;
+        (items.len() as u32 - folders, folders)
+    }
+}
+
+/// Tells how the reading of a file has ended, once, and at the latest when it is dropped.
+struct Report {
+    drag: Drag,
+    entry: u32,
+    events: Option<Events>,
+}
+
+impl Report {
+    fn send(&mut self, read: Read) {
+        if let Some(events) = self.events.take() {
+            let (drag, entry) = (self.drag, self.entry);
+            events.transfer(Event::Read { drag, entry, read });
+        }
+    }
+}
+
+impl Drop for Report {
+    fn drop(&mut self) {
+        self.send(Read::Partly);
+    }
+}
+
+/// For the target, which reads on a thread that may wait.
+fn contents(
+    mut reader: EntryReader,
+    mut report: Report,
+    runtime: Handle,
+    device: String,
+) -> Contents {
+    // an empty file is complete once it is open
+    if reader.remaining() == 0 {
+        report.send(Read::Whole);
+    }
+    Box::new(move |buffer| match runtime.block_on(reader.read(buffer)) {
+        Ok(count) => {
+            if reader.remaining() == 0 {
+                report.send(Read::Whole);
+            }
+            Ok(count)
+        }
+        Err(e) => {
+            let why = transfers::failed(&e, &device);
+            report.send(Read::Failed(why.clone()));
+            Err(why)
+        }
+    })
 }
 
 /// Returns how many files are missing.

@@ -132,7 +132,7 @@ pub struct UacHelper {
 }
 
 /// whether files can be dragged to and from this system
-pub const FILES_AVAILABLE: bool = cfg!(target_os = "macos");
+pub const FILES_AVAILABLE: bool = cfg!(any(target_os = "macos", windows));
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ToFiles {

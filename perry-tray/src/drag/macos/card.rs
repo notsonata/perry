@@ -24,7 +24,7 @@ use objc2_foundation::{NSArray, NSDictionary, NSPoint, NSPointInRect, NSRect, NS
 use super::{Main, input, on_main, on_main_after, panel, promise, with_main};
 use crate::drag::{
     flow::Drag,
-    system::{Event, Item},
+    system::{Event, Item, lines},
 };
 
 const SIZE: NSSize = NSSize::new(230., 44.);
@@ -326,15 +326,6 @@ fn image(title: &str, items: &[Item]) -> Retained<NSImage> {
         Bool::YES
     });
     NSImage::imageWithSize_flipped_drawingHandler(SIZE, false, &draw)
-}
-
-/// The name, and how many others there are, or the title as long as nothing is known.
-fn lines(title: &str, items: &[Item]) -> (String, Option<String>) {
-    match items {
-        [] => (title.to_owned(), None),
-        [item] => (item.name.clone(), None),
-        [item, others @ ..] => (item.name.clone(), Some(format!("+{} more", others.len()))),
-    }
 }
 
 /// Icon by type, name, and "+2 more".

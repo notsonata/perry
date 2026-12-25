@@ -28,10 +28,11 @@ use tokio::{
 
 use super::{
     Event, Events,
+    contents::Listing,
     engine::{Engine, Options},
     flow::Drag,
     service,
-    system::{self, Command, Item, Save, Shown, System, Unsaved},
+    system::{self, Command, Contents, Item, List, Open, Save, Shown, System, Unsaved},
 };
 
 const DRAG: Drag = u64::MAX - 7;
@@ -265,6 +266,36 @@ impl Device {
         tell
     }
 
+    /// The system wants to know what is in the items, as Windows does.
+    async fn list(&self) -> Result<Listing, Unsaved> {
+        let (told, tell) = oneshot::channel();
+        self.system(system::Event::List(List {
+            drag: DRAG,
+            done: Box::new(move |listing| {
+                let _ = told.send(listing);
+            }),
+        }));
+        soon(tell).await.unwrap()
+    }
+
+    /// The target wants to read a file by itself.
+    async fn open(&self, entry: u32) -> Result<Contents, Unsaved> {
+        let (told, tell) = oneshot::channel();
+        self.system(system::Event::Open(Open {
+            drag: DRAG,
+            entry,
+            done: Box::new(move |contents| {
+                let _ = told.send(contents);
+            }),
+        }));
+        soon(tell).await.unwrap()
+    }
+
+    /// The target is done with the drop.
+    fn finished(&self, result: Result<(), Unsaved>) {
+        self.system(system::Event::Finished { drag: DRAG, result });
+    }
+
     async fn ended(&mut self, dropped: bool) {
         self.system(system::Event::Ended {
             drag: DRAG,
@@ -298,6 +329,21 @@ async fn pair() -> (Device, Device) {
     a.service(FrontendEvent::FilesPeers(vec![b.peer(0)]));
     b.service(FrontendEvent::FilesPeers(vec![a.peer(a.port)]));
     (a, b)
+}
+
+/// Read a file to its end, or until that fails.
+async fn read(mut contents: Contents) -> (Vec<u8>, Result<(), Unsaved>) {
+    let read = tokio::task::spawn_blocking(move || {
+        let (mut all, mut buffer) = (Vec::new(), vec![0; 100_000]);
+        loop {
+            match contents(&mut buffer) {
+                Ok(0) => return (all, Ok(())),
+                Ok(count) => all.extend(&buffer[..count]),
+                Err(why) => return (all, Err(why)),
+            }
+        }
+    });
+    soon(read).await.unwrap()
 }
 
 fn is_copied(transfer: &Transfer) -> bool {
@@ -556,4 +602,183 @@ async fn another_certificate_than_the_service_has_is_not_used() {
         soon(device.app.recv()).await,
         Some(FromFiles::Problem(None))
     );
+}
+
+// --- a target that reads the files itself, as on Windows ---
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_target_reads_everything_in_the_items() {
+    let (mut source, mut target) = pair().await;
+    let folder = source.path("folder");
+    fs::create_dir_all(folder.join("deep/empty")).unwrap();
+    fs::write(folder.join("deep/file"), vec![b'x'; 300_000]).unwrap();
+    fs::write(folder.join("nothing"), "").unwrap();
+    let file = source.path("notes.txt");
+    fs::write(&file, "some notes").unwrap();
+    source.take(&target, vec![folder, file]).await;
+    target.arrive(&source).await;
+
+    let listing = target.list().await.unwrap();
+    let mut listed: Vec<_> = listing
+        .entries
+        .iter()
+        .map(|e| (e.path.as_str(), e.size))
+        .collect();
+    listed.sort();
+    assert_eq!(
+        listed,
+        [
+            ("folder", None),
+            ("folder\\deep", None),
+            ("folder\\deep\\empty", None),
+            ("folder\\deep\\file", Some(300_000)),
+            ("folder\\nothing", Some(0)),
+            ("notes.txt", Some(10)),
+        ]
+    );
+    target.ended(true).await;
+    let files = listing.entries.iter().filter(|e| e.size.is_some());
+    for file in files {
+        let contents = target.open(file.entry).await.unwrap();
+        let (bytes, result) = read(contents).await;
+        assert_eq!((bytes.len() as u64, result), (file.size.unwrap(), Ok(())));
+        if file.path == "notes.txt" {
+            assert_eq!(bytes, b"some notes");
+        }
+    }
+    target.finished(Ok(()));
+    for device in [&mut source, &mut target] {
+        let copied = device.over().await;
+        assert!(is_copied(&copied), "{copied:?}");
+        assert_eq!(copied.what(), "2 items");
+    }
+    // nothing more is given after that
+    assert!(target.open(listing.entries[0].entry).await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn empty_folders_and_files_are_copied_without_reading() {
+    let (mut source, mut target) = pair().await;
+    let folder = source.path("folder");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("nothing"), "").unwrap();
+    source.take(&target, vec![folder]).await;
+    target.arrive(&source).await;
+    assert_eq!(target.list().await.unwrap().entries.len(), 2);
+    target.ended(true).await;
+    target.finished(Ok(()));
+    for device in [&mut source, &mut target] {
+        let copied = device.over().await;
+        assert!(is_copied(&copied), "{copied:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reading_is_cancelled_from_either_side() {
+    #[derive(Debug, PartialEq)]
+    enum By {
+        Source,
+        Target,
+        /// in the window of the program that reads
+        Program,
+    }
+    for by in [By::Source, By::Target, By::Program] {
+        let (mut source, mut target) = pair().await;
+        let file = source.large("file", SLOW);
+        source.take(&target, vec![file]).await;
+        target.arrive(&source).await;
+        let entry = target.list().await.unwrap().entries[0].entry;
+        target.ended(true).await;
+        let mut contents = target.open(entry).await.unwrap();
+        let begun = tokio::task::spawn_blocking(move || {
+            let count = contents(&mut [0; 1000]);
+            (contents, count)
+        });
+        let (contents, count) = soon(begun).await.unwrap();
+        assert!(count.unwrap() > 0);
+        source.transfer(|t| t.is_running()).await;
+
+        if by == By::Program {
+            drop(contents);
+            target.finished(Err(Unsaved::Cancelled));
+        } else {
+            let side = if by == By::Source { &source } else { &target };
+            let cancel = Event::App(ToFiles::Cancel(DRAG));
+            assert!(side.events.0.send(cancel).is_ok());
+            // an error, and not an end that looks like that of the file
+            let (_, result) = read(contents).await;
+            assert_eq!(result, Err(Unsaved::Cancelled), "{by:?}");
+            target.finished(Err(Unsaved::Cancelled));
+        }
+        for device in [&mut source, &mut target] {
+            let state = device.over().await.state;
+            let cancelled = matches!(state, TransferState::Cancelled { .. });
+            assert!(cancelled, "{by:?}: {} {state:?}", device.name);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_connection_is_an_error_for_the_target() {
+    for source_ends in [true, false] {
+        let (mut source, mut target) = pair().await;
+        let file = source.large("file", SLOW);
+        source.take(&target, vec![file]).await;
+        target.arrive(&source).await;
+        let entry = target.list().await.unwrap().entries[0].entry;
+        target.ended(true).await;
+        let contents = target.open(entry).await.unwrap();
+        let reading = tokio::spawn(read(contents));
+        source.transfer(|t| t.is_running()).await;
+        match source_ends {
+            true => assert!(source.events.0.send(Event::AppGone).is_ok()),
+            false => target.allow(&[]),
+        }
+        let (bytes, result) = soon(reading).await.unwrap();
+        assert!((bytes.len() as u64) < SLOW);
+        assert!(result.is_err());
+        let state = target.over().await.state;
+        assert!(!matches!(state, TransferState::Copied { .. }), "{state:?}");
+        assert!(target.open(entry).await.is_err());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_target_that_asks_for_nothing_copies_nothing() {
+    let (mut source, mut target) = pair().await;
+    let file = source.large("file", 1000);
+    source.take(&target, vec![file]).await;
+    target.arrive(&source).await;
+    let entry = target.list().await.unwrap().entries[0].entry;
+    target.ended(true).await;
+    target.finished(Err(Unsaved::Cancelled));
+    assert_eq!(target.open(entry).await.err(), Some(Unsaved::Cancelled));
+    sleep(Duration::from_millis(200)).await;
+    for device in [&mut source, &mut target] {
+        while let Ok(message) = device.app.try_recv() {
+            assert!(!matches!(message, FromFiles::Transfers(_)), "{message:?}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_target_that_does_not_read_all_is_not_taken_for_a_copy() {
+    let (mut source, mut target) = pair().await;
+    let files = [source.large("a", 1000), source.large("b", 1000)];
+    source.take(&target, files.to_vec()).await;
+    target.arrive(&source).await;
+    let entry = target.list().await.unwrap().entries[0].entry;
+    target.ended(true).await;
+    let (_, result) = read(target.open(entry).await.unwrap()).await;
+    assert_eq!(result, Ok(()));
+    let failed = Unsaved::Failed("there is no space".into());
+    target.finished(Err(failed));
+    let state = target.over().await.state;
+    let expected = "there is no space";
+    assert!(
+        matches!(&state, TransferState::Failed { reason, .. } if reason == expected),
+        "{state:?}"
+    );
+    let state = source.over().await.state;
+    assert!(!matches!(state, TransferState::Copied { .. }), "{state:?}");
 }

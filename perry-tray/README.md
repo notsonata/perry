@@ -195,9 +195,10 @@ own that the app runs while "Drag files between devices" is on, and starts again
 The switch is on the General page, off by default, and neither synced nor offered to other
 programs. The helper talks to the app over stdin and stdout, as the window does, to the service
 over `lan-mouse-ipc`, and to the helpers of the other devices over `peer-link`. Its log goes to
-stderr, which is the app's log, without names or paths of files. It works on macOS only so far;
-on Windows the switch is hidden (`FILES_AVAILABLE`). The code is in `src/drag/`, and the app's
-side of it in `src/files_host.rs`:
+stderr, which is the app's log, without names or paths of files. It has a part for macOS and one
+for Windows; on other systems the switch is hidden (`FILES_AVAILABLE`). The Windows part has not
+been tried on real hardware yet. The code is in `src/drag/`, and the app's side of it in
+`src/files_host.rs`:
 
 | File | |
 |---|---|
@@ -206,10 +207,23 @@ side of it in `src/files_host.rs`:
 | `engine.rs` | carries it out, and copies the files |
 | `link.rs`, `service.rs` | connections to the other helpers and to the service |
 | `transfers.rs` | the list of what is and was copied, for the window |
-| `system.rs` | what is needed from the system; `macos/` has it, `unavailable.rs` stands in on Windows |
+| `contents.rs` | what is in the items and reading it, for a system that asks for that itself (pure) |
+| `system.rs` | what is needed from the system; `macos/` and `windows/` have it |
 | `tests.rs` | two helpers that copy files over 127.0.0.1, with a made-up system |
 
-No test shows a window or injects input. To look at the card as a picture:
+After the drop, the contents go one of two ways. On macOS the target names a place for each item,
+and the engine writes it there. On Windows the target gets the names and sizes of everything in
+the items, reads the files as streams and writes them itself. It gets an error if a copy is
+cancelled or the connection is lost, never a file that is too short. Files whose path within the
+drag is longer than 259 characters cannot be described there; they count as missing.
+
+On Windows, only files that exist are taken over, not those that a program only promises, such as
+an attachment. Drags of programs that run as administrator, and drags over their windows, are left
+alone. If a window of the helper cannot be hidden, the helper ends, and the app starts a new one.
+
+No test shows a window or injects input. Those in `src/drag/windows/` ask for the data of a drag
+directly, without a drag, and only run on Windows. To look at the card as a picture (on Windows,
+set the variable with `$env:PERRY_SHOTS="<dir>"` first):
 
 ```sh
 PERRY_SHOTS=<dir> cargo test -p perry-tray card_shots -- --ignored
@@ -218,11 +232,12 @@ PERRY_SHOTS=<dir> cargo test -p perry-tray card_shots -- --ignored
 To try by hand, with the switch on for both devices:
 
 - Drag one file, several, and a folder to the other device, and drop them in Finder: they appear
-  at once, show a progress and are complete afterwards. The same in the other direction.
+  at once, show a progress and are complete afterwards. The same in the other direction, where
+  Explorer shows its own progress, and on the desktop.
 - Hold a window, selected text and a picture from a browser at the edge: nothing happens.
 - Let go at the edge while it is being taken over: nothing is moved or copied.
 - Escape on either keyboard while dragging: the card is gone, nothing is copied, no button is held.
-- Cancel a large file in Finder, and in the window of either device: nothing is left of it.
+- Cancel a large file in Finder or Explorer, and in the window of either device: nothing is left of it.
 - Turn the switch off, and quit Perry, while something is copied and while something is dragged.
 
 ## Code
