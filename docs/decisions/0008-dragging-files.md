@@ -36,7 +36,7 @@ user lets go                               ----> service: injects the release
 - **Not files** (text, a window, a selection): the helper answers `LeaveDrag`, or nothing within 600 ms. Nothing happens and the pointer stays, as today.
 - **Limits:** without `DragReady` within 500 ms, or `DragRuns` within 500 ms after the press, the service gives the drag up: what it kept back is dropped, and a button it has pressed is released only after the helper has cancelled.
 - **Cancelling:** Escape on either keyboard, the end of the visit, a lost connection, or the helper. The service sends `DragCancelled`, waits for `DragEnded` (at most 200 ms) and only then releases the button, so that nothing is dropped by accident. The one exception: if the emulation itself fails during a drag, it releases everything at once, and the files are dropped where the pointer is. On Windows the source cancels through `QueryContinueDrag`, as injected Escape does not.
-- **On the source** `DragCancelled` answers a `TakeDrag` that cannot be followed: later than 2 s, or the user has let go meanwhile. It also comes if the pointer is back before the release. The helper then withdraws its offer; no `DragEnded` is needed.
+- **On the source** `DragCancelled` answers a `TakeDrag` that cannot be followed: later than 12 s (the helper normally needs a few hundredths, but see [below](#files-that-are-not-on-the-disk-yet-2026-12-25)), or the user has let go meanwhile. It also comes if the pointer is back before the release. The helper then withdraws its offer; no `DragEnded` is needed.
 - **The end of the helper's connection** to the service counts as `FilesReady(None)`.
 - **The left button alone** starts a drag, held on either machine, see below.
 - **Back over the edge** with the drag: not in the first version, the pointer stays on the target while the button is held.
@@ -112,15 +112,33 @@ Between the helpers: `file-transfer` over `peer-link`. The connection is made wh
 | Drag | `NSDraggingSession` with one `NSFilePromiseProvider` for each item | `DoDragDrop` on an own STA thread, `CFSTR_FILEDESCRIPTORW` and `CFSTR_FILECONTENTS` as `IStream`, `IDataObjectAsyncCapability` |
 | Card | icon by type, name, "+2 more" | the same, through `IDragSourceHelper` |
 | After the drop | placeholders at once, `NSProgress` published on them | Explorer's own progress; files appear one after the other |
-| Programs that want finished files | copies, see below | not served yet; many take the streams |
+| Programs that want finished files | copies, see below | `CF_HDROP` with copies, see below |
 
-### Apps that only take files on the disk (macOS, 2026-12-25)
+### Apps that only take files on the disk (2026-12-25)
 
 Tried by the user: Finder took the files, other apps did not. Most apps ignore promises and ask for `public.file-url`, usually while the drag is still over them.
 
+On macOS:
+
 - Each promise also has a provider for `public.file-url`. macOS asks it when an app does, and makes that app wait. So **the copy starts before the drop, but only if an app asks**; Finder keeps getting promises. `NSFilePromiseProvider` has `setDataProvider:forTypes:` like `NSPasteboardItem`, though it is not documented; a type added in the documented way (`writableTypes`, `.promised`) is never asked for. Without that method everything is as before.
-- All items are copied into `~/Library/Application Support/Perry/Dropped files/<number>/`. The drag stands still meanwhile, so for at most 100 MB and 10 s for all items together. More than that is only for promises.
+- All items are copied into `~/Library/Application Support/Perry/Dropped files/<number>/`. The drag stands still meanwhile, so for at most 300 MB and 10 s for all items together. More than that is only for promises.
 - What is answered once stays for that drag, also "nothing". Before the drag runs nothing is given, as the service waits for that.
 - Not dropped: the copies are removed, and the other device shows the transfer as cancelled. Dropped: they stay for 30 days, because many apps only remember where a file is, and longer if something in them was changed.
 - If the target then redeems the promise after all, it gets a copy of the copy, as contents are sent only once.
 - ADR 0007 had planned Downloads for this. That would need a permission in the middle of a drag, and would fill the folder with everything that is only passed on to an app.
+
+On Windows, the same copies are offered as `CF_HDROP`, up to 300 MB in total, with two differences:
+
+- **The drag does not stand still.** Many programs ask as soon as the drag comes over them, also those it only passes. The copying begins then, and the program waits at most 400 ms; if it is not done, it is told where the files will be (there are placeholders). When the button is released, the source (`QueryContinueDrag`) waits up to 10 s until everything is there, and only then the program gets the drop. If the copies fail, the drag is cancelled.
+- **Explorer never sees `CF_HDROP`** (known by the process of the window under the pointer): it would wait for the copies and copy them once more, while it can save the streams itself and show progress. Any other program that reads the streams although there are copies gets them from the copies.
+
+Not possible: programs that run as administrator (Windows keeps input and drags of others away from them), and programs that take no files at all.
+
+## Files that are not on the disk yet (2026-12-25)
+
+What other apps drag is often no file: a picture in a browser, an attachment, a mail, something in a zip folder. The other device needs names and sizes at once, so such files are first written to a folder of their own in `Dropped files`, and only then `TakeDrag` is sent. The folder is removed when the offer is over.
+
+- The app writes them after the drop on the helper's window, for at most 10 s, while the user still holds the button. Letting go meanwhile ends it. If it fails or takes longer, nothing goes over; the drag is lost, as it was dropped.
+- **macOS:** items with a promise are redeemed with `NSFilePromiseReceiver`. AppKit only allows that within a real drop, so no test covers it.
+- **Windows:** `CFSTR_FILEDESCRIPTORW` with `CFSTR_FILECONTENTS` as memory, stream or storage, read within the drop. Names are cleaned like those from another device, so nothing is written outside of the folder. A program that says it has `CF_HDROP`, but only gives it after the drag (Chromium, for downloads), is asked on another thread after the drop has been answered. Files in the temporary folder are kept with hard links, as archive programs remove them after the drop.
+- Text, windows and selections are left alone as before. A link from a browser on Windows is described as a `.url` file and goes over as one.

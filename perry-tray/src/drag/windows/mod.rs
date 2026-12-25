@@ -1,7 +1,7 @@
 //! The system's part on Windows, found out with `tools/drag-probe-windows` (ADR 0007).
 //!
 //! - [`catcher`] takes over a drag of the user: a nearly invisible window, and a release. It
-//!   lives on the main thread.
+//!   lives on the main thread. [`receive`] gets the files of the other program.
 //! - [`card`] goes on with a drag from another device: a card and a native drag, on a thread
 //!   of its own for each drag, so that a program that hangs only holds up this one.
 //!   [`picture`] is what it looks like.
@@ -16,12 +16,13 @@ mod catcher;
 mod data;
 mod input;
 mod picture;
+mod receive;
 mod stream;
 
 use std::{
     cell::OnceCell,
     marker::PhantomData,
-    path::Path,
+    path::{Path, PathBuf},
     rc::Rc,
     sync::{Arc, Mutex, OnceLock, PoisonError},
     time::{Duration, Instant},
@@ -46,11 +47,12 @@ use windows::Win32::{
         WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, HWND_TOPMOST,
             IDC_ARROW, IsWindow, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE, MSG, MWMO_INPUTAVAILABLE,
-            MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostMessageW, QS_ALLINPUT,
-            RegisterClassW, SMTO_NORMAL, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-            SendMessageTimeoutW, SetLayeredWindowAttributes, SetWindowPos, ShowWindow, WM_APP,
-            WM_CLOSE, WM_MOUSEACTIVATE, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+            MsgWaitForMultipleObjectsEx, PEEK_MESSAGE_REMOVE_TYPE, PM_NOREMOVE, PM_REMOVE,
+            PeekMessageW, PostMessageW, QS_ALLINPUT, QS_SENDMESSAGE, RegisterClassW, SMTO_NORMAL,
+            SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SendMessageTimeoutW,
+            SetLayeredWindowAttributes, SetWindowPos, ShowWindow, WM_APP, WM_CLOSE,
+            WM_MOUSEACTIVATE, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+            WS_EX_TOPMOST, WS_POPUP,
         },
     },
 };
@@ -84,7 +86,7 @@ thread_local! {
 
 impl Windows {
     /// on the main thread
-    pub fn new(events: Events) -> Self {
+    pub fn new(events: Events, dropped_files: Option<PathBuf>) -> Self {
         // Before there is any window; all coordinates are real pixels then.
         // SAFETY: a plain setting
         if let Err(e) =
@@ -95,7 +97,7 @@ impl Windows {
         let catcher = Ole::new().and_then(|ole| {
             // for as long as the process
             std::mem::forget(ole);
-            catcher::Catcher::new(events.clone())
+            catcher::Catcher::new(events.clone(), dropped_files)
         });
         let catcher = match catcher {
             Ok(catcher) => {
@@ -225,6 +227,14 @@ fn handle_messages() {
         }
         dispatch(&message);
     }
+}
+
+/// Let other programs go on that wait for one of our windows, and leave the messages alone.
+fn answer_others() {
+    let mut message = MSG::default();
+    let flags = PM_NOREMOVE | PEEK_MESSAGE_REMOVE_TYPE(QS_SENDMESSAGE.0 << 16);
+    // SAFETY: writes to a valid structure
+    let _ = unsafe { PeekMessageW(&mut message, None, 0, 0, flags) };
 }
 
 /// Handle messages until there was at least one, or the time has come.

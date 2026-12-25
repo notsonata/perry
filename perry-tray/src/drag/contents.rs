@@ -13,7 +13,7 @@ pub const MAX_LISTED: usize = 100_000;
 /// in UTF-16 units, without the zero at the end
 const MAX_PATH: usize = 259;
 /// of one `FILEDESCRIPTORW`
-const DESCRIPTOR: usize = 592;
+pub const DESCRIPTOR: usize = 592;
 /// what is read at once to get to a later place
 const SKIP: usize = 64 * 1024;
 
@@ -114,12 +114,26 @@ impl Listing {
     }
 }
 
+/// in seconds since 1601
+pub const UNTIL_1970: u64 = 11_644_473_600;
+
 /// in steps of 100 ns since 1601
 fn file_time(time: SystemTime) -> u64 {
-    const UNTIL_1970: u64 = 11_644_473_600;
     let since = time.duration_since(SystemTime::UNIX_EPOCH);
     let since = since.unwrap_or_default();
     (since.as_secs() + UNTIL_1970) * 10_000_000 + u64::from(since.subsec_nanos() / 100)
+}
+
+/// A `CF_HDROP` of these paths, as UTF-16.
+pub fn drop_files(paths: impl IntoIterator<Item = Vec<u16>>) -> Vec<u8> {
+    // DROPFILES: where the list begins, a point, two switches
+    let mut bytes = [20u32, 0, 0, 0, 1].map(u32::to_le_bytes).concat();
+    for path in paths {
+        bytes.extend(path.into_iter().chain([0]).flat_map(u16::to_le_bytes));
+    }
+    // an empty one ends the list
+    bytes.extend([0, 0]);
+    bytes
 }
 
 /// The paths in a `CF_HDROP`, as UTF-16. `None` if it is not one, or if there are more than
@@ -365,7 +379,7 @@ mod tests {
         assert_eq!(String::from_utf16(&name).unwrap(), "folder\\ä");
     }
 
-    fn drop_files(start: u32, wide: bool, list: &[u8]) -> Vec<u8> {
+    fn raw(start: u32, wide: bool, list: &[u8]) -> Vec<u8> {
         let mut bytes = start.to_le_bytes().to_vec();
         bytes.extend([0; 12]);
         bytes.extend(u32::from(wide).to_le_bytes());
@@ -382,23 +396,25 @@ mod tests {
         let units = |text: &str| text.encode_utf16().collect::<Vec<_>>();
         let list = wide("C:\\ä.txt\0D:\\b\0\0rest");
         let expected = Some(vec![units("C:\\ä.txt"), units("D:\\b")]);
-        assert_eq!(dropped_paths(&drop_files(20, true, &list), 2), expected);
-        assert_eq!(dropped_paths(&drop_files(20, true, &list), 1), None);
-        let old = drop_files(20, false, b"C:\\a\0D:\\b\0\0\xff");
+        assert_eq!(dropped_paths(&raw(20, true, &list), 2), expected);
+        assert_eq!(dropped_paths(&raw(20, true, &list), 1), None);
+        let ours = drop_files([units("C:\\ä.txt"), units("D:\\b")]);
+        assert_eq!(dropped_paths(&ours, 2), expected);
+        let old = raw(20, false, b"C:\\a\0D:\\b\0\0\xff");
         let expected = Some(vec![units("C:\\a"), units("D:\\b")]);
         assert_eq!(dropped_paths(&old, 9), expected);
 
         for broken in [
             vec![],
             vec![0; 19],
-            drop_files(20, true, &[]),
-            drop_files(20, true, &[0, 0]),
-            drop_files(u32::MAX, true, &list),
+            raw(20, true, &[]),
+            raw(20, true, &[0, 0]),
+            raw(u32::MAX, true, &list),
             // no end
-            drop_files(20, true, &wide("C:\\a")),
-            drop_files(20, true, &wide("C:\\a\0")[..9]),
-            drop_files(20, false, b"C:\\a\0"),
-            drop_files(20, false, b"C:\\\xe4\0\0"),
+            raw(20, true, &wide("C:\\a")),
+            raw(20, true, &wide("C:\\a\0")[..9]),
+            raw(20, false, b"C:\\a\0"),
+            raw(20, false, b"C:\\\xe4\0\0"),
         ] {
             assert_eq!(dropped_paths(&broken, 9), None, "{broken:?}");
         }

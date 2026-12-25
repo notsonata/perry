@@ -12,8 +12,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// How long the file helper may take to take a drag over.
-const TAKE: Duration = Duration::from_secs(2);
+/// How long the file helper may take to take a drag over. Mostly it is a few hundredths of a
+/// second, but a program may have to write the files first, and gets 10 s for that.
+const TAKE: Duration = Duration::from_secs(12);
 
 #[derive(Debug, Default)]
 pub(crate) struct Source(Option<Drag>);
@@ -216,17 +217,17 @@ mod tests {
     }
 
     #[test]
-    fn the_helper_has_two_seconds() {
+    fn the_helper_has_twelve_seconds() {
         let now = Instant::now();
         let mut source = Source::default();
         let id = source.pushed(1, None, now).unwrap();
-        assert_eq!(source.pushed(1, None, now + 1999 * MS), None);
+        assert_eq!(source.pushed(1, None, now + 11_999 * MS), None);
         assert_eq!(source.take(id ^ 1, None, now), None);
-        assert_eq!(source.take(id, None, now + 2000 * MS), None);
+        assert_eq!(source.take(id, None, now + 12_000 * MS), None);
         let id = source.pushed(1, None, now).unwrap();
-        let next = source.pushed(2, None, now + 2000 * MS).unwrap();
-        assert_eq!(source.take(id, None, now + 2000 * MS), None);
-        assert_eq!(source.take(next, None, now + 2001 * MS), Some(2));
+        let next = source.pushed(2, None, now + 12_000 * MS).unwrap();
+        assert_eq!(source.take(id, None, now + 12_000 * MS), None);
+        assert_eq!(source.take(next, None, now + 12_001 * MS), Some(2));
     }
 
     #[test]

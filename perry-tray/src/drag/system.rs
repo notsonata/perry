@@ -5,11 +5,11 @@
 //! names a place for each item: [`Event::Save`]. On Windows, it wants to know about every file
 //! and folder, and reads the files itself: [`Event::List`], [`Event::Open`] for each file, and
 //! [`Event::Finished`]. Apps that want to have the files before the drop get copies of Perry's
-//! own: [`Event::Locate`].
+//! own: [`Event::Locate`] on macOS, [`Event::Place`] on Windows.
 
 use std::path::{Path, PathBuf};
 
-use super::{contents::Listing, flow::Drag};
+use super::{contents::Listing, early::Folder, flow::Drag};
 
 pub trait System: Send + Sync + 'static {
     /// Does not wait. What becomes of it is told with [`Event`]s.
@@ -31,7 +31,8 @@ pub trait Shown: Send {
 
 pub enum Command {
     /// If files are being dragged, show our own window under the pointer, and release the
-    /// button as soon as the drag is over it: [`Event::Caught`]. Otherwise, and whenever
+    /// button as soon as the drag is over it: [`Event::Caught`]. If the files have to be
+    /// written first, [`Event::Receiving`] comes before that. Otherwise, and whenever
     /// something goes wrong, [`Event::NotCaught`], with the window gone and the drag left
     /// alone.
     Catch(Drag),
@@ -67,9 +68,16 @@ pub fn lines(title: &str, items: &[Item]) -> (String, Option<String>) {
 }
 
 pub enum Event {
+    /// The button is released, and the program that the drag comes from writes the files, for
+    /// at most [`RECEIVE`](super::catch::RECEIVE).
+    Receiving {
+        drag: Drag,
+    },
     Caught {
         drag: Drag,
         paths: Vec<PathBuf>,
+        /// where they are if they were only written for this drag
+        folder: Option<Folder>,
     },
     NotCaught {
         drag: Drag,
@@ -88,6 +96,8 @@ pub enum Event {
     Save(Save),
     #[cfg_attr(windows, allow(dead_code))]
     Locate(Locate),
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Place(Place),
     #[cfg_attr(not(windows), allow(dead_code))]
     List(List),
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -128,6 +138,7 @@ impl Event {
         match self {
             Self::Save(save) => (save.done)(Err(Unsaved::Cancelled)),
             Self::Locate(locate) => (locate.done)(None),
+            Self::Place(place) => (place.done)(false),
             Self::List(list) => (list.done)(Err(Unsaved::Cancelled)),
             Self::Open(open) => (open.done)(Err(Unsaved::Cancelled)),
             _ => {}
@@ -151,6 +162,16 @@ pub struct Locate {
     /// Has to be called, from any thread, and must not wait. `None`: it is nowhere, and the app
     /// has to do with what else there is.
     pub done: Box<dyn FnOnce(Option<PathBuf>) + Send>,
+}
+
+/// Like [`Locate`], for all items at once, and for an app that need not wait until it is dropped.
+pub struct Place {
+    pub drag: Drag,
+    /// Is called with where the items will be, from any thread, and must not wait. Not if they
+    /// are not copied.
+    pub placed: Box<dyn FnOnce(Vec<PathBuf>) + Send>,
+    /// Has to be called after that, in the same way: whether everything is there now.
+    pub done: Box<dyn FnOnce(bool) + Send>,
 }
 
 /// Tells the target how it went. Has to be called, from any thread.

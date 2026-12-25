@@ -2,7 +2,7 @@
 //! given up when. Pure; see ADR 0008 for the whole picture.
 //!
 //! ```text
-//! source  AtEdge -> catching -> Caught -> taken, until it is dropped there or withdrawn
+//! source  AtEdge -> catching (-> Receiving) -> Caught -> taken, until it is dropped there or withdrawn
 //! target  Arrived -> waiting (for the offer and the card) -> ready (for the press)
 //!         -> running -> Ended
 //!                  any of them -> cancelling -> Ended
@@ -16,11 +16,13 @@ use std::{
 
 use lan_mouse_ipc::FrontendRequest;
 
+use super::catch::RECEIVE;
+
 /// Chosen by the service of the source, and also the id of the offer.
 pub type Drag = u64;
 
 /// How long the system's part may take to catch the drag. It gives up by itself earlier, so
-/// this only matters if it hangs. The service waits for 2 s.
+/// this only matters if it hangs. The service waits for longer than this and [`RECEIVE`].
 const CATCH: Duration = Duration::from_secs(1);
 /// From the arrival until the drag runs. The service gives up after two times 500 ms, so this
 /// only matters if it does not.
@@ -48,6 +50,10 @@ pub enum Input {
     },
     /// the service is gone, or the helper has to end
     ServiceLost,
+    /// the system's part: they are dropped on our own window, and are being written
+    Receiving {
+        drag: Drag,
+    },
     /// The system's part: it was files, they were dropped on our own window, and the button is
     /// released.
     Caught {
@@ -214,6 +220,12 @@ impl Flow {
                         paths,
                     });
                     out.push(Output::Service(FrontendRequest::TakeDrag { drag }));
+                }
+            }
+            Input::Receiving { drag } => {
+                if let Some(catching) = self.catching.as_mut().filter(|c| c.drag == drag) {
+                    // it ends that by itself as well
+                    catching.until = now + RECEIVE + CATCH;
                 }
             }
             Input::NotCaught { drag } => {
@@ -498,6 +510,25 @@ mod tests {
         // after the drop, the end of the visit is no reason to withdraw them
         assert_eq!(test.when(Input::OfferDone { drag: DRAG }), []);
         assert_eq!(test.cancelled(), []);
+    }
+
+    #[test]
+    fn files_that_have_to_be_written_first_get_more_time() {
+        let take = service(FrontendRequest::TakeDrag { drag: DRAG });
+        let leave = service(FrontendRequest::LeaveDrag { drag: DRAG });
+        let mut test = Test::new();
+        test.at_edge(true);
+        assert_eq!(test.when(Input::Receiving { drag: 1 }), []);
+        assert_eq!(test.0.deadline(), Some(test.1 + CATCH));
+        assert_eq!(test.when(Input::Receiving { drag: DRAG }), []);
+        test.1 += RECEIVE;
+        assert_eq!(test.when(Input::Tick), []);
+        assert_eq!(test.caught().last(), Some(&take));
+        // it hangs
+        test.at_edge(true);
+        test.when(Input::Receiving { drag: DRAG });
+        assert_eq!(test.late(), [Output::LetGo(DRAG), leave]);
+        assert_eq!(test.caught(), []);
     }
 
     #[test]

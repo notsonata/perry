@@ -1,12 +1,15 @@
-//! What is in the native drag: names and sizes, the contents as streams, and what the shell
-//! keeps in there. Everything comes on the thread of the drag, whoever asks.
+//! What is in the native drag: names and sizes, the contents as streams, the places of copies for
+//! programs that only take files on the disk, and what the shell keeps in there. Everything comes on the thread of the drag, whoever asks.
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     mem::ManuallyDrop,
+    os::windows::ffi::OsStrExt,
+    path::PathBuf,
     ptr::null_mut,
     rc::Rc,
     sync::{Arc, Mutex},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -23,7 +26,7 @@ use windows::Win32::{
         },
         DataExchange::RegisterClipboardFormatW,
         Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
-        Ole::{DROPEFFECT_COPY, ReleaseStgMedium},
+        Ole::{CF_HDROP, DROPEFFECT_COPY, ReleaseStgMedium},
     },
     UI::Shell::{
         CFSTR_FILECONTENTS, CFSTR_FILEDESCRIPTORW, CFSTR_PREFERREDDROPEFFECT, CFSTR_ZONEIDENTIFIER,
@@ -32,17 +35,25 @@ use windows::Win32::{
 };
 use windows_core::{BOOL, Error, HRESULT, PCWSTR, Ref, Result, implement};
 
-use super::{handle_until, lock, stream};
+use super::{answer_others, handle_until, input, lock, stream};
 use crate::drag::{
     Events,
-    contents::Listing,
+    contents::{Listing, drop_files},
+    early::LIMIT,
     flow::Drag,
-    system::{Event, Unsaved},
+    system::{Event, Place, Unsaved},
 };
 
 /// How long a target that already has the drop waits for the names. The other device may still
 /// be looking at its folders.
 const LIST: Duration = Duration::from_secs(60);
+/// How long a program that only looks at the files on the disk has to wait: most are there by
+/// then, and the drag must not stand still.
+const LOOK: Duration = Duration::from_millis(400);
+/// How long the copies may take once the button is up.
+const COPY: Duration = Duration::from_secs(10);
+/// how often is looked whether they are there
+const PAUSE: Duration = Duration::from_millis(10);
 /// What others may put in; the shell needs about ten.
 const STORED: usize = 64;
 /// `URLZONE_INTERNET`: the files are marked as those of a download, as on macOS.
@@ -64,9 +75,24 @@ impl Known {
     }
 }
 
+/// Copies on the disk, which begin when the first program asks for them; from any thread.
+#[derive(Default)]
+struct Copies(Mutex<Copying>);
+
+#[derive(Clone, Default)]
+struct Copying {
+    /// where they will be
+    places: Vec<PathBuf>,
+    /// whether all of them are there
+    done: Option<bool>,
+}
+
 /// what the drag and its data know of each other
 #[derive(Default)]
 pub struct State {
+    copies: OnceCell<Arc<Copies>>,
+    /// Whether it was dropped on Explorer, see [`is_over_explorer`].
+    pub on_explorer: Cell<bool>,
     /// The target has it: from now on contents are given.
     pub dropped: Cell<bool>,
     /// the target works in the background
@@ -90,8 +116,36 @@ pub struct Data {
     stored: RefCell<Vec<(FORMATETC, Medium)>>,
 }
 
+impl State {
+    fn copying(&self) -> Option<Copying> {
+        self.copies.get().map(|copies| lock(&copies.0).clone())
+    }
+
+    /// The button is up. If a program was told where the copies are, they have to be there before
+    /// it gets the drop: many only look once. Waits for that; returns whether to drop.
+    pub fn may_drop(&self, is_cancelled: impl Fn() -> bool) -> bool {
+        let until = Instant::now() + COPY;
+        loop {
+            match self.copying().map(|copying| copying.done) {
+                None | Some(Some(true)) => return true,
+                Some(Some(false)) => return false,
+                Some(None) if is_cancelled() => return false,
+                Some(None) if Instant::now() >= until => {
+                    log::warn!("the copies for a program take too long");
+                    return false;
+                }
+                // Not the messages: they belong to the drag, which goes on after this.
+                Some(None) => {
+                    answer_others();
+                    thread::sleep(PAUSE);
+                }
+            }
+        }
+    }
+}
+
 /// one that is ours
-struct Medium(STGMEDIUM);
+pub(super) struct Medium(pub(super) STGMEDIUM);
 
 impl Drop for Medium {
     fn drop(&mut self) {
@@ -100,7 +154,7 @@ impl Drop for Medium {
     }
 }
 
-fn registered(name: PCWSTR) -> u16 {
+pub(super) fn registered(name: PCWSTR) -> u16 {
     // SAFETY: a constant string; the result is within 16 bits
     unsafe { RegisterClipboardFormatW(name) as u16 }
 }
@@ -129,6 +183,16 @@ fn effect() -> FORMATETC {
 
 fn zone() -> FORMATETC {
     format(registered(CFSTR_ZONEIDENTIFIER), -1, TYMED_HGLOBAL)
+}
+
+fn files() -> FORMATETC {
+    format(CF_HDROP.0, -1, TYMED_HGLOBAL)
+}
+
+/// Explorer would copy the copies, after waiting for them, while it can save the contents itself
+/// and show how far it is.
+pub fn is_over_explorer() -> bool {
+    input::pointer().is_some_and(|at| input::is_explorer(input::window_at(at)))
 }
 
 fn is_same(own: &FORMATETC, wanted: &FORMATETC) -> bool {
@@ -171,10 +235,55 @@ impl Data {
 
     fn formats(&self) -> Vec<FORMATETC> {
         let mut formats = vec![names(), contents(), effect(), zone()];
+        if self.has_files() {
+            formats.push(files());
+        }
         if let Ok(stored) = self.stored.try_borrow() {
             formats.extend(stored.iter().map(|(format, _)| *format));
         }
         formats
+    }
+
+    /// Whether there are copies on the disk for the program that asks.
+    fn has_files(&self) -> bool {
+        let is_small = |listing: Arc<Listing>| listing.bytes() <= LIMIT && listing.too_long == 0;
+        // one that has the drop keeps it, wherever the pointer goes
+        let is_explorer = match self.state.dropped.get() {
+            true => self.state.on_explorer.get(),
+            false => is_over_explorer(),
+        };
+        !is_explorer && self.known.get().and_then(|k| k.ok()).is_some_and(is_small)
+    }
+
+    /// The first program that wants to know where they are starts the copying.
+    fn files(&self) -> Result<STGMEDIUM> {
+        let (drag, begun) = (self.drag, Instant::now());
+        let copies = self.state.copies.get_or_init(|| {
+            let copies = Arc::<Copies>::default();
+            let (placed, done) = (copies.clone(), copies.clone());
+            self.events.system(Event::Place(Place {
+                drag,
+                placed: Box::new(move |places| lock(&placed.0).places = places),
+                done: Box::new(move |ok| lock(&done.0).done = Some(ok)),
+            }));
+            copies
+        });
+        loop {
+            let Copying { places, done } = lock(&copies.0).clone();
+            let dropped = self.state.dropped.get();
+            let is_over = begun.elapsed() >= if dropped { COPY } else { LOOK };
+            // Before the drop, it may already know them: they are complete when it gets it.
+            let is_known = !dropped && is_over && !places.is_empty();
+            if done == Some(true) || (done.is_none() && is_known) {
+                let paths = places.iter().map(|p| p.as_os_str().encode_wide().collect());
+                return memory(&drop_files(paths));
+            }
+            if done == Some(false) || is_over {
+                log::info!("a program does not get the files on the disk");
+                return Err(E_FAIL.into());
+            }
+            handle_until(Instant::now() + PAUSE);
+        }
     }
 
     fn listing(&self) -> Result<Arc<Listing>> {
@@ -243,6 +352,9 @@ impl IDataObject_Impl for Data_Impl {
                 },
                 pUnkForRelease: ManuallyDrop::new(None),
             });
+        }
+        if is_same(&files(), wanted) && self.has_files() {
+            return self.files();
         }
         if is_same(&effect(), wanted) {
             return memory(&DROPEFFECT_COPY.0.to_ne_bytes());

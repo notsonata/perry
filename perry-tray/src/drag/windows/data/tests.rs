@@ -95,6 +95,18 @@ fn contents(entry: u32) -> Contents {
     })
 }
 
+/// Copies that take a while, as over a network.
+fn copy(place: Place) {
+    (place.placed)(vec!["C:\\copies\\ä.txt".into(), "C:\\copies\\b".into()]);
+    thread::spawn(move || {
+        thread::sleep(COPYING);
+        (place.done)(true);
+    });
+}
+
+/// longer than a program has to wait before the drop
+const COPYING: Duration = Duration::from_millis(900);
+
 impl Test {
     fn new() -> Self {
         let ole = Ole::new().unwrap();
@@ -110,6 +122,7 @@ impl Test {
                         (open.done)(Ok(contents(open.entry)));
                     }
                     drag::Event::System(Event::Finished { result, .. }) => finished.push(result),
+                    drag::Event::System(Event::Place(place)) => copy(place),
                     _ => panic!("not expected"),
                 }
             }
@@ -288,6 +301,69 @@ fn a_file_that_breaks_off_is_an_error_and_never_shorter() {
             assert_eq!(result, stream::error(&why));
         }
     }
+    test.end();
+}
+
+/// small enough to be copied for a program that only takes files on the disk
+fn small() -> Listing {
+    Listing::new(&[entry(None, "ä.txt", Some(5)), entry(None, "b", Some(5))])
+}
+
+#[test]
+fn a_program_is_told_where_the_copies_are() {
+    let expected = drop_files(["C:\\copies\\ä.txt", "C:\\copies\\b"].map(|path| {
+        let path: Vec<u16> = path.encode_utf16().collect();
+        path
+    }));
+    let test = Test::new();
+    // SAFETY: a valid format
+    let has = |test: &Test| unsafe { test.data.QueryGetData(&files()) } == S_OK;
+    assert!(!has(&test), "nothing is known yet");
+    test.known.set(Ok(small()));
+    // As after the drop, so that it does not matter what is under the pointer.
+    test.state.dropped.set(true);
+    test.state.on_explorer.set(true);
+    assert!(!has(&test) && get(&test.data, files()).is_err());
+    test.state.on_explorer.set(false);
+    assert!(has(&test));
+    assert!(test.state.may_drop(|| false), "nobody has asked for copies");
+    // they are complete when it gets them after the drop
+    let started = Instant::now();
+    assert!(bytes(&get(&test.data, files()).unwrap()).starts_with(&expected));
+    assert!(started.elapsed() >= COPYING);
+    assert!(test.state.may_drop(|| false));
+    test.end();
+
+    // too much for that
+    let test = Test::dropped();
+    assert!(!has(&test) && get(&test.data, files()).is_err());
+    test.end();
+}
+
+#[test]
+fn copies_that_were_asked_for_before_the_drop_are_waited_for_when_it_comes() {
+    let test = Test::new();
+    test.known.set(Ok(small()));
+    let started = Instant::now();
+    let copies = test.state.copies.get_or_init(Arc::default);
+    copy(Place {
+        drag: DRAG,
+        placed: Box::new({
+            let copies = copies.clone();
+            move |places| lock(&copies.0).places = places
+        }),
+        done: Box::new({
+            let copies = copies.clone();
+            move |ok| lock(&copies.0).done = Some(ok)
+        }),
+    });
+    assert!(!test.state.may_drop(|| true), "it is cancelled");
+    assert!(started.elapsed() < COPYING);
+    assert!(test.state.may_drop(|| false));
+    assert!(started.elapsed() >= COPYING);
+    // they have failed
+    lock(&copies.0).done = Some(false);
+    assert!(!test.state.may_drop(|| false));
     test.end();
 }
 

@@ -15,7 +15,7 @@ mod promise;
 
 use std::{
     cell::{Cell, OnceCell},
-    path::Path,
+    path::{Path, PathBuf},
     ptr::NonNull,
     time::Duration,
 };
@@ -45,6 +45,8 @@ pub struct Mac(());
 struct Main {
     mtm: MainThreadMarker,
     events: Events,
+    /// where files go that are only promised, until they are sent
+    dropped_files: Option<PathBuf>,
     catcher: catcher::Catcher,
     cards: card::Cards,
     /// The change count of the drag pasteboard when the button was last pressed. If it is
@@ -80,7 +82,7 @@ fn on_main_after(pause: Duration, work: impl FnOnce(&Main) + Send + 'static) {
 
 impl Mac {
     /// on the main thread
-    pub fn new(events: Events) -> Self {
+    pub fn new(events: Events, dropped_files: Option<PathBuf>) -> Self {
         let Some(mtm) = MainThreadMarker::new() else {
             log::error!("not on the main thread, no files can be dragged");
             return Self(());
@@ -110,6 +112,7 @@ impl Mac {
             main.get_or_init(|| Main {
                 mtm,
                 events,
+                dropped_files,
                 catcher: catcher::Catcher::new(mtm),
                 cards: card::Cards::default(),
                 pressed: Cell::new(None),

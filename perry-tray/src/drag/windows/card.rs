@@ -461,6 +461,13 @@ impl IDropSource_Impl for Source_Impl {
             }
             S_OK
         } else if running {
+            let on_explorer = data::is_over_explorer();
+            self.state.on_explorer.set(on_explorer);
+            let is_cancelled = || card.shared.cancelled().is_some();
+            // Explorer has not asked for copies
+            if !on_explorer && !self.state.may_drop(is_cancelled) {
+                return DRAGDROP_S_CANCEL;
+            }
             self.state.dropped.set(true);
             DRAGDROP_S_DROP
         } else {

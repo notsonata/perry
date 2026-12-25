@@ -4,7 +4,11 @@ use std::mem::size_of;
 
 use input_event::FILE_HELPER_MARK;
 use windows::Win32::{
-    Foundation::{HWND, POINT},
+    Foundation::{CloseHandle, HWND, POINT},
+    System::Threading::{
+        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
+    },
     UI::{
         Input::KeyboardAndMouse::{
             GetAsyncKeyState, INPUT, INPUT_0, INPUT_MOUSE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE,
@@ -12,11 +16,14 @@ use windows::Win32::{
             MOUSEINPUT, SendInput, VK_LBUTTON, VK_RBUTTON,
         },
         WindowsAndMessaging::{
-            GetCursorPos, GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_SWAPBUTTON,
-            SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SYSTEM_METRICS_INDEX, WindowFromPoint,
+            GetCursorPos, GetSystemMetrics, GetWindowThreadProcessId, SM_CXVIRTUALSCREEN,
+            SM_CYVIRTUALSCREEN, SM_SWAPBUTTON, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+            SYSTEM_METRICS_INDEX, WindowFromPoint,
         },
     },
 };
+
+use windows_core::PWSTR;
 
 fn metric(index: SYSTEM_METRICS_INDEX) -> i32 {
     // SAFETY: a plain query
@@ -47,6 +54,25 @@ pub fn pointer() -> Option<POINT> {
 pub fn window_at(at: POINT) -> HWND {
     // SAFETY: a plain query
     unsafe { WindowFromPoint(at) }
+}
+
+/// whether it belongs to Explorer: a folder, the desktop or the taskbar
+pub fn is_explorer(window: HWND) -> bool {
+    let (mut process, mut path) = (0, [0; 1024]);
+    let mut length = path.len() as u32;
+    // SAFETY: plain queries with valid places for the results; the handle is ours
+    let found = unsafe {
+        GetWindowThreadProcessId(window, Some(&mut process));
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process) else {
+            return false;
+        };
+        let to = PWSTR(path.as_mut_ptr());
+        let found = QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, to, &mut length);
+        let _ = CloseHandle(handle);
+        found
+    };
+    let path = String::from_utf16_lossy(&path[..length as usize]).to_lowercase();
+    found.is_ok() && path.ends_with("\\explorer.exe")
 }
 
 /// the middle of a pixel, in 65536ths of all displays together

@@ -2,7 +2,8 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    fs, io,
+    fs,
+    io::{self, Read as _},
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
@@ -30,11 +31,13 @@ use tokio::{
 use super::{
     Event as Any, Events,
     contents::{Listing, MAX_LISTED},
-    early::{self, Copies},
+    early::{self, Copies, Folder},
     flow::{Drag, Flow, Input, Output},
     link::{self, Links},
     service::{self, Requests},
-    system::{self, Command, Contents, Item, List, Locate, Open, Save, Shown, System, Unsaved},
+    system::{
+        self, Command, Contents, Item, List, Locate, Open, Place, Save, Shown, System, Unsaved,
+    },
     transfers::{self, Transfers},
 };
 use crate::ipc;
@@ -145,6 +148,8 @@ struct Outgoing {
     /// `None` while it is being made
     offer: Option<Arc<OutgoingOffer>>,
     dropped: bool,
+    /// files that were only written for this, and go with it
+    _folder: Option<Folder>,
 }
 
 impl Drop for Outgoing {
@@ -170,6 +175,8 @@ struct Incoming {
 type Copied = watch::Receiver<Option<Result<Arc<Copies>, Unsaved>>>;
 
 struct Early {
+    /// where the items will be
+    placed: watch::Receiver<Vec<PathBuf>>,
     copied: Copied,
     dropped: bool,
 }
@@ -226,6 +233,8 @@ pub struct Engine {
     problem: Option<String>,
 
     outgoing: HashMap<Drag, Outgoing>,
+    /// where the files are that were just caught, until they are offered
+    written: Option<Folder>,
     incoming: HashMap<Drag, Incoming>,
     /// the last ones that were dropped into an app, which may still ask for them otherwise
     kept: Option<(Drag, Copied)>,
@@ -253,6 +262,7 @@ impl Engine {
             backoff: Backoff::new(PAUSE.0, PAUSE.1),
             problem: None,
             outgoing: HashMap::new(),
+            written: None,
             incoming: HashMap::new(),
             kept: None,
             transfers: Transfers::default(),
@@ -561,6 +571,7 @@ impl Engine {
                 device,
                 offer: None,
                 dropped: false,
+                _folder: self.written.take(),
             },
         );
         let (events, limit) = (self.events.clone(), self.options.limit.clone());
@@ -643,7 +654,17 @@ impl Engine {
 
     fn system(&mut self, event: system::Event) {
         match event {
-            system::Event::Caught { drag, paths } => self.flow(Input::Caught { drag, paths }),
+            system::Event::Receiving { drag } => self.flow(Input::Receiving { drag }),
+            system::Event::Caught {
+                drag,
+                paths,
+                folder,
+            } => {
+                self.written = folder;
+                self.flow(Input::Caught { drag, paths });
+                // if it came too late, they are not needed
+                self.written = None;
+            }
             system::Event::NotCaught { drag } => self.flow(Input::NotCaught { drag }),
             system::Event::CardShown { drag } => self.flow(Input::CardShown { drag }),
             system::Event::Running { drag } => self.flow(Input::Running { drag }),
@@ -663,6 +684,7 @@ impl Engine {
             }
             system::Event::Save(save) => self.save(save),
             system::Event::Locate(locate) => self.locate(locate),
+            system::Event::Place(place) => self.place(place),
             system::Event::List(list) => self.list(list),
             system::Event::Open(open) => self.open(open),
             system::Event::Finished { drag, result } => self.finished(drag, result),
@@ -721,30 +743,62 @@ impl Engine {
 
     // --- files that an app wants before the drop ---
 
-    /// Everything is copied when the first item is asked for.
     fn locate(&mut self, locate: Locate) {
         let Locate { drag, item, done } = locate;
+        let Some(early) = self.begin_early(drag) else {
+            return done(None);
+        };
+        let copied = early.copied.clone();
+        tokio::spawn(async move {
+            let copies = copies(copied).await.ok();
+            done(copies.and_then(|copies| copies.path(item).map(Path::to_owned)));
+        });
+    }
+
+    fn place(&mut self, place: Place) {
+        let Place { drag, placed, done } = place;
+        let Some(early) = self.begin_early(drag) else {
+            return done(false);
+        };
+        let (mut places, copied) = (early.placed.clone(), early.copied.clone());
+        tokio::spawn(async move {
+            let places = places.wait_for(|places| !places.is_empty()).await;
+            let Some(places) = places.ok().map(|places| places.clone()) else {
+                return done(false);
+            };
+            placed(places.clone());
+            // somebody else may have put something there meanwhile
+            done(copies(copied).await.is_ok_and(|c| c.paths() == places));
+        });
+    }
+
+    /// Everything is copied when an app asks for the first item. `None` if that is not possible.
+    fn begin_early(&mut self, drag: Drag) -> Option<&Early> {
         let incoming = self.incoming.get_mut(&drag);
         let (Some(incoming), Some(base)) = (
             incoming.filter(|_| self.flow.is_running(drag)),
             &self.options.dropped_files,
         ) else {
-            return done(None);
+            return None;
         };
         // the target has already asked for them in the other way, or they would take too long
         let bytes = incoming.offer.summary().bytes;
         if incoming.early.is_none() && (incoming.saves.has_begun() || bytes > early::LIMIT) {
             log::info!("an app wants files at once, but not these: {bytes} bytes");
-            return done(None);
+            return None;
         }
-        let early = incoming.early.get_or_insert_with(|| {
-            log::info!("an app wants the files before they are dropped");
+        Some(incoming.early.get_or_insert_with(|| {
+            log::info!("an app wants files that are on the disk");
+            let (tell_places, placed) = watch::channel(Vec::new());
             let (tell, copied) = watch::channel(None);
             let (offer, base) = (incoming.offer.clone(), base.clone());
             let name = self.names.of(&incoming.device);
             let events = self.events.clone();
             tokio::spawn(async move {
-                let copies = Copies::make(offer, base, &name).await;
+                let copies = Copies::make(offer, base, &name, |places| {
+                    tell_places.send_replace(places);
+                })
+                .await;
                 if let Err(Unsaved::Failed(why)) = &copies {
                     log::warn!("they could not be copied before the drop: {why}");
                 }
@@ -752,15 +806,11 @@ impl Engine {
                 events.transfer(Event::Early { drag });
             });
             Early {
+                placed,
                 copied,
                 dropped: false,
             }
-        });
-        let copied = early.copied.clone();
-        tokio::spawn(async move {
-            let copies = copies(copied).await.ok();
-            done(copies.and_then(|copies| copies.path(item).map(Path::to_owned)));
-        });
+        }))
     }
 
     fn early(&self, drag: Drag) -> Option<Copied> {
@@ -775,12 +825,7 @@ impl Engine {
     /// The target names a place, although there are copies already. They are not sent twice.
     fn save_early(&mut self, save: Save, copied: Copied) {
         let drag = save.drag;
-        let is_dropped = self.flow.may_save(drag)
-            || self.incoming.get(&drag).is_none_or(|incoming| {
-                let early = incoming.early.as_ref();
-                early.is_some_and(|early| early.dropped)
-            });
-        if !is_dropped {
+        if !self.is_early_dropped(drag) {
             return (save.done)(Err(Unsaved::Cancelled));
         }
         tokio::spawn(async move {
@@ -795,6 +840,40 @@ impl Engine {
             (save.done)(result);
         });
         self.dropped_early(drag);
+    }
+
+    /// The target reads a file, although there are copies already.
+    fn open_early(&mut self, open: Open, copied: Copied) {
+        let Open { drag, entry, done } = open;
+        if !self.is_early_dropped(drag) {
+            return done(Err(Unsaved::Cancelled));
+        }
+        tokio::spawn(async move {
+            let copies = match copies(copied).await {
+                Ok(copies) => copies,
+                Err(why) => return done(Err(why)),
+            };
+            let opening = spawn_blocking(move || {
+                let path = copies.entry(entry).ok_or(io::ErrorKind::NotFound)?;
+                fs::File::open(path)
+            });
+            let failed = |e: io::Error| transfers::failed(&e.into(), "this device");
+            let opened = opening.await.map_err(io::Error::from).flatten();
+            done(opened.map_err(failed).map(|mut file| {
+                let read = move |buffer: &mut [u8]| file.read(buffer).map_err(failed);
+                Box::new(read) as Contents
+            }));
+        });
+        self.dropped_early(drag);
+    }
+
+    /// whether files with copies may be given to a target
+    fn is_early_dropped(&mut self, drag: Drag) -> bool {
+        self.flow.may_save(drag)
+            || self.incoming.get(&drag).is_none_or(|incoming| {
+                let early = incoming.early.as_ref();
+                early.is_some_and(|early| early.dropped)
+            })
     }
 
     /// Returns whether these are files that an app has asked for before.
@@ -874,6 +953,9 @@ impl Engine {
 
     /// the target wants to read a file
     fn open(&mut self, open: Open) {
+        if let Some(copied) = self.early(open.drag) {
+            return self.open_early(open, copied);
+        }
         let Open { drag, entry, done } = open;
         let Some((incoming, name)) = self.begin(drag) else {
             return done(Err(Unsaved::Cancelled));
@@ -937,6 +1019,10 @@ impl Engine {
 
     /// The target is done, or nothing is left of the drop.
     fn finished(&mut self, drag: Drag, result: Result<(), Unsaved>) {
+        // It has got copies, or could have. Only whether they were dropped counts then.
+        if self.early(drag).is_some() {
+            return;
+        }
         let Some(incoming) = self.incoming.get_mut(&drag) else {
             return;
         };

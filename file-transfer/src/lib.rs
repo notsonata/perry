@@ -73,6 +73,7 @@ mod system;
 mod wire;
 
 pub use manifest::{Entry, Summary};
+pub use names::clean as clean_name;
 pub use offer::{End, Error};
 pub use pace::{Amount, Progress, ProgressWatch, RateLimit};
 pub use receiver::{BlockingReader, EntryReader, IncomingOffer, Saved, SavedItem};

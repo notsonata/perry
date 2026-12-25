@@ -13,9 +13,9 @@ const MAX_EXTENSION: usize = 20;
 /// of the folders that this crate creates for a while, see `staging`
 pub(crate) const STAGING_PREFIX: &str = ".perry-incoming-";
 
-/// Makes one component of a path out of whatever the peer sent. Never empty, and the same
+/// Makes one component of a path out of whatever the peer, or another program, sent. Never empty, and the same
 /// again if applied twice.
-pub(crate) fn clean(name: &str) -> String {
+pub fn clean(name: &str) -> String {
     // Composed characters, as Windows expects them. This comes first because it can change
     // characters.
     let name: String = name

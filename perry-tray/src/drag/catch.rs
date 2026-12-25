@@ -13,6 +13,9 @@ const ENTER: Duration = Duration::from_millis(480);
 const SETTLE: Duration = Duration::from_millis(8);
 /// from the release to the drop
 const DROP: Duration = Duration::from_millis(300);
+/// After the drop, how long the program that the drag comes from may take to write files that
+/// are not on the disk yet. The user still holds the button, or has given up.
+pub const RECEIVE: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Step {

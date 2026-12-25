@@ -6,7 +6,8 @@
 //!   other devices ([`link`]), the system ([`system`]) and the app (stdin and stdout).
 //! - [`catch`] decides how a drag is taken over, for the system's part, and [`contents`] reads
 //!   files for a system that asks for them.
-//! - [`early`] has the copies for apps that want them before the drop.
+//! - [`early`] has the copies for apps that want them before the drop, and the folders for
+//!   files that an app here only promises. [`received`] writes those that are only described.
 //!
 //! The main thread runs the system's event loop, as windows and drags need it, and a tokio
 //! runtime the rest.
@@ -23,6 +24,8 @@ mod flow;
 mod link;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod received;
 mod service;
 mod system;
 mod transfers;
@@ -129,6 +132,7 @@ fn start() -> io::Result<()> {
         .worker_threads(2)
         .enable_all()
         .build()?;
+    let dropped_files = paths::dropped_files(cfg!(windows), |key| std::env::var(key).ok());
     let options = Options {
         certificate: Box::new(engine::certificate),
         listen: link::any_address(),
@@ -136,10 +140,10 @@ fn start() -> io::Result<()> {
         announce: !cfg!(windows),
         // the socket is marked as background traffic, which makes way for input
         limit: RateLimit::default(),
-        dropped_files: paths::dropped_files(cfg!(windows), |key| std::env::var(key).ok()),
+        dropped_files: dropped_files.clone(),
         connect: Box::new(service::connect),
     };
-    let system = Arc::new(ThisSystem::new(events.clone()));
+    let system = Arc::new(ThisSystem::new(events.clone(), dropped_files));
     let engine = Engine::new(options, system, app, events);
     thread::Builder::new().name("files".into()).spawn(move || {
         runtime.block_on(engine.run(receiver));

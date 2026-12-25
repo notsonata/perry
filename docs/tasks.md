@@ -164,19 +164,21 @@ Asked for 2026-12-16. Design and order: [ADR 0007](decisions/0007-sound-camera-f
 
 Dragging files comes first: [ADR 0008](decisions/0008-dragging-files.md). Built for both systems and both directions, and reviewed on 2026-12-25 (the service and the helper `perry --files` apart; no blocking or high findings, the medium and six of the low ones fixed, two low ones written down in the ADR). Off by default: "Drag files between devices" on the page General, on both machines.
 
-Tested by the user on 2026-12-25 with the Mac's trackpad: between Finder and Explorer both directions work. Other apps on the Mac did not take the files, as they only take files on the disk; they get copies now (ADR 0008), to be tested in a browser, a chat and an editor. Whether apps on the PC take what comes from the Mac is not known yet.
+Tested by the user on 2026-12-25 with the Mac's trackpad: between Finder and Explorer both directions work. Dropping into other apps works since they get copies (ADR 0008). Then asked for: from anywhere to anywhere, both ways. Built the same day, to be tested: files that an app only promises or describes (browser pictures, attachments, mails, zip folders) as the source on both systems, and programs on the PC that only take files on the disk.
 
 To check on the machines, in this order:
 - **Before switching it on:** crossing, dragging windows, selecting text up to the edge, and clicks are as before.
 - **Switch on:** no new permission prompt, window or Dock icon; the Mac's firewall may ask, as the helper listens.
 - **PC to Mac and Mac to PC,** each with the Mac's trackpad and with the PC's mouse: one file, several, a folder with subfolders and empty parts, a file over 4 GB; into a folder and onto the desktop. Also over the taskbar and on a display with another scaling. The log says how long taking over took ("came over the window after … ms"; the limit is 480 ms).
-- **Nothing happens** with a window, selected text, a browser picture or a mail attachment at the edge, or when letting go early.
+- **From other apps, on both machines:** a picture from a browser, a mail attachment, a file from an archive or a zip folder.
+- **Into other apps on the PC:** a chat, an editor, a browser, an Office program; also after passing over another one, and with 100 MB or more.
+- **Nothing happens** with a window or selected text at the edge, or when letting go early.
 - **Cancelling:** Escape on either keyboard, in Explorer or Finder, in either Perry window, switching it off, quitting. No card, held button or partial file is left.
 - **Errors:** network cut during a copy; a full or removed drive on the PC (Perry must say "Files not copied", not "Copied"); an administrator window under the pointer.
 - **Letting go just as the card appears** when dragging back to the device in control: dropped or cancelled, nothing held.
 - `Get-Content <file> -Stream Zone.Identifier` on a received file shows zone 3.
 
-Known: with swapped mouse buttons on Windows the press reaches the card as a right click (`input-emulation` injects the physical left button); promised files are left alone; two Windows machines cannot exchange files; paths over 259 characters within a drag are left out.
+Known: with swapped mouse buttons on Windows the press reaches the card as a right click (`input-emulation` injects the physical left button); two Windows machines cannot exchange files; paths over 259 characters within a drag are left out.
 
 - **Files**: src/files/, perry-tray/src/drag/, peer-link/, file-transfer/, input-capture/src/hand.rs
 - **Status**: Active (dragging files: to be tested on both machines; then sound and camera)

@@ -29,10 +29,13 @@ use tokio::{
 use super::{
     Event, Events,
     contents::Listing,
+    early::Folder,
     engine::{Engine, Options},
     flow::Drag,
     service,
-    system::{self, Command, Contents, Item, List, Locate, Open, Save, Shown, System, Unsaved},
+    system::{
+        self, Command, Contents, Item, List, Locate, Open, Place, Save, Shown, System, Unsaved,
+    },
 };
 
 const DRAG: Drag = u64::MAX - 7;
@@ -226,11 +229,20 @@ impl Device {
     }
 
     async fn take(&mut self, to: &Device, paths: Vec<PathBuf>) {
+        self.take_from(to, paths, None).await;
+    }
+
+    /// `folder`: where they are if they were only written for this
+    async fn take_from(&mut self, to: &Device, paths: Vec<PathBuf>, folder: Option<Folder>) {
         // the connection may only just be made
         while !self.at_edge(to).await {
             sleep(Duration::from_millis(20)).await;
         }
-        self.system(system::Event::Caught { drag: DRAG, paths });
+        self.system(system::Event::Caught {
+            drag: DRAG,
+            paths,
+            folder,
+        });
         let take = FrontendRequest::TakeDrag { drag: DRAG };
         assert_eq!(self.request().await, take);
     }
@@ -282,6 +294,21 @@ impl Device {
             }),
         }));
         tell
+    }
+
+    /// An app only takes files on the disk, and need not wait before the drop, as on Windows.
+    fn place(&self) -> (oneshot::Receiver<Vec<PathBuf>>, oneshot::Receiver<bool>) {
+        let ((tell_places, placed), (tell, done)) = (oneshot::channel(), oneshot::channel());
+        self.system(system::Event::Place(Place {
+            drag: DRAG,
+            placed: Box::new(move |places| {
+                let _ = tell_places.send(places);
+            }),
+            done: Box::new(move |ok| {
+                let _ = tell.send(ok);
+            }),
+        }));
+        (placed, done)
     }
 
     /// until no copy for an app is left
@@ -431,6 +458,49 @@ async fn files_and_folders_are_dragged_to_the_other_device() {
     let saved = source.save(0, &source.path("back.txt"));
     assert_eq!(soon(saved).await.unwrap(), Ok(()));
     assert!(is_copied(&source.over().await));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_that_were_only_written_for_the_drag_go_with_it() {
+    for dropped in [true, false] {
+        let (mut source, mut target) = pair().await;
+        let folder = Folder::new(source.copies.path()).unwrap();
+        let picture = folder.path().join("picture.png");
+        fs::write(&picture, "pixels").unwrap();
+        let paths = vec![picture.clone()];
+        source.take_from(&target, paths, Some(folder)).await;
+        target.arrive(&source).await;
+        assert!(picture.exists());
+        if dropped {
+            let place = target.path("picture.png");
+            let saved = target.save(0, &place);
+            target.ended(true).await;
+            assert_eq!(soon(saved).await.unwrap(), Ok(()));
+            assert_eq!(fs::read_to_string(&place).unwrap(), "pixels");
+        } else {
+            target.ended(false).await;
+        }
+        source.no_copies().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_that_were_written_too_late_are_removed() {
+    let (mut source, target) = pair().await;
+    while !source.at_edge(&target).await {
+        sleep(Duration::from_millis(20)).await;
+    }
+    source.system(system::Event::NotCaught { drag: DRAG });
+    let leave = FrontendRequest::LeaveDrag { drag: DRAG };
+    assert_eq!(source.request().await, leave);
+    let folder = Folder::new(source.copies.path()).unwrap();
+    let paths = vec![folder.path().join("picture.png")];
+    source.system(system::Event::Caught {
+        drag: DRAG,
+        paths,
+        folder: Some(folder),
+    });
+    source.no_copies().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -985,12 +1055,55 @@ async fn a_target_that_takes_them_after_the_drop_gets_what_an_app_on_the_way_wan
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_app_is_told_where_the_files_will_be_before_they_are_there() {
+    let (mut source, mut target) = pair().await;
+    let file = source.large("file", RATE / 2);
+    let folder = source.path("folder");
+    fs::create_dir_all(folder.join("deep")).unwrap();
+    fs::write(folder.join("deep/file"), "more").unwrap();
+    source.take(&target, vec![file, folder]).await;
+    target.arrive(&source).await;
+    target.list().await.unwrap();
+
+    let (placed, mut done) = target.place();
+    let places = soon(placed).await.unwrap();
+    assert!(done.try_recv().is_err(), "too fast");
+    let names: Vec<_> = places.iter().map(|p| p.file_name().unwrap()).collect();
+    assert_eq!(names, ["file", "folder"]);
+    // once more
+    let (placed, again) = target.place();
+    assert_eq!(soon(placed).await.unwrap(), places);
+    // It is dropped into a program that reads the contents itself. They are not sent twice.
+    let file = target.open(0);
+    let (file, ()) = tokio::join!(file, async {
+        sleep(Duration::from_millis(20)).await;
+    });
+    let (all, result) = read(file.unwrap()).await;
+    assert_eq!((all.len() as u64, result), (RATE / 2, Ok(())));
+    assert!(soon(done).await.unwrap() && soon(again).await.unwrap());
+    target.ended(true).await;
+    target.finished(Err(Unsaved::Cancelled));
+    for device in [&mut source, &mut target] {
+        let copied = device.over().await;
+        assert!(is_copied(&copied), "{copied:?}");
+    }
+    let deep = fs::read_to_string(places[1].join("deep/file")).unwrap();
+    assert_eq!(deep, "more");
+    // and it may still read, also in folders
+    let (all, _) = read(target.open(3).await.unwrap()).await;
+    assert_eq!(all, b"more");
+    assert!(target.open(9).await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn files_that_take_too_long_are_only_copied_after_the_drop() {
     let (mut source, mut target) = pair().await;
-    let file = source.large("file", 100_000_001);
+    let file = source.large("file", 300_000_001);
     source.take(&target, vec![file]).await;
     target.arrive(&source).await;
     assert_eq!(soon(target.locate(0)).await, Ok(None));
+    let (placed, done) = target.place();
+    assert!(soon(placed).await.is_err() && !soon(done).await.unwrap());
     target.no_copies().await;
     let saved = target.save(0, &target.path("file"));
     target.ended(true).await;
