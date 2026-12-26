@@ -1,6 +1,6 @@
 //! The tray icon: which state to show, and the platypus drawn in code
-//! for each of them. The artwork is `design/icons/platypus/`: the polygons, stroke
-//! widths and colors below are read off its SVGs and PNGs.
+//! for each of them. The one that sits is `design/icons/platypus-menubar-2/11.png`, the
+//! one of the app icon and the colors are from `design/icons/platypus/`.
 
 use std::time::{Duration, Instant};
 
@@ -82,72 +82,105 @@ impl Settle {
     }
 }
 
-/// width and height of the macOS menu bar icon in pixels (18 pt at 2x)
-pub const TEMPLATE_SIZE: u32 = 36;
+/// Width and height of the macOS menu bar icon in pixels. The platypus is as tall as the
+/// icons next to it (16 pt), so it is wider than they are.
+pub const TEMPLATE_SIZE: (u32, u32) = (60, 40);
+/// pixels per point of the macOS menu bar icon
+pub const TEMPLATE_SCALE: f64 = 2.0;
 /// width and height of the Windows tray icon in pixels
 pub const COLOR_SIZE: u32 = 32;
-
-/// The artwork is drawn on a 100×100 canvas, like the SVGs of the pack.
-const CANVAS: f32 = 100.0;
-
-/// `TEMPLATE_SIZE`² RGBA pixels for a macOS template image, which only uses the
-/// alpha channel and recolours the icon to match the menu bar. As in
-/// `menubar-*.svg`: an outline, the slightly larger solid body, or the outline
-/// and an exclamation mark. Stopped is the outline, faded.
-pub fn template_rgba(state: IconState) -> Vec<u8> {
-    let ink = [0, 0, 0];
-    let mut layers = Vec::new();
-    match state {
-        IconState::Idle | IconState::Attention | IconState::Stopped => {
-            layers.push(Layer::new(stroke(&OUTLINE, OUTLINE_WIDTH), ink));
-        }
-        IconState::Active => layers.push(Layer::new(vec![SOLID.to_vec()], ink)),
-    }
-    if state == IconState::Attention {
-        let bang = [(81.0, 9.0, 8.0, 15.0), (81.0, 28.0, 8.0, 7.0)];
-        layers.push(Layer::new(bang.map(rect).to_vec(), ink));
-    }
-    faded(state, render(TEMPLATE_SIZE, CANVAS, &layers))
-}
-
-/// a stopped service looks switched off, as disabled items of both systems do
-fn faded(state: IconState, mut pixels: Vec<u8>) -> Vec<u8> {
-    if state == IconState::Stopped {
-        for pixel in pixels.chunks_mut(4) {
-            pixel[3] = (pixel[3] as u32 * 2 / 5) as u8;
-        }
-    }
-    pixels
-}
 
 const BONE: [u8; 3] = [0xF4, 0xF0, 0xE8];
 const INK: [u8; 3] = [0x18, 0x1B, 0x20];
 
-/// `COLOR_SIZE`² RGBA pixels for the Windows notification area: the bone coloured
-/// platypus with an ink contour (as `tray-*.png`). Active swaps the two; needing
-/// attention adds an exclamation mark badge, and stopped is faded. Both colours are visible on a light
-/// and on a dark taskbar, because each is next to the other.
-pub fn color_rgba(state: IconState) -> Vec<u8> {
-    // the badge below is laid out in pixels
-    const K: f32 = COLOR_SIZE as f32 / CANVAS;
-    let silhouette = scaled(&OUTLINE, K);
-    // paint-order: stroke first, so only the outer half of the stroke shows
-    let (fill, line) = match state {
-        IconState::Active => (INK, BONE),
-        IconState::Idle | IconState::Attention | IconState::Stopped => (BONE, INK),
-    };
-    let mut layers = vec![
-        Layer::new(stroke(&silhouette, CONTOUR_WIDTH * K), line),
-        Layer::new(vec![silhouette], fill),
-    ];
-    if state == IconState::Attention {
-        // a square badge in the empty corner above the snout, on whole pixels
-        layers.push(Layer::new(vec![rect((20.0, 0.0, 12.0, 11.0))], BONE));
-        layers.push(Layer::new(vec![rect((21.0, 1.0, 10.0, 9.0))], INK));
-        let bang = [(25.0, 2.0, 2.0, 4.0), (25.0, 7.0, 2.0, 2.0)];
-        layers.push(Layer::new(bang.map(rect).to_vec(), BONE));
+/// where the parts of an icon are, in its pixels
+struct Layout {
+    /// the platypus' left, top and width
+    platypus: (f32, f32, f32),
+    /// the badge's middle and radius, above the tail
+    badge: (f32, f32, f32),
+    /// width of the line that is left of the platypus when stopped
+    line: f32,
+}
+
+/// The icon of a state in two tones, `mark` and `cut`: the platypus, solid. Controlling the
+/// other computer adds a badge with an arrow, needing attention one with an exclamation
+/// mark. Stopped is an outline.
+fn mark(state: IconState, layout: &Layout, mark: Paint, cut: Paint) -> Vec<Layer> {
+    let (left, top, width) = layout.platypus;
+    if state == IconState::Stopped {
+        // the line's outer edge is where the solid one ends
+        let line = layout.line;
+        let place = Place::new(left + line / 2.0, top + line / 2.0, width - line);
+        let body = place.all(&sitting(false));
+        return vec![
+            Layer::new(vec![body.clone()], cut),
+            Layer::new(stroke(&body, line), mark),
+            Layer::new(vec![place.all(&eye(20.0))], mark),
+        ];
     }
-    faded(state, render(COLOR_SIZE, COLOR_SIZE as f32, &layers))
+    let place = Place::new(left, top, width);
+    let mut layers = vec![
+        Layer::new(vec![place.all(&sitting(true))], mark),
+        Layer::new(vec![place.all(&eye(15.0))], cut),
+    ];
+    let (x, y, r) = layout.badge;
+    let k = r / 7.0;
+    let sign = match state {
+        IconState::Active => vec![
+            rect((x - 4.2 * k, y - 1.2 * k, 5.0 * k, 2.4 * k)),
+            // the head, with its tip to the right
+            vec![
+                (x + 0.2 * k, y - 4.2 * k),
+                (x + 4.8 * k, y),
+                (x + 0.2 * k, y + 4.2 * k),
+            ],
+        ],
+        IconState::Attention => vec![
+            rect((x - 1.3 * k, y - 4.6 * k, 2.6 * k, 5.6 * k)),
+            rect((x - 1.3 * k, y + 2.2 * k, 2.6 * k, 2.6 * k)),
+        ],
+        IconState::Idle | IconState::Stopped => return layers,
+    };
+    layers.push(Layer::new(vec![arc((x, y), r + 2.0, 0.0, 360.0)], cut));
+    layers.push(Layer::new(vec![arc((x, y), r, 0.0, 360.0)], mark));
+    layers.push(Layer::new(sign, cut));
+    layers
+}
+
+/// `TEMPLATE_SIZE` RGBA pixels for a macOS template image, which only uses the
+/// alpha channel and recolours the icon to match the menu bar.
+pub fn template_rgba(state: IconState) -> Vec<u8> {
+    let layout = Layout {
+        platypus: (1.0, 4.0, 58.0),
+        badge: (8.5, 7.5, 7.0),
+        line: 2.6,
+    };
+    let (width, height) = TEMPLATE_SIZE;
+    let layers = mark(state, &layout, Some([0, 0, 0]), None);
+    render((width, height), 1.0, &layers)
+}
+
+/// `COLOR_SIZE`² RGBA pixels for the Windows notification area: the same in bone and
+/// ink, with an ink contour. Both colours are visible on a light and on a dark
+/// taskbar, because each is next to the other. It is a square, so the platypus is
+/// as wide as that.
+pub fn color_rgba(state: IconState) -> Vec<u8> {
+    const CONTOUR: f32 = 1.0;
+    let badged = matches!(state, IconState::Active | IconState::Attention);
+    let layout = Layout {
+        // lower, to leave room for the badge
+        platypus: (CONTOUR, if badged { 13.0 } else { 7.5 }, 30.0),
+        badge: (8.5, 8.5, 6.8),
+        line: 2.0,
+    };
+    let (left, top, width) = layout.platypus;
+    let body = Place::new(left, top, width).all(&sitting(state != IconState::Stopped));
+    let mut contour = stroke(&body, 2.0 * CONTOUR);
+    contour.push(body);
+    let mut layers = vec![Layer::new(contour, Some(INK))];
+    layers.extend(mark(state, &layout, Some(BONE), Some(INK)));
+    render((COLOR_SIZE, COLOR_SIZE), 1.0, &layers)
 }
 
 /// width and height of [`app_rgba`] for the window's icon
@@ -162,10 +195,10 @@ pub fn app_rgba(size: u32) -> Vec<u8> {
     let place = |&(x, y): &Point| (172.0 - PLATE.0 + 6.8 * x, 160.0 - PLATE.0 + 6.8 * y);
     let silhouette = OUTLINE.iter().map(place).collect();
     let layers = [
-        Layer::new(vec![plate], SLATE),
-        Layer::new(vec![silhouette], BONE),
+        Layer::new(vec![plate], Some(SLATE)),
+        Layer::new(vec![silhouette], Some(BONE)),
     ];
-    render(size, PLATE.1, &layers)
+    render((size, size), PLATE.1 / size as f32, &layers)
 }
 
 /// the middle of the plate's two colours
@@ -184,7 +217,7 @@ fn superellipse(size: f32) -> [Point; 128] {
 type Point = (f32, f32);
 
 /// The platypus of `design/icons/platypus/`, 22 vertices on the 100×100 canvas
-/// (`mark.svg`, `menubar-idle.svg`). Drawn as an outline and as the tray icon.
+/// (`mark.svg`), for the app icon.
 const OUTLINE: [Point; 22] = [
     (6.0, 62.0),
     (11.5, 55.5),
@@ -210,42 +243,78 @@ const OUTLINE: [Point; 22] = [
     (10.5, 65.5),
 ];
 
-/// the same animal a little larger, for the solid icon (`menubar-active.svg`):
-/// without a stroke it would look smaller than the outline does
-const SOLID: [Point; 22] = [
-    (3.5, 62.6),
-    (9.3, 55.8),
-    (24.6, 53.2),
-    (33.6, 38.4),
-    (46.3, 33.6),
-    (60.6, 38.4),
-    (69.6, 35.2),
-    (77.0, 39.4),
-    (81.2, 45.2),
-    (96.5, 47.9),
-    (93.3, 53.7),
-    (78.0, 53.7),
-    (66.4, 59.5),
-    (70.1, 66.4),
-    (59.0, 66.4),
-    (54.8, 61.6),
-    (41.5, 61.6),
-    (42.1, 66.4),
-    (31.0, 66.4),
-    (26.2, 62.6),
-    (18.3, 66.4),
-    (8.3, 66.4),
-];
+/// The platypus that sits, on the 512×512 canvas of its picture. Clockwise from its forehead.
+/// An outline has no room for the toes of the hind leg.
+fn sitting(toes: bool) -> Vec<Point> {
+    let mut points = vec![(357.0, 133.0), (392.0, 179.0)];
+    // the bill
+    points.extend(arc((432.0, 179.0), 46.0, 0.0, 90.0));
+    points.extend([
+        (377.0, 225.0),
+        (348.0, 256.0),
+        // the front leg
+        (348.0, 351.5),
+        (376.0, 361.0),
+        (385.0, 379.0),
+        (323.5, 379.0),
+        (293.5, 316.0),
+    ]);
+    if toes {
+        points.extend([(260.0, 352.0), (283.5, 352.0), (296.5, 379.0)]);
+    } else {
+        points.push((263.5, 379.0));
+    }
+    points.push((131.5, 379.0));
+    // the tail
+    points.extend(arc((77.0, 261.5), 44.0, 135.0, 336.0));
+    points.extend([(156.0, 330.0), (156.0, 278.0), (288.5, 133.0)]);
+    points
+}
 
-/// stroke width of the menu bar outline, on the canvas
-const OUTLINE_WIDTH: f32 = 5.4;
-/// Stroke width of the Windows contour, on the canvas, of which only the outer
-/// half shows. It is what `tray-32.png` looks like; `tray-256.png` has a thinner
-/// contour (6.5), which would not hold up at the size of the notification area.
-const CONTOUR_WIDTH: f32 = 9.0;
+/// its eye
+fn eye(radius: f32) -> Vec<Point> {
+    arc((334.5, 180.0), radius, 0.0, 360.0)
+}
 
-fn scaled(points: &[Point], k: f32) -> Vec<Point> {
-    points.iter().map(|&(x, y)| (x * k, y * k)).collect()
+/// where the platypus that sits is drawn
+struct Place {
+    left: f32,
+    top: f32,
+    scale: f32,
+}
+
+impl Place {
+    /// what [`sitting`] spans
+    const LEFT: f32 = 33.0;
+    const TOP: f32 = 133.0;
+    const WIDTH: f32 = 445.0;
+
+    fn new(left: f32, top: f32, width: f32) -> Self {
+        let scale = width / Self::WIDTH;
+        Self { left, top, scale }
+    }
+
+    fn all(&self, points: &[Point]) -> Vec<Point> {
+        let place = |&(x, y): &Point| {
+            (
+                self.left + (x - Self::LEFT) * self.scale,
+                self.top + (y - Self::TOP) * self.scale,
+            )
+        };
+        points.iter().map(place).collect()
+    }
+}
+
+/// part of a circle, clockwise from the right, in degrees; 360 for a whole one
+fn arc((x, y): Point, r: f32, from: f32, to: f32) -> Vec<Point> {
+    let steps = ((to - from) / 9.0).ceil() as usize;
+    let last = if to - from >= 360.0 { steps - 1 } else { steps };
+    let point = |i| {
+        let angle: f32 = from + (to - from) * i as f32 / steps as f32;
+        let (sin, cos) = angle.to_radians().sin_cos();
+        (x + r * cos, y + r * sin)
+    };
+    (0..=last).map(point).collect()
 }
 
 /// a rectangle from its left, top, width and height
@@ -254,8 +323,7 @@ fn rect((left, top, width, height): (f32, f32, f32, f32)) -> Vec<Point> {
     vec![(left, top), (right, top), (right, bottom), (left, bottom)]
 }
 
-/// SVG's default `stroke-miterlimit` is 4; the pack sets 2, which bevels the
-/// sharpest corners (below 60°) instead of letting them spike
+/// Bevels the sharpest corners (below 60°) instead of letting them spike
 const MITER_LIMIT: f32 = 2.0;
 
 /// A closed polygon's outline `width` wide with mitred corners, as polygons that
@@ -305,15 +373,18 @@ fn stroke(points: &[Point], width: f32) -> Vec<Vec<Point>> {
     shapes
 }
 
+/// a color, or nothing: what is below is cut out
+type Paint = Option<[u8; 3]>;
+
 /// shapes of one color; a later layer covers the earlier ones
 struct Layer {
     shapes: Vec<Vec<Point>>,
-    color: [u8; 3],
+    paint: Paint,
 }
 
 impl Layer {
-    fn new(shapes: Vec<Vec<Point>>, color: [u8; 3]) -> Self {
-        Self { shapes, color }
+    fn new(shapes: Vec<Vec<Point>>, paint: Paint) -> Self {
+        Self { shapes, paint }
     }
 
     fn contains(&self, x: f32, y: f32) -> bool {
@@ -338,23 +409,23 @@ fn inside(polygon: &[Point], x: f32, y: f32) -> bool {
 /// samples per pixel and axis
 const SAMPLES: u32 = 8;
 
-/// Rasterize `layers`, drawn on a `view`-unit square, into `size`² antialiased
-/// RGBA pixels (straight alpha).
-fn render(size: u32, view: f32, layers: &[Layer]) -> Vec<u8> {
-    let scale = view / size as f32;
+/// Rasterize `layers` into antialiased RGBA pixels (straight alpha), each of which is
+/// `scale` units wide and high.
+fn render((width, height): (u32, u32), scale: f32, layers: &[Layer]) -> Vec<u8> {
     let step = 1.0 / SAMPLES as f32;
-    let mut pixels = Vec::with_capacity((size * size * 4) as usize);
-    for py in 0..size {
-        for px in 0..size {
+    let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+    for py in 0..height {
+        for px in 0..width {
             let mut hits = 0u32;
             let mut sum = [0u32; 3];
             for sy in 0..SAMPLES {
                 for sx in 0..SAMPLES {
                     let x = (px as f32 + (sx as f32 + 0.5) * step) * scale;
                     let y = (py as f32 + (sy as f32 + 0.5) * step) * scale;
-                    if let Some(layer) = layers.iter().rev().find(|l| l.contains(x, y)) {
+                    let layer = layers.iter().rev().find(|l| l.contains(x, y));
+                    if let Some(color) = layer.and_then(|l| l.paint) {
                         hits += 1;
-                        for (sum, c) in sum.iter_mut().zip(layer.color) {
+                        for (sum, c) in sum.iter_mut().zip(color) {
                             *sum += c as u32;
                         }
                     }
@@ -594,11 +665,12 @@ mod tests {
     fn the_template_images_are_black_alpha_masks() {
         for state in STATES {
             let pixels = template_rgba(state);
-            assert_eq!(pixels.len(), (TEMPLATE_SIZE * TEMPLATE_SIZE * 4) as usize);
+            let (width, height) = TEMPLATE_SIZE;
+            assert_eq!(pixels.len(), (width * height * 4) as usize);
             assert!(pixels.chunks(4).all(|p| p[..3] == [0, 0, 0]));
             assert!(pixels.chunks(4).any(|p| p[3] == 0));
-            let solid = pixels.chunks(4).any(|p| p[3] == u8::MAX);
-            assert_eq!(solid, state != IconState::Stopped, "{state:?}");
+            // also when stopped: faded, it was hardly visible
+            assert!(pixels.chunks(4).any(|p| p[3] == u8::MAX), "{state:?}");
             // antialiased edges
             assert!(pixels.chunks(4).any(|p| p[3] > 0 && p[3] < u8::MAX));
         }
@@ -627,46 +699,46 @@ mod tests {
     }
 
     #[test]
-    fn the_template_has_an_outline_or_a_solid_body() {
-        // the middle of the body: hollow when idle, filled when active
-        let (x, y) = (14, 20);
-        let idle = template_rgba(IconState::Idle);
-        let active = template_rgba(IconState::Active);
-        assert_eq!(alpha(&idle, TEMPLATE_SIZE, x, y), 0);
-        assert_eq!(alpha(&active, TEMPLATE_SIZE, x, y), u8::MAX);
-        // the mark is there only when attention is needed, and not in the body
-        let attention = template_rgba(IconState::Attention);
-        assert_eq!(alpha(&idle, TEMPLATE_SIZE, 30, 5), 0);
-        assert_eq!(alpha(&attention, TEMPLATE_SIZE, 30, 5), u8::MAX);
-        assert_eq!(alpha(&attention, TEMPLATE_SIZE, x, y), 0);
+    fn the_template_is_as_tall_as_other_icons_and_hollow_when_stopped() {
+        let [idle, active, attention, stopped] = STATES.map(template_rgba);
+        let (width, height) = TEMPLATE_SIZE;
+        let at = |pixels: &[u8], x, y| alpha(pixels, width, x, y);
+        // 16 points; the line of the outline adds half a point
+        for (pixels, rows) in [(&idle, 32), (&stopped, 33)] {
+            let seen = |&y: &u32| (0..width).any(|x| at(pixels, x, y) > 127);
+            assert_eq!((0..height).filter(seen).count(), rows);
+        }
+        // the body, and the eye in it
+        assert_eq!([at(&idle, 30, 24), at(&idle, 40, 10)], [u8::MAX, 0]);
+        assert_eq!([at(&stopped, 30, 24), at(&stopped, 40, 10)], [0, u8::MAX]);
+        // the badge is above the tail and has a sign in it
+        assert_eq!(at(&idle, 3, 7), 0);
+        assert_eq!([at(&active, 3, 7), at(&attention, 3, 7)], [u8::MAX; 2]);
+        assert_eq!([at(&active, 6, 7), at(&attention, 6, 7)], [0, u8::MAX]);
     }
 
     #[test]
-    fn the_color_icon_is_bone_with_an_ink_contour() {
-        let size = COLOR_SIZE;
+    fn the_color_icon_is_bone_and_ink_with_an_ink_contour() {
+        let [idle, active, _, stopped] = STATES.map(color_rgba);
         let at = |pixels: &[u8], x: u32, y: u32| {
-            let i = ((y * size + x) * 4) as usize;
+            let i = ((y * COLOR_SIZE + x) * 4) as usize;
             [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
         };
-        let idle = color_rgba(IconState::Idle);
-        let active = color_rgba(IconState::Active);
-        // inside the body; the corner is empty
-        let (x, y) = (14, 17);
-        assert_eq!(at(&idle, x, y), [0xF4, 0xF0, 0xE8, 255]);
-        assert_eq!(at(&active, x, y), [0x18, 0x1B, 0x20, 255]);
-        assert_eq!(at(&idle, 0, 31)[3], 0);
-        // the badge sits in the corner that is empty otherwise
-        let attention = color_rgba(IconState::Attention);
-        assert_eq!(at(&idle, 24, 3)[3], 0);
-        assert_eq!(at(&attention, 23, 3), [0x18, 0x1B, 0x20, 255]);
-        assert_eq!(at(&attention, 26, 4), [0xF4, 0xF0, 0xE8, 255]);
+        let [bone, ink] = [BONE, INK].map(|c| [c[0], c[1], c[2], u8::MAX]);
+        // the body, below it the contour, and nothing around it
+        assert_eq!([at(&idle, 15, 18), at(&stopped, 15, 18)], [bone, ink]);
+        for pixels in [&idle, &stopped] {
+            assert_eq!(at(pixels, 15, 25)[..3], INK);
+            assert_eq!(at(pixels, 2, 2)[3], 0);
+        }
+        assert_eq!(at(&active, 4, 6), bone);
     }
 
     #[test]
     fn stroke_corners_are_mitred() {
         // a square's outline, 2 wide, around (2..10): the corner is square
         let square = [(2.0, 2.0), (10.0, 2.0), (10.0, 10.0), (2.0, 10.0)];
-        let layer = Layer::new(stroke(&square, 2.0), [0, 0, 0]);
+        let layer = Layer::new(stroke(&square, 2.0), Some([0, 0, 0]));
         assert!(layer.contains(1.1, 1.1));
         assert!(layer.contains(10.9, 10.9));
         assert!(layer.contains(6.0, 1.1));
@@ -678,7 +750,7 @@ mod tests {
     fn a_sharp_corner_is_bevelled_not_spiked() {
         // a 30° tip would reach 1/sin(15°) = 3.9 stroke widths out when mitred
         let tip = [(0.0, 0.0), (10.0, -2.7), (10.0, 2.7)];
-        let layer = Layer::new(stroke(&tip, 2.0), [0, 0, 0]);
+        let layer = Layer::new(stroke(&tip, 2.0), Some([0, 0, 0]));
         assert!(!layer.contains(-0.5, 0.0));
         assert!(layer.contains(-0.2, 0.0));
     }
