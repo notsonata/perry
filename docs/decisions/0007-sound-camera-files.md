@@ -13,7 +13,7 @@
 | Camera | `MFCreateVirtualCamera` with our own media source, one administrator prompt | not without a paid Apple account (and the PC has no camera) |
 | Files | yes | yes |
 
-Steam's virtual microphone works cleanly only in WASAPI exclusive mode and in the microphone's own format (44.1 kHz, mono, 32-bit integer on the PC). Shared mode is garbage. It adds 10 to 23 ms.
+Steam's virtual microphone works cleanly only in WASAPI exclusive mode and in the microphone's own format (44.1 kHz, mono, 32-bit integer on the PC). Shared mode is garbage. It adds 10 to 23 ms. (Also only with parts of 16 ms or more, as found on 2026-12-26: [ADR 0011](0011-microphones.md).)
 
 ## Decision
 
@@ -22,7 +22,7 @@ Steam's virtual microphone works cleanly only in WASAPI exclusive mode and in th
 3. **Own connections.** Media and files each use a QUIC connection (`quinn`, TLS 1.3) of their own, with the existing certificate and the list of allowed devices. The PC opens it to a second UDP port on the Mac, so its firewall needs no new rule; other pairs try both directions. The input connection only carries a small announcement with the ports. Separate sockets also allow separate priorities on the Wi-Fi: input and sound high, video lower, files in the background with a rate cap.
 4. **No general channel mechanism.** QUIC has streams, datagrams and flow control. Shared are only dialling, authentication and the announcement.
 5. **Consent.** The machine a microphone, camera, sound or file comes from or goes to decides, for each device, and everything is off until the user turns it on there. These switches are kept by the app. They are never taken over `lan-mouse-ipc` (any program on the PC can use that port) nor from another device's "Sync settings".
-6. **Visible.** While a microphone or camera is in use, both machines show it. Capture stops on disconnect, lock, sleep and when the approval is taken back, and a microphone does not start again silently.
+6. **Visible.** While a microphone or camera is in use, both machines show it. Capture stops on disconnect, lock, sleep and when the approval is taken back, and a microphone does not start again silently ([ADR 0011](0011-microphones.md): except after a short disconnect).
 7. **No loops.** Each side leaves out what it plays itself for the other one when it captures sound. Headphones are recommended when a microphone and the speakers are shared at the same time. BlackHole must not be the Mac's output while it is used as a microphone.
 8. **Files are dragged across the edge, without a "Send files" step** (the user, 2026-12-16: "drag and drop thru the windows. we can have a placeholder first and when the user drops we can initiate the upload"). Crossing sends only an offer: names, kinds and sizes. The other machine shows it under the pointer at once and drags it on as its own. Only a drop asks for the contents, and the files appear where they were dropped and fill up. Programs that insist on finished files get them by way of Downloads. Copies only. Names are cleaned, links are not followed, files are written under a temporary name, get the system's "from the internet" mark and are never opened.
 9. **Camera:** hardware H.264 from the start. Single pictures (MJPEG) would lose about three of four at 2% loss.

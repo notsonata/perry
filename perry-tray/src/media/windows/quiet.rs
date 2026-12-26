@@ -12,15 +12,15 @@ use std::{
 
 use perry_tray::paths;
 use windows::Win32::{
-    Media::Audio::{
-        Endpoints::IAudioEndpointVolume, IMMDevice, IMMDeviceEnumerator, MMDeviceEnumerator,
-        eConsole, eRender,
-    },
-    System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree},
+    Media::Audio::{Endpoints::IAudioEndpointVolume, IMMDevice, eRender},
+    System::Com::CLSCTX_ALL,
 };
 use windows_core::{HSTRING, Result};
 
-use super::Com;
+use super::{
+    Com,
+    devices::{default_device, devices},
+};
 
 /// how often to look whether another device is the default
 const LOOK: Duration = Duration::from_millis(500);
@@ -63,7 +63,7 @@ impl Quiet {
     }
 
     fn update(&mut self) -> Result<()> {
-        let (device, id) = default_device()?;
+        let (device, id) = default_device(eRender)?;
         match &self.state {
             State::Theirs(theirs) if *theirs == id => return Ok(()),
             State::Muted(muted) if muted.id == id => {
@@ -172,22 +172,6 @@ fn forget() {
     }
 }
 
-fn devices() -> Result<IMMDeviceEnumerator> {
-    // SAFETY: COM was started on this thread
-    unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
-}
-
-fn default_device() -> Result<(IMMDevice, String)> {
-    // SAFETY: plain calls; the text is freed after it was copied
-    unsafe {
-        let device = devices()?.GetDefaultAudioEndpoint(eRender, eConsole)?;
-        let text = device.GetId()?;
-        let id = text.to_string();
-        CoTaskMemFree(Some(text.0.cast()));
-        Ok((device, id.unwrap_or_default()))
-    }
-}
-
 fn volume(device: &IMMDevice) -> Result<IAudioEndpointVolume> {
     // SAFETY: a plain call
     unsafe { device.Activate(CLSCTX_ALL, None) }
@@ -201,7 +185,7 @@ mod tests {
     #[ignore = "needs an output, and mutes it for a second"]
     fn the_speakers_are_muted_and_turned_on_again() {
         let _com = Com::start().unwrap();
-        let (device, id) = default_device().unwrap();
+        let (device, id) = default_device(eRender).unwrap();
         let volume = volume(&device).unwrap();
         let is_muted = || unsafe { volume.GetMute() }.unwrap().as_bool();
         let mute = |muted: bool| unsafe { volume.SetMute(muted, std::ptr::null()) }.unwrap();

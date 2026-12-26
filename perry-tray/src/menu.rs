@@ -4,7 +4,7 @@
 use lan_mouse_ipc::{ClientHandle, ClipboardStatus, Status};
 
 use crate::{
-    control::{Output, Page, Place, Sound},
+    control::{OtherMicrophone, Output, Page, Place, Sound},
     state::{Connection, Health, Process, State},
 };
 
@@ -19,6 +19,10 @@ pub enum Action {
     PlaySoundOn(Output),
     /// ask the device with this fingerprint to play its sound there
     PlaySoundOf(String, Place),
+    /// let the device with this fingerprint use the microphone of this computer, or none
+    OfferMicrophone(Option<String>),
+    /// do not use the microphone of the device with this fingerprint any more
+    StopMicrophoneOf(String),
     /// open the System Settings pane for access to what other apps copied
     GrantClipboard,
     /// open the Accessibility pane of System Settings
@@ -206,10 +210,12 @@ fn clipboard_entry(status: ClipboardStatus) -> Option<Entry> {
 
 const HERE: &str = if cfg!(windows) { "This PC" } else { "This Mac" };
 
-/// Where the sound of each device is played. Nothing before there is another one.
+/// Where the sound of each device is played, and who may use the microphone. Nothing before
+/// there is another one.
 fn sound_entries(state: &State, sound: &Sound) -> Vec<Entry> {
     let settings = &sound.settings;
-    if !settings.shared || sound.links.is_empty() && settings.output == Output::Here {
+    let is_first = settings.output == Output::Here && settings.microphone.is_none();
+    if !settings.shared || sound.links.is_empty() && is_first {
         return vec![];
     }
     let mut entries = vec![];
@@ -217,6 +223,16 @@ fn sound_entries(state: &State, sound: &Sound) -> Vec<Entry> {
         entries.push(Entry::Label(format!("Problem: {}", shortened(problem))));
     }
     let this = if cfg!(windows) { "this PC" } else { "this Mac" };
+    // whoever speaks near it has to be able to see this
+    for link in &sound.links {
+        let name = state.name_of(&link.device);
+        if link.listens {
+            entries.push(Entry::Label(format!("Microphone on: {name} is listening")));
+        }
+        if link.microphone == OtherMicrophone::InUse {
+            entries.push(Entry::Label(format!("Microphone of {name} is on")));
+        }
+    }
     entries.push(Entry::Label(format!("Play {this}’s sound on")));
     entries.extend(sound.outputs().into_iter().map(|(output, is_there)| {
         let label = match &output {
@@ -246,6 +262,30 @@ fn sound_entries(state: &State, sound: &Sound) -> Vec<Entry> {
             enabled: place != Place::Elsewhere,
             action: Action::PlaySoundOf(link.device.clone(), place),
         }));
+    }
+    entries.push(Entry::Label(format!("Use {this}’s microphone on")));
+    entries.extend(sound.listeners().into_iter().map(|(listener, is_there)| {
+        let label = match &listener {
+            None => "No other device".to_owned(),
+            Some(device) if is_there => state.name_of(device),
+            Some(device) => format!("{} (not connected)", state.name_of(device)),
+        };
+        Entry::Check {
+            label,
+            checked: listener == settings.microphone,
+            // it can always be taken back
+            enabled: is_there,
+            action: Action::OfferMicrophone(listener),
+        }
+    }));
+    for link in &sound.links {
+        if link.microphone != OtherMicrophone::Private {
+            let name = state.name_of(&link.device);
+            entries.push(item(
+                format!("Stop using {name}’s microphone"),
+                Action::StopMicrophoneOf(link.device.clone()),
+            ));
+        }
     }
     entries
 }
@@ -762,29 +802,83 @@ mod tests {
         let (labels, checked) = entries(&sound);
         let own = format!("’s sound on|{HERE}|{pc}|Everywhere|Play the sound of");
         assert!(labels.contains(&own), "{labels}");
-        let others = format!("Play the sound of {pc} on|{pc}|{HERE}|Everywhere|-");
+        let others = format!("Play the sound of {pc} on|{pc}|{HERE}|Everywhere|Use ");
         assert!(labels.contains(&others), "{labels}");
         let itself = (Action::PlaySoundOf(PC.to_owned(), Place::Itself), true);
+        let nobody = (Action::OfferMicrophone(None), true);
         assert_eq!(
             checked,
-            [(Action::PlaySoundOn(Output::Here), true), itself.clone()]
+            [
+                (Action::PlaySoundOn(Output::Here), true),
+                itself.clone(),
+                nobody.clone()
+            ]
         );
 
         sound.settings.output = Output::Only(PC.to_owned());
         let only = Action::PlaySoundOn(sound.settings.output.clone());
-        assert_eq!(entries(&sound).1, [(only.clone(), true), itself]);
+        assert_eq!(
+            entries(&sound).1,
+            [(only.clone(), true), itself, nobody.clone()]
+        );
         sound.links[0].output = Place::Elsewhere;
-        assert!(entries(&sound).0.contains("Everywhere|Another device|-"));
+        assert!(entries(&sound).0.contains("Everywhere|Another device|Use "));
         // it is still what is chosen
         sound.links.clear();
         let (labels, checked) = entries(&sound);
-        assert!(labels.contains(&format!("|{pc} (not connected)|Everywhere|-")));
-        assert_eq!(checked, [(only, false)]);
+        assert!(labels.contains(&format!("|{pc} (not connected)|Everywhere|Use ")));
+        assert_eq!(checked, [(only, false), nobody]);
         sound.settings.output = Output::Here;
         assert!(
             !entries(&sound).0.contains("sound"),
             "there is nothing to choose"
         );
+    }
+
+    #[test]
+    fn a_microphone_that_is_on_is_shown() {
+        const PC: &str = "ab:cd:ef:01:02";
+        let pc = "Device ab:cd:ef:01";
+        let menu = |sound: &Sound| {
+            let mut state = running();
+            state.set_sound(sound.clone());
+            menu_model(&state, true)
+        };
+        let mut sound = Sound::default();
+        sound.settings.shared = true;
+        sound.links.push(SoundLink {
+            device: PC.to_owned(),
+            ..Default::default()
+        });
+        let offer = Action::OfferMicrophone(Some(PC.to_owned()));
+        let is_offered = |menu: &[Entry]| {
+            menu.iter().any(|entry| {
+                matches!(entry, Entry::Check { checked: true, action, .. } if *action == offer)
+            })
+        };
+        let first = menu(&sound);
+        let labels_of = |menu: &[Entry]| labels(menu).join("|");
+        assert!(labels_of(&first).contains(&format!("’s microphone on|No other device|{pc}|")));
+        assert!(!is_offered(&first));
+        assert!(!labels_of(&first).contains("listening"));
+        assert!(!labels_of(&first).contains("Stop using"));
+
+        sound.settings.microphone = Some(PC.to_owned());
+        sound.links[0].listens = true;
+        sound.links[0].microphone = OtherMicrophone::InUse;
+        let both = menu(&sound);
+        assert!(is_offered(&both));
+        for text in [
+            format!("Microphone on: {pc} is listening"),
+            format!("Microphone of {pc} is on"),
+            format!("Stop using {pc}’s microphone"),
+        ] {
+            assert!(labels_of(&both).contains(&text), "{text}");
+        }
+        // it can be taken back while the device is away
+        sound.links.clear();
+        let away = labels_of(&menu(&sound));
+        assert!(away.contains(&format!("|No other device|{pc} (not connected)")));
     }
 
     #[test]

@@ -61,6 +61,10 @@ pub enum ToApp {
         device: String,
         on: Place,
     },
+    /// let the device with this fingerprint use the microphone of this computer, or none
+    OfferMicrophone(Option<String>),
+    /// do not use the microphone of the device with this fingerprint any more
+    StopMicrophoneOf(String),
     /// do not ask about the device with this fingerprint again until Perry is started anew
     IgnoreDevice(String),
     Relaunch,
@@ -275,6 +279,9 @@ pub enum Place {
 pub struct SoundSettings {
     pub shared: bool,
     pub output: Output,
+    /// The device with this fingerprint may use the microphone of this computer. Can only be
+    /// chosen here.
+    pub microphone: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -287,6 +294,8 @@ pub enum ToMedia {
         device: String,
         on: Place,
     },
+    /// tell the device with this fingerprint that its microphone is not to be used here
+    StopMicrophoneOf(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -297,6 +306,10 @@ pub enum FromMedia {
     Problem(Option<String>),
     /// where the sound of this computer is played was chosen on another device
     Chosen(Output),
+    /// what programs on this computer can choose to use the microphone of another device
+    VirtualMicrophone(Option<VirtualMicrophone>),
+    /// the other device does not want the microphone of this computer any more
+    MicrophoneStopped,
 }
 
 /// a connected device that shares sound
@@ -310,6 +323,47 @@ pub struct SoundLink {
     pub heard_there: bool,
     /// something of it is to be heard here
     pub heard_here: bool,
+    /// its microphone, for the programs here
+    pub microphone: OtherMicrophone,
+    /// the microphone of this computer is on, as a program there listens to it
+    pub listens: bool,
+    /// what programs there can choose to use the microphone of this computer
+    pub virtual_microphone: Option<VirtualMicrophone>,
+}
+
+/// the microphone of another device
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OtherMicrophone {
+    /// it may not be used here
+    #[default]
+    Private,
+    /// it is off until a program here listens to it
+    Offered,
+    /// a program here listens to it
+    InUse,
+    /// A program here listens, but that device was locked meanwhile. It stays off until a
+    /// program begins to listen anew.
+    Locked,
+}
+
+/// A device without hardware: what is played into it comes out as from a microphone. Not
+/// Perry's own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VirtualMicrophone {
+    BlackHole,
+    Steam,
+    Cable,
+}
+
+impl VirtualMicrophone {
+    /// what the programs call it
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::BlackHole => "BlackHole 2ch",
+            Self::Steam => "Microphone (Steam Streaming Microphone)",
+            Self::Cable => "CABLE Output (VB-Audio Virtual Cable)",
+        }
+    }
 }
 
 /// Sound between devices, as the window and the menu show it.
@@ -318,6 +372,8 @@ pub struct Sound {
     pub settings: SoundSettings,
     pub links: Vec<SoundLink>,
     pub problem: Option<String>,
+    /// what programs here can choose to use the microphone of another device
+    pub virtual_microphone: Option<VirtualMicrophone>,
 }
 
 impl Sound {
@@ -333,6 +389,18 @@ impl Sound {
         }
         outputs.push((Output::Everywhere, true));
         outputs
+    }
+
+    /// Who can be given the microphone of this computer, where `None` is nobody, and whether
+    /// it is there.
+    pub fn listeners(&self) -> Vec<(Option<String>, bool)> {
+        let mut listeners = vec![(None, true)];
+        listeners.extend(self.links.iter().map(|l| (Some(l.device.clone()), true)));
+        let chosen = &self.settings.microphone;
+        if listeners.iter().all(|(listener, _)| listener != chosen) {
+            listeners.push((chosen.clone(), false));
+        }
+        listeners
     }
 }
 

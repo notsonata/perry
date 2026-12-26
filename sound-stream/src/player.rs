@@ -194,6 +194,7 @@ impl Source {
             stream,
             number,
             frames,
+            ..
         } = packet;
         if self.stream != Some(*stream) {
             // one from the stream before that was overtaken

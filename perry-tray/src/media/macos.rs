@@ -1,5 +1,8 @@
 //! Core Audio.
 
+mod device;
+mod microphone;
+mod permission;
 mod tap;
 
 use std::{
@@ -14,9 +17,10 @@ use objc2_audio_toolbox::{
     AURenderCallbackStruct, AudioComponentDescription, AudioComponentFindNext,
     AudioComponentInstanceDispose, AudioComponentInstanceNew, AudioOutputUnitStart,
     AudioOutputUnitStop, AudioUnit, AudioUnitInitialize, AudioUnitPropertyID,
-    AudioUnitRenderActionFlags, AudioUnitSetProperty, AudioUnitUninitialize,
-    kAudioUnitManufacturer_Apple, kAudioUnitProperty_SetRenderCallback,
-    kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, kAudioUnitSubType_DefaultOutput,
+    AudioUnitRenderActionFlags, AudioUnitScope, AudioUnitSetProperty, AudioUnitUninitialize,
+    kAudioOutputUnitProperty_CurrentDevice, kAudioUnitManufacturer_Apple,
+    kAudioUnitProperty_SetRenderCallback, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Global,
+    kAudioUnitScope_Input, kAudioUnitSubType_DefaultOutput, kAudioUnitSubType_HALOutput,
     kAudioUnitType_Output,
 };
 use objc2_core_audio_types::{
@@ -25,7 +29,9 @@ use objc2_core_audio_types::{
 };
 use sound_stream::RATE;
 
-use super::system::{Control, Fill, Heard, Running, System, Trouble, run};
+use objc2_core_audio::AudioObjectID;
+
+use super::system::{Fill, Heard, Running, System, Trouble, Watch, run};
 
 pub struct Mac;
 
@@ -42,7 +48,7 @@ impl System for Mac {
     fn play(&self, mut fill: Fill, trouble: Trouble) -> Running {
         run("playing sound", trouble, move |control| {
             // dropped before `fill` can be used again
-            let _output = Output::start(&mut fill)?;
+            let _output = Output::start(&mut fill, None)?;
             let _playing = Playing::new();
             control.works();
             while !control.stopped_within(Duration::from_secs(3600)) {}
@@ -53,6 +59,47 @@ impl System for Mac {
     /// only what the other programs play
     fn quiet_is_for_all(&self) -> bool {
         false
+    }
+
+    fn listen(&self, mut heard: Heard, trouble: Trouble) -> Running {
+        run("listening", trouble, move |control| {
+            // somebody speaks
+            let _playing = Playing::new();
+            microphone::listen(&mut heard, control)
+        })
+    }
+
+    fn ask_to_listen(&self) {
+        // whether it is allowed is told when it is needed
+        let _ = permission::MICROPHONE.check();
+    }
+
+    fn speak(&self, mut fill: Fill, trouble: Trouble) -> Running {
+        run("passing on a microphone", trouble, move |control| {
+            loop {
+                let device = microphone::free_blackhole()?;
+                let _output = Output::start(&mut fill, Some(device))?;
+                let _playing = Playing::new();
+                control.works();
+                // it may become the output of the Mac
+                while microphone::free_blackhole()? == device {
+                    if control.stopped_within(Duration::from_secs(1)) {
+                        return Ok(());
+                    }
+                }
+            }
+        })
+    }
+
+    fn watch(&self, report: Watch) -> Running {
+        run("watching the programs", Box::new(|_| {}), move |control| {
+            microphone::watch(&report, control);
+            Ok(())
+        })
+    }
+
+    fn is_locked(&self) -> bool {
+        microphone::is_locked()
     }
 }
 
@@ -104,11 +151,15 @@ fn check(what: &str, status: i32) -> Result<(), String> {
 }
 
 impl Output {
-    /// `fill` is used until this is dropped, which has to happen before it is used otherwise.
-    fn start(fill: &mut Fill) -> Result<Self, String> {
+    /// On the default device, or on this one. `fill` is used until this is dropped, which has
+    /// to happen before it is used otherwise.
+    fn start(fill: &mut Fill, device: Option<AudioObjectID>) -> Result<Self, String> {
         let description = AudioComponentDescription {
             componentType: kAudioUnitType_Output,
-            componentSubType: kAudioUnitSubType_DefaultOutput,
+            componentSubType: match device {
+                None => kAudioUnitSubType_DefaultOutput,
+                Some(_) => kAudioUnitSubType_HALOutput,
+            },
             componentManufacturer: kAudioUnitManufacturer_Apple,
             componentFlags: 0,
             componentFlagsMask: 0,
@@ -125,6 +176,10 @@ impl Output {
         check("cannot open the output", status)?;
         // disposes of it from here on
         let output = Self { unit };
+        if let Some(device) = device {
+            let property = kAudioOutputUnitProperty_CurrentDevice;
+            output.set_in(kAudioUnitScope_Global, property, &device)?;
+        }
         output.set(kAudioUnitProperty_StreamFormat, &FORMAT)?;
         let callback = AURenderCallbackStruct {
             inputProc: Some(render),
@@ -140,12 +195,21 @@ impl Output {
     }
 
     fn set<T>(&self, property: AudioUnitPropertyID, value: &T) -> Result<(), String> {
+        self.set_in(kAudioUnitScope_Input, property, value)
+    }
+
+    fn set_in<T>(
+        &self,
+        scope: AudioUnitScope,
+        property: AudioUnitPropertyID,
+        value: &T,
+    ) -> Result<(), String> {
         // SAFETY: the value has the type of the property, and is copied
         let status = unsafe {
             AudioUnitSetProperty(
                 self.unit,
                 property,
-                kAudioUnitScope_Input,
+                scope,
                 0,
                 std::ptr::from_ref(value).cast(),
                 size_of::<T>() as u32,

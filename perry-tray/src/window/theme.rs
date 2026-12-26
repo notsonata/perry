@@ -499,7 +499,16 @@ fn title(ui: &mut Ui, text: &str) {
 
 /// small explanation below a title or a group
 pub fn note(ui: &mut Ui, text: &str) {
-    ui.add(Label::new(RichText::new(text).small().weak()).wrap());
+    coloured_note(ui, text, None);
+}
+
+pub fn coloured_note(ui: &mut Ui, text: &str, colour: Option<Color32>) {
+    let text = RichText::new(text).small();
+    let text = match colour {
+        Some(colour) => text.color(colour),
+        None => text.weak(),
+    };
+    ui.add(Label::new(text).wrap());
 }
 
 /// A box around settings that belong together.

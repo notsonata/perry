@@ -56,6 +56,7 @@ mod tests {
                         sound: SoundSettings {
                             shared: !drag_files,
                             output: Output::Only("aa:bb".to_owned()),
+                            microphone: stopped.then(|| "cc:dd".to_owned()),
                         },
                     };
                     assert_eq!(Settings::decode(&settings.encode()), Some(settings));

@@ -11,7 +11,9 @@ use std::{
 
 use lan_mouse_ipc::{FrontendEvent, FrontendRequest, HelperPeer};
 use peer_link::Identity;
-use perry_tray::control::{FromMedia, Output, Place, SoundLink, SoundSettings, ToMedia};
+use perry_tray::control::{
+    FromMedia, OtherMicrophone, Output, Place, SoundLink, SoundSettings, ToMedia, VirtualMicrophone,
+};
 use sound_stream::RATE;
 use tokio::{
     sync::mpsc::{UnboundedReceiver, unbounded_channel},
@@ -21,7 +23,7 @@ use tokio::{
 use super::{
     Event, Events,
     engine::{Engine, Options},
-    system::{Fill, Heard, Running, System, Trouble, run},
+    system::{Fill, Heard, Running, System, Trouble, Watch, Watched, run},
 };
 use crate::helper::service;
 
@@ -40,6 +42,14 @@ struct Fake {
     quiet: AtomicBool,
     quiet_is_for_all: AtomicBool,
     played: Mutex<Vec<f32>>,
+    /// the microphone is on
+    listening: AtomicBool,
+    /// a program listens to the virtual microphone, and gets this
+    program: AtomicBool,
+    speaking: AtomicBool,
+    spoken: Mutex<Vec<f32>>,
+    locked: AtomicBool,
+    asked: AtomicBool,
 }
 
 /// sets it as long as this is there
@@ -59,17 +69,76 @@ impl Drop for Set {
 }
 
 impl System for FakeSystem {
+    fn record(&self, heard: Heard, quiet: Arc<AtomicBool>, trouble: Trouble) -> Running {
+        self.tone(1., heard, quiet, trouble, |fake| &fake.recording)
+    }
+
+    fn play(&self, fill: Fill, trouble: Trouble) -> Running {
+        self.output(fill, trouble, |fake| &fake.playing, |fake| &fake.played)
+    }
+
+    fn quiet_is_for_all(&self) -> bool {
+        self.0.quiet_is_for_all.load(Relaxed)
+    }
+
+    /// half as loud, to tell them apart
+    fn listen(&self, heard: Heard, trouble: Trouble) -> Running {
+        self.tone(0.5, heard, Arc::default(), trouble, |fake| &fake.listening)
+    }
+
+    fn ask_to_listen(&self) {
+        self.0.asked.store(true, Relaxed);
+    }
+
+    fn speak(&self, fill: Fill, trouble: Trouble) -> Running {
+        self.output(fill, trouble, |fake| &fake.speaking, |fake| &fake.spoken)
+    }
+
+    fn watch(&self, report: Watch) -> Running {
+        let fake = self.0.clone();
+        run("watching", Box::new(|_| {}), move |control| {
+            let mut last = None;
+            loop {
+                let watched = Watched {
+                    microphone: Some(VirtualMicrophone::Cable),
+                    used: fake.program.load(Relaxed),
+                };
+                if last.replace(watched) != Some(watched) {
+                    report(watched);
+                }
+                if control.stopped_within(TEN) {
+                    return Ok(());
+                }
+            }
+        })
+    }
+
+    fn is_locked(&self) -> bool {
+        self.0.locked.load(Relaxed)
+    }
+}
+
+impl FakeSystem {
     /// a tone of 480 Hz
-    fn record(&self, mut heard: Heard, quiet: Arc<AtomicBool>, trouble: Trouble) -> Running {
+    fn tone(
+        &self,
+        volume: f32,
+        mut heard: Heard,
+        quiet: Arc<AtomicBool>,
+        trouble: Trouble,
+        which: fn(&Fake) -> &AtomicBool,
+    ) -> Running {
         let fake = self.0.clone();
         run("recording", trouble, move |control| {
             if fake.broken.load(Relaxed) {
                 return Err("no device".to_owned());
             }
-            let _set = Set::new(&fake, |fake| &fake.recording);
+            let _set = Set::new(&fake, which);
             control.works();
             let tone: Vec<_> = (0..BLOCK)
-                .map(|i| [((i as f32 * 480. * 2. * PI / RATE as f32).sin() * 8192.) as i16; 2])
+                .map(|i| {
+                    [((i as f32 * 480. * 2. * PI / RATE as f32).sin() * 8192. * volume) as i16; 2]
+                })
                 .collect();
             let start = Instant::now();
             for block in 1.. {
@@ -84,10 +153,16 @@ impl System for FakeSystem {
         })
     }
 
-    fn play(&self, mut fill: Fill, trouble: Trouble) -> Running {
+    fn output(
+        &self,
+        mut fill: Fill,
+        trouble: Trouble,
+        which: fn(&Fake) -> &AtomicBool,
+        into: fn(&Fake) -> &Mutex<Vec<f32>>,
+    ) -> Running {
         let fake = self.0.clone();
         run("playing", trouble, move |control| {
-            let _set = Set::new(&fake, |fake| &fake.playing);
+            let _set = Set::new(&fake, which);
             control.works();
             let start = Instant::now();
             for block in 1.. {
@@ -96,20 +171,14 @@ impl System for FakeSystem {
                 }
                 let mut out = [[0.; 2]; BLOCK];
                 fill(&mut out);
-                fake.played.lock().unwrap().extend(out.map(|f| f[0]));
+                into(&fake).lock().unwrap().extend(out.map(|f| f[0]));
             }
             // it ends with silence
-            fake.played.lock().unwrap().extend([0.; 4800]);
+            into(&fake).lock().unwrap().extend([0.; 4800]);
             Ok(())
         })
     }
 
-    fn quiet_is_for_all(&self) -> bool {
-        self.0.quiet_is_for_all.load(Relaxed)
-    }
-}
-
-impl FakeSystem {
     /// the sound of the other device is played, as loud as it was recorded
     fn plays(&self) -> bool {
         (self.loudness() - 0.177).abs() < 0.01
@@ -123,12 +192,21 @@ impl FakeSystem {
         which(&self.0).load(Relaxed)
     }
 
-    /// how loud the last 100 ms were, where a full tone is 0.177
-    fn loudness(&self) -> f32 {
-        let played = self.0.played.lock().unwrap();
-        let last = &played[played.len().saturating_sub(4800)..];
-        (last.iter().map(|s| s * s).sum::<f32>() / 4800.).sqrt()
+    /// the program that listens hears the microphone of the other device
+    fn speaks(&self) -> bool {
+        (loudness(&self.0.spoken) - 0.0885).abs() < 0.005
     }
+
+    fn loudness(&self) -> f32 {
+        loudness(&self.0.played)
+    }
+}
+
+/// how loud the last 100 ms were, where a full tone is 0.177
+fn loudness(played: &Mutex<Vec<f32>>) -> f32 {
+    let played = played.lock().unwrap();
+    let last = &played[played.len().saturating_sub(4800)..];
+    (last.iter().map(|s| s * s).sum::<f32>() / 4800.).sqrt()
 }
 
 struct Device {
@@ -140,6 +218,8 @@ struct Device {
     problem: Option<String>,
     /// for this device, on another one
     chosen: Option<Output>,
+    /// its microphone is not wanted any more
+    stopped: bool,
     system: FakeSystem,
     port: u16,
 }
@@ -183,6 +263,7 @@ impl Device {
             links: Vec::new(),
             problem: None,
             chosen: None,
+            stopped: false,
             system,
             port: 0,
         }
@@ -231,6 +312,16 @@ impl Device {
         let settings = SoundSettings {
             shared: true,
             output,
+            microphone: None,
+        };
+        self.events.send(Event::App(ToMedia::Sound(settings)));
+    }
+
+    fn offer_microphone(&self, to: Option<&Device>) {
+        let settings = SoundSettings {
+            shared: true,
+            output: Output::Here,
+            microphone: to.map(|device| device.fingerprint.clone()),
         };
         self.events.send(Event::App(ToMedia::Sound(settings)));
     }
@@ -252,6 +343,8 @@ impl Device {
                     FromMedia::Sound(links) => self.links = links,
                     FromMedia::Problem(problem) => self.problem = problem,
                     FromMedia::Chosen(output) => self.chosen = Some(output),
+                    FromMedia::MicrophoneStopped => self.stopped = true,
+                    FromMedia::VirtualMicrophone(_) => {}
                 }
             }
         };
@@ -425,4 +518,121 @@ async fn a_problem_is_told_until_it_is_solved() {
     pc.system.0.broken.store(false, Relaxed);
     problem(None).await;
     until("a tone", || mac.system.plays()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_microphone_is_on_only_while_a_program_of_the_chosen_device_listens() {
+    let (mut pc, mut mac) = pair().await;
+    let is_on = |device: &Device| device.system.is(|s| &s.listening);
+    let program = |listens| mac.system.0.program.store(listens, Relaxed);
+    let pause = || sleep(Duration::from_millis(300));
+    // nobody has offered it
+    program(true);
+    pause().await;
+    assert!(!is_on(&pc) && !pc.system.is(|s| &s.asked));
+    program(false);
+
+    pc.offer_microphone(Some(&mac));
+    mac.link("offered", |link| {
+        link.unwrap().microphone == OtherMicrophone::Offered
+    })
+    .await;
+    assert!(pc.system.is(|s| &s.asked), "while somebody is there");
+    pc.link("known", |link| {
+        link.unwrap().virtual_microphone == Some(VirtualMicrophone::Cable)
+    })
+    .await;
+    pause().await;
+    assert!(!is_on(&pc), "nobody listens");
+
+    let program = |listens| mac.system.0.program.store(listens, Relaxed);
+    program(true);
+    until("the voice", || is_on(&pc) && mac.system.speaks()).await;
+    pc.link("told", |link| link.unwrap().listens).await;
+    assert!(
+        !mac.system.is(|s| &s.playing),
+        "not to be heard in the room"
+    );
+    assert!(!is_on(&mac), "only the other one");
+    program(false);
+    until("off", || !is_on(&pc)).await;
+    pc.link("told", |link| !link.unwrap().listens).await;
+
+    // sound and microphone at once
+    program(true);
+    mac.play_on(pc.only());
+    until("both", || pc.system.plays() && mac.system.speaks()).await;
+
+    // taken back
+    pc.offer_microphone(None);
+    until("off", || !is_on(&pc)).await;
+    mac.link("taken back", |link| {
+        link.unwrap().microphone == OtherMicrophone::Private
+    })
+    .await;
+    pc.offer_microphone(Some(&mac));
+    until("on again", || is_on(&pc)).await;
+
+    // the approval as well
+    pc.allow(&[]);
+    until("off", || !is_on(&pc)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_locked_computer_does_not_listen_and_does_not_begin_again_by_itself() {
+    let (pc, mut mac) = pair().await;
+    let is_on = || pc.system.is(|s| &s.listening);
+    let lock = |locked| pc.system.0.locked.store(locked, Relaxed);
+    let mac_system = mac.system.clone();
+    let program = |listens| mac_system.0.program.store(listens, Relaxed);
+    let pause = || sleep(Duration::from_millis(700));
+    pc.offer_microphone(Some(&mac));
+    program(true);
+    until("on", is_on).await;
+    lock(true);
+    until("off", || !is_on()).await;
+    mac.link("told", |link| {
+        link.unwrap().microphone == OtherMicrophone::Locked
+    })
+    .await;
+    lock(false);
+    pause().await;
+    assert!(!is_on(), "not by itself");
+
+    // a program begins anew, but too early
+    lock(true);
+    program(false);
+    mac.link("told", |link| {
+        link.unwrap().microphone == OtherMicrophone::Offered
+    })
+    .await;
+    program(true);
+    mac.link("told", |link| {
+        link.unwrap().microphone == OtherMicrophone::Locked
+    })
+    .await;
+    assert!(!is_on());
+    lock(false);
+    program(false);
+    pause().await;
+    program(true);
+    until("on", is_on).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_other_device_can_stop_a_microphone_but_not_start_it() {
+    let (mut pc, mac) = pair().await;
+    let is_on = || pc.system.is(|s| &s.listening);
+    let stop = ToMedia::StopMicrophoneOf(pc.fingerprint.clone());
+    pc.offer_microphone(Some(&mac));
+    mac.system.0.program.store(true, Relaxed);
+    until("on", is_on).await;
+    mac.events.send(Event::App(stop));
+    until("off", || !is_on()).await;
+    // for the app
+    let told =
+        async { while !matches!(pc.app.recv().await, Some(FromMedia::MicrophoneStopped)) {} };
+    timeout(Duration::from_secs(5), told).await.expect("told");
+    sleep(Duration::from_millis(200)).await;
+    assert!(!pc.system.is(|s| &s.listening));
 }

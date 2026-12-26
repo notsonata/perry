@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use crate::{FRAMES, Frame, PACKET, Packet, RATE};
+use crate::{FRAMES, Frame, PACKET, Packet, RATE, Source};
 
 /// how much silence is sent before the stream ends
 const SILENCE: u32 = 200;
@@ -10,6 +10,7 @@ const GAP: Duration = Duration::from_millis(60);
 
 /// Cuts recorded sound into packets.
 pub struct Packer {
+    source: Source,
     stream: u16,
     number: u32,
     frames: [Frame; FRAMES],
@@ -23,8 +24,9 @@ pub struct Packer {
 impl Packer {
     /// `stream`: the number of the first stream, best a random one, as the other device may
     /// still know one from before
-    pub fn new(stream: u16) -> Self {
+    pub fn new(source: Source, stream: u16) -> Self {
         Self {
+            source,
             stream,
             number: 0,
             frames: [[0; 2]; FRAMES],
@@ -88,6 +90,7 @@ impl Packer {
             return;
         }
         send(&Packet {
+            source: self.source,
             stream: self.stream,
             number: self.number,
             frames: self.frames,
@@ -115,7 +118,7 @@ mod tests {
     impl Recording {
         fn new() -> Self {
             Self {
-                packer: Packer::new(u16::MAX),
+                packer: Packer::new(Source::Sound, u16::MAX),
                 now: Instant::now(),
                 sent: Vec::new(),
             }

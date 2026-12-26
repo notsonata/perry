@@ -39,7 +39,7 @@ use crate::{
     autostart, child, files,
     files_host::{self, FilesHost},
     instance, ipc, logging,
-    media_host::{self, MediaHost},
+    media_host::{self, Changed, MediaHost},
     platform::{self, Decision},
     supervisor::{self, Supervisor},
     tray::Tray,
@@ -501,6 +501,11 @@ impl App {
                 let device = device_names::short(device);
                 log::info!("window: play the sound of {device}: {on:?}");
             }
+            ToApp::OfferMicrophone(device) => {
+                let device = device.as_deref().map(device_names::short);
+                log::info!("window: the microphone may be used by {device:?}");
+            }
+            ToApp::StopMicrophoneOf(_) => log::info!("window: stop using a microphone"),
             other => {
                 log::info!("window: {other:?}");
                 self.state.clear_error();
@@ -518,6 +523,8 @@ impl App {
             }
             ToApp::PlaySoundOn(output) => self.set_sound(|sound| sound.output = output),
             ToApp::PlaySoundOf { device, on } => self.media.choose(device, on),
+            ToApp::OfferMicrophone(device) => self.set_sound(|sound| sound.microphone = device),
+            ToApp::StopMicrophoneOf(device) => self.media.stop_microphone_of(device),
             ToApp::SetLaunchAtLogin(enabled) => self.set_launch_at_login(enabled),
             ToApp::OpenLoginItems => autostart::open_approval_settings(),
             ToApp::InstallUacHelper => self.change_uac_helper(Command::Install),
@@ -671,12 +678,17 @@ impl App {
             } => self.decide(session, fingerprint, decision),
             UserEvent::Error(error) => self.report_error(error),
             UserEvent::Files(id, event) => self.files.event(id, event),
-            UserEvent::Media(id, event) => {
-                if let Some(output) = self.media.event(id, event) {
+            UserEvent::Media(id, event) => match self.media.event(id, event) {
+                Some(Changed::Output(output)) => {
                     log::info!("another device chose where the sound is played");
                     self.set_sound(|sound| sound.output = output);
                 }
-            }
+                Some(Changed::MicrophoneStopped) => {
+                    log::info!("another device does not want the microphone any more");
+                    self.set_sound(|sound| sound.microphone = None);
+                }
+                None => {}
+            },
             UserEvent::MenuRetry => self.retrying_menu = false,
             UserEvent::Poll => {
                 if self.writer.is_some() {
@@ -832,6 +844,8 @@ impl App {
             }
             Action::PlaySoundOn(output) => self.set_sound(|sound| sound.output = output),
             Action::PlaySoundOf(device, place) => self.media.choose(device, place),
+            Action::OfferMicrophone(device) => self.set_sound(|sound| sound.microphone = device),
+            Action::StopMicrophoneOf(device) => self.media.stop_microphone_of(device),
             Action::SetActive(handle, active) => {
                 self.request(FrontendRequest::Activate(handle, active));
             }

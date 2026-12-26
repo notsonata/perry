@@ -3,6 +3,7 @@
 use std::{f64::consts::PI, time::Duration};
 
 use super::*;
+use crate::Source;
 
 /// what the system asks for at once
 const ASKED: usize = 512;
@@ -79,6 +80,7 @@ impl Simulation {
                 });
                 if let Some(takes) = (self.network)(number) {
                     let packet = Packet {
+                        source: Source::Sound,
                         stream: 1,
                         number,
                         frames,
@@ -235,6 +237,7 @@ fn the_beginning_is_kept_and_a_new_stream_replaces_the_old_one() {
     let mut player = Player::new(zero);
     let at = |ms: u32| zero + Duration::from_millis(ms.into());
     let packet = |stream, number, sample| Packet {
+        source: Source::Sound,
         stream,
         number,
         frames: [[sample; 2]; FRAMES],
@@ -272,6 +275,7 @@ fn nothing_strange_that_arrives_makes_it_panic() {
     for _ in 0..20_000 {
         let pick = |random: &mut Random, of: &[u32]| of[(random.next() * of.len() as f64) as usize];
         let packet = Packet {
+            source: Source::Sound,
             stream: pick(&mut random, &[0, 1, 0x7FFF, 0x8000, 0xFFFF]) as u16,
             number: pick(
                 &mut random,

@@ -6,6 +6,7 @@ use std::{
     time::Duration,
 };
 
+use perry_tray::control::VirtualMicrophone;
 use sound_stream::Frame;
 
 /// is given what was recorded, from a thread of its own
@@ -16,7 +17,19 @@ pub type Fill = Box<dyn FnMut(&mut [[f32; 2]]) + Send>;
 /// is told why it does not work, and `None` once it does
 pub type Trouble = Box<dyn Fn(Option<String>) + Send>;
 
-/// Both go on until what they return is dropped, and are tried again after a problem.
+/// the microphone that programs here can choose
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Watched {
+    /// `None`: there is none
+    pub microphone: Option<VirtualMicrophone>,
+    /// a program listens to it
+    pub used: bool,
+}
+
+/// is told at first, and after each change
+pub type Watch = Box<dyn Fn(Watched) + Send>;
+
+/// All go on until what they return is dropped, and are tried again after a problem.
 pub trait System: Send + Sync + 'static {
     /// What is to be heard on this computer, except for what [`Self::play`] plays. While
     /// `quiet` is set, it is recorded, but not to be heard here.
@@ -24,6 +37,16 @@ pub trait System: Send + Sync + 'static {
     fn play(&self, fill: Fill, trouble: Trouble) -> Running;
     /// whether `quiet` also silences what [`Self::play`] plays
     fn quiet_is_for_all(&self) -> bool;
+
+    /// The microphone, which is on until this ends. Never the one that [`Self::speak`] uses.
+    fn listen(&self, heard: Heard, trouble: Trouble) -> Running;
+    /// Asks the user to allow [`Self::listen`], if the system wants that and it was not asked.
+    fn ask_to_listen(&self);
+    /// like [`Self::play`], for the programs that listen to the virtual microphone
+    fn speak(&self, fill: Fill, trouble: Trouble) -> Running;
+    fn watch(&self, report: Watch) -> Running;
+    /// nobody is at the computer
+    fn is_locked(&self) -> bool;
 }
 
 /// the pause after a problem

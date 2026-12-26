@@ -38,5 +38,7 @@
   <string>Perry needs Input Monitoring to capture your keyboard and mouse and send them to your other computer.</string>
   <key>NSAudioCaptureUsageDescription</key>
   <string>Perry needs this to play the sound of this Mac on your other computer.</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Perry needs this so that programs on your other computer can use the microphone of this Mac.</string>
 </dict>
 </plist>

@@ -24,10 +24,10 @@ use crate::media::system::{Control, Fill};
 const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
 
 /// The thread is served before others, as long as this is there.
-struct Urgent(windows::Win32::Foundation::HANDLE);
+pub struct Urgent(windows::Win32::Foundation::HANDLE);
 
 impl Urgent {
-    fn new() -> Option<Self> {
+    pub fn new() -> Option<Self> {
         let mut index = 0;
         // SAFETY: a plain call, undone by `drop` on the same thread
         unsafe { AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut index) }
@@ -54,6 +54,19 @@ pub fn play(fill: &mut Fill, control: &Control) -> Result<(), String> {
         CoTaskMemFree(Some(device.0.cast()));
         client?
     };
+    play_on(&client, fill, control, &mut || {
+        Ok(!control.stopped_within(Duration::ZERO))
+    })
+}
+
+/// Play with a client that is not set up yet, as long as `goes_on` says so. That is asked
+/// often.
+pub fn play_on(
+    client: &IAudioClient,
+    fill: &mut Fill,
+    control: &Control,
+    goes_on: &mut dyn FnMut() -> Result<bool, String>,
+) -> Result<(), String> {
     let format = WAVEFORMATEX {
         wFormatTag: WAVE_FORMAT_IEEE_FLOAT,
         nChannels: 2,
@@ -67,7 +80,7 @@ pub fn play(fill: &mut Fill, control: &Control) -> Result<(), String> {
         | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
         | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
     let what = "cannot set up the output";
-    let event = Event::new()?;
+    let event = Event::new().map_err(|e| failed(what, &e))?;
     // SAFETY: the format outlives the call, and the event the client's use of it, which
     // `Stop` ends
     let (output, size) = unsafe {
@@ -82,10 +95,10 @@ pub fn play(fill: &mut Fill, control: &Control) -> Result<(), String> {
     unsafe { client.Start() }.map_err(|e| failed("cannot start the output", &e))?;
     control.works();
     let _urgent = Urgent::new();
-    let played = render(&client, &output, size, &event, fill, control);
+    let played = render(client, &output, size, &event, fill, goes_on);
     // SAFETY: it was started
     let _ = unsafe { client.Stop() };
-    played.map_err(|e| failed("the output has ended", &e))
+    played
 }
 
 fn render(
@@ -94,21 +107,22 @@ fn render(
     size: u32,
     event: &Event,
     fill: &mut Fill,
-    control: &Control,
-) -> windows_core::Result<()> {
-    while !control.stopped_within(Duration::ZERO) {
+    goes_on: &mut dyn FnMut() -> Result<bool, String>,
+) -> Result<(), String> {
+    let ended = |e| failed("the output has ended", &e);
+    while goes_on()? {
         match event.wait(LOOK) {
             WAIT_OBJECT_0 | WAIT_TIMEOUT => {}
-            _ => return Err(windows_core::Error::from_thread()),
+            _ => return Err(ended(windows_core::Error::from_thread())),
         }
         // SAFETY: The buffer has room for as many frames of two floats as were asked for, and
         // is used only until it is released.
         unsafe {
-            let frames = size - client.GetCurrentPadding()?.min(size);
+            let frames = size - client.GetCurrentPadding().map_err(ended)?.min(size);
             if frames > 0 {
-                let buffer = output.GetBuffer(frames)?.cast::<[f32; 2]>();
+                let buffer = output.GetBuffer(frames).map_err(ended)?.cast::<[f32; 2]>();
                 fill(slice::from_raw_parts_mut(buffer, frames as usize));
-                output.ReleaseBuffer(frames, 0)?;
+                output.ReleaseBuffer(frames, 0).map_err(ended)?;
             }
         }
     }

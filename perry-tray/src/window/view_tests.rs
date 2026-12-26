@@ -13,8 +13,8 @@ use lan_mouse_ipc::{
 };
 use perry_tray::{
     control::{
-        Files, LaunchAtLogin, Output, Page, Place, Service, Sound, SoundLink, SoundSettings, ToApp,
-        Transfer, TransferState, Trouble, UacHelper,
+        Files, LaunchAtLogin, OtherMicrophone, Output, Page, Place, Service, Sound, SoundLink,
+        SoundSettings, ToApp, Transfer, TransferState, Trouble, UacHelper, VirtualMicrophone,
     },
     permissions::Permissions,
     state::two_lines,
@@ -1096,7 +1096,7 @@ fn the_output_of_the_sound_is_chosen_for_each_device() {
     let mut sound = Sound::default();
     let mut window = with_sound(Os::Mac, &sound);
     assert!(!shows(&window, own));
-    click(&mut window, "Share sound");
+    click(&mut window, "Share audio");
     assert_eq!(sent(&mut window), [Effect::App(ToApp::ShareSound(true))]);
 
     sound.settings.shared = true;
@@ -1340,6 +1340,67 @@ fn an_idle_window_does_not_draw() {
     }
 }
 
+#[test]
+fn microphones_are_offered_where_they_are_and_stopped_from_both_sides() {
+    let with_sound = |os, sound: &Sound| {
+        let mut model = ready(os);
+        let sound = sound.clone();
+        model.app(with_status(os, |status| status.sound = Some(sound)));
+        model.page = Page::Audio;
+        open(model)
+    };
+    let mut sound = Sound::default();
+    sound.settings.shared = true;
+    sound.links = vec![SoundLink {
+        device: FP_PC.to_owned(),
+        ..Default::default()
+    }];
+    let mut window = with_sound(Os::Mac, &sound);
+    assert!(contains(&window, "choose this Mac under Audio"));
+    click(&mut window, "Use this Mac’s microphone on Office PC");
+    let device = Some(FP_PC.to_owned());
+    let request = ToApp::OfferMicrophone(device.clone());
+    assert_eq!(sent(&mut window), [Effect::App(request)]);
+
+    sound.settings.microphone = device;
+    let window = with_sound(Os::Mac, &sound);
+    assert!(contains(&window, "Office PC needs a virtual microphone"));
+    sound.links[0].virtual_microphone = Some(VirtualMicrophone::Steam);
+    let window = with_sound(Os::Mac, &sound);
+    assert!(contains(&window, "Steam Streaming Microphone"));
+    sound.links[0].listens = true;
+    let mut window = with_sound(Os::Mac, &sound);
+    assert!(contains(&window, "a program on Office PC is listening"));
+    click(&mut window, "Use this Mac’s microphone on No other device");
+    let request = ToApp::OfferMicrophone(None);
+    assert_eq!(sent(&mut window), [Effect::App(request)]);
+
+    // the one of the other device
+    sound.links[0].microphone = OtherMicrophone::Offered;
+    let window = with_sound(Os::Windows, &sound);
+    assert!(contains(&window, "install VB-CABLE"));
+    assert!(contains(
+        &with_sound(Os::Mac, &sound),
+        "install BlackHole 2ch"
+    ));
+    sound.virtual_microphone = Some(VirtualMicrophone::BlackHole);
+    let mut window = with_sound(Os::Mac, &sound);
+    assert!(contains(&window, "choose “BlackHole 2ch”"));
+    click(&mut window, "Don’t use");
+    let request = ToApp::StopMicrophoneOf(FP_PC.to_owned());
+    assert_eq!(sent(&mut window), [Effect::App(request)]);
+    sound.links[0].microphone = OtherMicrophone::InUse;
+    let window = with_sound(Os::Mac, &sound);
+    assert!(contains(&window, "A program on this Mac is listening."));
+    sound.links[0].microphone = OtherMicrophone::Locked;
+    let window = with_sound(Os::Mac, &sound);
+    assert!(contains(&window, "that device was locked"));
+
+    sound.links.clear();
+    let window = with_sound(Os::Mac, &sound);
+    assert!(contains(&window, "Office PC is not connected"));
+}
+
 /// Not a test: like `window_shots`, the sound while it is shared.
 #[test]
 #[ignore = "draws pictures to look at"]
@@ -1350,26 +1411,36 @@ fn sound_shots() {
         output: Place::Here,
         heard_there: false,
         heard_here: true,
+        ..Default::default()
     };
     let sound = Sound {
         settings: SoundSettings {
             shared: true,
             output: Output::Only(FP_PC.to_owned()),
+            microphone: Some(FP_PC.to_owned()),
         },
         links: vec![link],
-        problem: None,
+        ..Default::default()
     };
     for os in [Os::Mac, Os::Windows] {
         let looks = [
-            ("dark", Theme::Dark, Page::Audio, [1100., 760.]),
-            ("light", Theme::Light, Page::Audio, [1100., 760.]),
-            ("small", Theme::Light, Page::Audio, [900., 600.]),
+            ("off", Theme::Dark, false, [1100., 900.]),
+            ("on", Theme::Light, true, [1100., 900.]),
+            ("small", Theme::Light, true, [900., 600.]),
         ];
-        for (name, theme, page, size) in looks {
+        for (name, theme, on, size) in looks {
             let mut model = known(os, None, &[(FP_PC, "DESKTOP-4F7K2")]);
-            let sound = sound.clone();
+            let mut sound = sound.clone();
+            let link = &mut sound.links[0];
+            if on {
+                (link.listens, link.microphone) = (true, OtherMicrophone::InUse);
+                sound.virtual_microphone = Some(VirtualMicrophone::BlackHole);
+            } else {
+                link.virtual_microphone = Some(VirtualMicrophone::Steam);
+                link.microphone = OtherMicrophone::Private;
+            }
             model.app(with_status(os, |status| status.sound = Some(sound)));
-            model.page = page;
+            model.page = Page::Audio;
             let look = Look {
                 theme,
                 size,

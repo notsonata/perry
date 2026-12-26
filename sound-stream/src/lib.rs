@@ -13,8 +13,11 @@
 //! One packet per datagram, integers in little endian:
 //!
 //! ```text
-//! kind u8 = 0x01, reserved u8, stream u16, number u32, 240 frames of (left i16, right i16)
+//! kind u8, reserved u8, stream u16, number u32, 240 frames of (left i16, right i16)
 //! ```
+//!
+//! The kind is 0x01 for what a device plays, and 0x02 for its microphone, which has streams of
+//! its own.
 //!
 //! The packets of a stream are numbered from 0 and are [`PACKET`] apart. After silence, or a
 //! gap in the recording, there is a new stream, with the next number.
@@ -25,7 +28,7 @@ mod player;
 mod resampler;
 
 pub use packer::Packer;
-pub use packet::{PACKET_BYTES, Packet};
+pub use packet::{PACKET_BYTES, Packet, Source};
 pub use player::{Player, Report};
 pub use resampler::Resampler;
 

@@ -5,67 +5,57 @@
 //! made, so both are made anew when that changes.
 
 use std::{
-    ffi::{CStr, c_void},
+    ffi::CStr,
     process,
-    ptr::{NonNull, null},
-    slice,
+    ptr::NonNull,
     sync::atomic::{AtomicBool, Ordering::Relaxed},
-    thread::{self, Thread},
+    thread,
     time::{Duration, Instant},
 };
 
-use block2::RcBlock;
 use objc2::{AnyThread, rc::Retained};
 use objc2_core_audio::{
-    AudioDeviceCreateIOProcID, AudioDeviceDestroyIOProcID, AudioDeviceIOProcID, AudioDeviceStart,
-    AudioDeviceStop, AudioHardwareCreateAggregateDevice, AudioHardwareCreateProcessTap,
-    AudioHardwareDestroyAggregateDevice, AudioHardwareDestroyProcessTap,
-    AudioObjectGetPropertyData, AudioObjectID, AudioObjectPropertyAddress,
-    AudioObjectPropertySelector, AudioObjectSetPropertyData, CATapDescription, CATapMuteBehavior,
-    kAudioAggregateDeviceIsPrivateKey, kAudioAggregateDeviceNameKey,
-    kAudioAggregateDeviceTapAutoStartKey, kAudioAggregateDeviceTapListKey,
-    kAudioAggregateDeviceUIDKey, kAudioDevicePropertyBufferFrameSize,
-    kAudioDevicePropertyNominalSampleRate, kAudioHardwarePropertyDefaultOutputDevice,
-    kAudioHardwarePropertySleepingIsAllowed, kAudioHardwarePropertyTranslatePIDToProcessObject,
-    kAudioObjectPropertyElementMain, kAudioObjectPropertyScopeGlobal, kAudioObjectSystemObject,
-    kAudioSubTapDriftCompensationKey, kAudioSubTapUIDKey, kAudioTapPropertyFormat,
+    AudioHardwareCreateAggregateDevice, AudioHardwareCreateProcessTap,
+    AudioHardwareDestroyAggregateDevice, AudioHardwareDestroyProcessTap, AudioObjectID,
+    CATapDescription, CATapMuteBehavior, kAudioAggregateDeviceIsPrivateKey,
+    kAudioAggregateDeviceNameKey, kAudioAggregateDeviceTapAutoStartKey,
+    kAudioAggregateDeviceTapListKey, kAudioAggregateDeviceUIDKey,
+    kAudioDevicePropertyBufferFrameSize, kAudioDevicePropertyNominalSampleRate,
+    kAudioHardwarePropertyDefaultOutputDevice, kAudioHardwarePropertySleepingIsAllowed,
+    kAudioHardwarePropertyTranslatePIDToProcessObject, kAudioSubTapDriftCompensationKey,
+    kAudioSubTapUIDKey, kAudioTapPropertyFormat,
 };
 use objc2_core_audio_types::{
-    AudioBufferList, AudioStreamBasicDescription, AudioTimeStamp, kAudioFormatFlagIsFloat,
-    kAudioFormatFlagIsNonInterleaved,
+    AudioStreamBasicDescription, kAudioFormatFlagIsFloat, kAudioFormatFlagIsNonInterleaved,
 };
 use objc2_core_foundation::{CFArray, CFBoolean, CFDictionary, CFString, CFType};
 use objc2_foundation::{NSArray, NSNumber, NSString, NSUUID};
-use rtrb::{Consumer, Producer, RingBuffer};
-use sound_stream::{FRAMES, Frame, RATE, Resampler};
 
-use super::{Control, Heard, check};
+use super::{
+    check,
+    device::{BUFFER, Input, LOOK, SYSTEM, get, get_for, set},
+    permission,
+};
+use crate::media::system::{Control, Heard};
 
-/// How often to look whether it has to end. The sound itself wakes it.
-const LOOK: Duration = Duration::from_millis(100);
 /// how often to look whether the output is another one
 const LOOK_AT_OUTPUT: Duration = Duration::from_millis(500);
-/// frames that are recorded at once
-const BUFFER: u32 = 256;
-/// frames that may wait: a fifth of a second at the usual rates
-const WAITING: usize = 9600;
 
 /// until it has to end
 pub fn record(heard: &mut Heard, quiet: &AtomicBool, control: &Control) -> Result<(), String> {
-    permission::check()?;
+    permission::SOUND.check()?;
     loop {
         let output = Output::now()?;
         let is_quiet = quiet.load(Relaxed);
         let mut recording = Recording::start(is_quiet)?;
         control.works();
-        let mut converter = Converter::new(recording.rate);
         let mut look = Instant::now() + LOOK_AT_OUTPUT;
         loop {
             if control.stopped_within(Duration::ZERO) {
                 return Ok(());
             }
             thread::park_timeout(LOOK);
-            converter.pass_on(&mut recording.recorded, heard);
+            recording.input.pass_on(heard);
             if quiet.load(Relaxed) != is_quiet {
                 break;
             }
@@ -175,39 +165,11 @@ impl Aggregate {
     }
 }
 
-/// what the thread of Core Audio needs
-struct Sink {
-    recorded: Producer<[f32; 2]>,
-    wake: Thread,
-}
-
 /// Fields are dropped in this order.
 struct Recording {
-    recorded: Consumer<[f32; 2]>,
-    rate: f64,
-    _runs: Runs,
+    input: Input,
     _aggregate: Aggregate,
     _tap: Tap,
-}
-
-struct Runs {
-    device: AudioObjectID,
-    callback: AudioDeviceIOProcID,
-    sink: *mut Sink,
-}
-
-impl Drop for Runs {
-    fn drop(&mut self) {
-        // SAFETY: The callback was made for this device. If it is gone for certain, nobody
-        // else uses the sink.
-        unsafe {
-            let stopped = AudioDeviceStop(self.device, self.callback);
-            let destroyed = AudioDeviceDestroyIOProcID(self.device, self.callback);
-            if (stopped, destroyed) == (0, 0) {
-                drop(Box::from_raw(self.sink));
-            }
-        }
-    }
 }
 
 impl Recording {
@@ -216,40 +178,10 @@ impl Recording {
         let format = tap_format(&tap)?;
         let aggregate = Aggregate::new(&uuid)?;
         let rate = set_up(&aggregate, format.mSampleRate)?;
-
-        let (sender, recorded) = RingBuffer::new(WAITING);
-        let sink = Box::into_raw(Box::new(Sink {
-            recorded: sender,
-            wake: thread::current(),
-        }));
-        let mut callback = None;
-        // SAFETY: the sink is there until `Runs` is dropped
-        let status = unsafe {
-            AudioDeviceCreateIOProcID(
-                aggregate.0,
-                Some(receive),
-                sink.cast(),
-                NonNull::from(&mut callback),
-            )
-        };
-        if let Err(e) = check("cannot set up the recording", status) {
-            // SAFETY: it was not given to anybody
-            drop(unsafe { Box::from_raw(sink) });
-            return Err(e);
-        }
-        let runs = Runs {
-            device: aggregate.0,
-            callback,
-            sink,
-        };
-        // SAFETY: the callback was just made for this device
-        let status = unsafe { AudioDeviceStart(runs.device, runs.callback) };
-        check("cannot start the recording", status)?;
+        let input = Input::start(aggregate.0, rate)?;
         log::info!("recording at {rate} Hz, quiet here: {quiet}");
         Ok(Self {
-            recorded,
-            rate,
-            _runs: runs,
+            input,
             _aggregate: aggregate,
             _tap: tap,
         })
@@ -288,149 +220,6 @@ fn set_up(aggregate: &Aggregate, rate: f64) -> Result<f64, String> {
         .ok_or_else(|| "the recording has no sample rate".to_owned())
 }
 
-/// On the thread of Core Audio, where nothing may wait. The tap has a single stream, with
-/// left and right in turn.
-unsafe extern "C-unwind" fn receive(
-    _: AudioObjectID,
-    _: NonNull<AudioTimeStamp>,
-    input: NonNull<AudioBufferList>,
-    _: NonNull<AudioTimeStamp>,
-    _: NonNull<AudioBufferList>,
-    _: NonNull<AudioTimeStamp>,
-    sink: *mut c_void,
-) -> i32 {
-    // SAFETY: The sink is used only here while this is called. The buffer belongs to this
-    // call, and is of the format that `tap_format` has checked.
-    unsafe {
-        let sink = &mut *sink.cast::<Sink>();
-        let input = input.as_ref();
-        let buffer = &input.mBuffers[0];
-        if input.mNumberBuffers == 0 || buffer.mData.is_null() || buffer.mNumberChannels != 2 {
-            return 0;
-        }
-        let count = buffer.mDataByteSize as usize / size_of::<[f32; 2]>();
-        let frames = slice::from_raw_parts(buffer.mData.cast::<[f32; 2]>(), count);
-        for frame in frames {
-            // what nobody takes is lost
-            if sink.recorded.push(*frame).is_err() {
-                break;
-            }
-        }
-        sink.wake.unpark();
-    }
-    0
-}
-
-/// makes what was recorded what is sent
-struct Converter {
-    /// recorded frames for each one that is sent, and what does that; `None` if it is the same
-    resampler: Option<(f64, Resampler)>,
-    out: Vec<Frame>,
-}
-
-impl Converter {
-    fn new(rate: f64) -> Self {
-        let step = rate / f64::from(RATE);
-        Self {
-            resampler: (step != 1.).then(|| (step, Resampler::new())),
-            out: Vec::new(),
-        }
-    }
-
-    fn pass_on(&mut self, recorded: &mut Consumer<[f32; 2]>, heard: &mut Heard) {
-        self.out.clear();
-        let sample = |s: f32| (s * 32768.).clamp(-32768., 32767.) as i16;
-        let frame = |f: [f32; 2]| f.map(sample);
-        match &mut self.resampler {
-            None => {
-                while let Ok(recorded) = recorded.pop() {
-                    self.out.push(frame(recorded));
-                }
-            }
-            // one at a time, as each of them asks for one more block at most
-            Some((step, resampler)) => {
-                while recorded.slots() >= FRAMES {
-                    let mut out = [[0.; 2]];
-                    resampler.play(&mut out, *step, || {
-                        std::array::from_fn(|_| recorded.pop().unwrap_or_default())
-                    });
-                    self.out.push(frame(out[0]));
-                }
-            }
-        }
-        if !self.out.is_empty() {
-            heard(&self.out);
-        }
-    }
-}
-
-const SYSTEM: AudioObjectID = kAudioObjectSystemObject as AudioObjectID;
-
-fn address(selector: AudioObjectPropertySelector) -> AudioObjectPropertyAddress {
-    AudioObjectPropertyAddress {
-        mSelector: selector,
-        mScope: kAudioObjectPropertyScopeGlobal,
-        mElement: kAudioObjectPropertyElementMain,
-    }
-}
-
-/// `T` has to be the type of the property.
-fn get<T: Copy>(
-    object: AudioObjectID,
-    property: AudioObjectPropertySelector,
-    value: T,
-) -> Result<T, String> {
-    get_for::<(), T>(object, property, None, value)
-}
-
-fn get_for<Q, T: Copy>(
-    object: AudioObjectID,
-    property: AudioObjectPropertySelector,
-    qualifier: Option<&Q>,
-    mut value: T,
-) -> Result<T, String> {
-    let mut size = size_of::<T>() as u32;
-    // SAFETY: the value has room for as much as is said here
-    let status = unsafe {
-        AudioObjectGetPropertyData(
-            object,
-            NonNull::from(&address(property)),
-            qualifier.map_or(0, |_| size_of::<Q>() as u32),
-            qualifier.map_or(null(), |q| std::ptr::from_ref(q).cast()),
-            NonNull::from(&mut size),
-            NonNull::from(&mut value).cast(),
-        )
-    };
-    match status {
-        0 if size as usize == size_of::<T>() => Ok(value),
-        0 => Err("no value".to_owned()),
-        status => Err(format!("error {status}")),
-    }
-}
-
-/// `T` has to be the type of the property.
-fn set<T>(
-    object: AudioObjectID,
-    property: AudioObjectPropertySelector,
-    value: &T,
-) -> Result<(), String> {
-    // SAFETY: the value is there for the call, which copies it
-    let status = unsafe {
-        AudioObjectSetPropertyData(
-            object,
-            NonNull::from(&address(property)),
-            0,
-            null(),
-            size_of::<T>() as u32,
-            NonNull::from(value).cast(),
-        )
-    };
-    match status {
-        0 => Ok(()),
-        status => Err(format!("error {status}")),
-    }
-}
-
 /// what Core Audio calls this process
 fn this_process() -> Result<AudioObjectID, String> {
     let property = kAudioHardwarePropertyTranslatePIDToProcessObject;
@@ -451,118 +240,9 @@ pub fn allow_sleep(allowed: bool) {
     }
 }
 
-/// "System Audio Recording". Without it, the recording is silent, and nothing says why. There
-/// is no public way to ask, so if this one is gone, it is just tried.
-mod permission {
-    use super::*;
-
-    const GRANTED: isize = 0;
-    const NOT_ASKED: isize = 2;
-
-    type Preflight = unsafe extern "C" fn(*const CFString, *const CFDictionary) -> isize;
-    type Request = unsafe extern "C" fn(
-        *const CFString,
-        *const CFDictionary,
-        *const block2::Block<dyn Fn(u8)>,
-    );
-
-    fn find(name: &CStr) -> Option<NonNull<c_void>> {
-        let library = c"/System/Library/PrivateFrameworks/TCC.framework/Versions/A/TCC";
-        // SAFETY: plain calls; the library stays loaded
-        unsafe {
-            let library = libc::dlopen(library.as_ptr(), libc::RTLD_LAZY);
-            if library.is_null() {
-                return None;
-            }
-            NonNull::new(libc::dlsym(library, name.as_ptr()))
-        }
-    }
-
-    pub fn check() -> Result<(), String> {
-        let Some(preflight) = find(c"TCCAccessPreflight") else {
-            return Ok(());
-        };
-        // SAFETY: this is its type since it exists
-        let preflight: Preflight = unsafe { std::mem::transmute(preflight) };
-        let service = CFString::from_str("kTCCServiceAudioCapture");
-        // SAFETY: the text is there for the call
-        let state = unsafe { preflight(&*service, null()) };
-        if state == GRANTED {
-            return Ok(());
-        }
-        if state == NOT_ASKED {
-            ask(&service);
-        }
-        Err(
-            "macOS does not allow it yet. Turn Perry on in System Settings, under Privacy & \
-             Security, Screen & System Audio Recording"
-                .to_owned(),
-        )
-    }
-
-    /// once; the answer is found by `check`
-    fn ask(service: &CFString) {
-        static ASKED: AtomicBool = AtomicBool::new(false);
-        if ASKED.swap(true, Relaxed) {
-            return;
-        }
-        let Some(request) = find(c"TCCAccessRequest") else {
-            return;
-        };
-        log::info!("asking for permission to record the sound");
-        let answered = RcBlock::new(|granted: u8| {
-            log::info!("permission to record the sound: {}", granted != 0);
-        });
-        // SAFETY: this is its type since it exists; it keeps a copy of the block
-        unsafe {
-            let request: Request = std::mem::transmute(request);
-            request(service, null(), &*answered);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use super::*;
-
-    #[test]
-    fn it_is_sent_at_48_khz_whatever_it_is_recorded_at() {
-        for rate in [44_100_u32, 48_000, 96_000, 192_000, 16_000] {
-            let (mut sender, mut recorded) = RingBuffer::new(WAITING);
-            let mut converter = Converter::new(rate.into());
-            let all = Arc::new(std::sync::Mutex::new(Vec::new()));
-            let heard = all.clone();
-            let mut heard: Heard =
-                Box::new(move |frames| heard.lock().unwrap().extend_from_slice(frames));
-            // half a second of a tone, in parts as they come
-            let tone = |i: u32| (i as f32 * 1000. * 2. * std::f32::consts::PI / rate as f32).sin();
-            for i in 0..rate / 2 {
-                sender.push([tone(i) * 0.5, 0.]).unwrap();
-                if i % BUFFER == 0 {
-                    converter.pass_on(&mut recorded, &mut heard);
-                }
-            }
-            converter.pass_on(&mut recorded, &mut heard);
-            let all = all.lock().unwrap();
-            // a few blocks still wait
-            assert!(
-                (22_000..=24_000).contains(&all.len()),
-                "{rate}: {}",
-                all.len()
-            );
-            let middle = &all[4800..19_200];
-            assert!(middle.iter().all(|f| f[1] == 0));
-            let power = middle.iter().map(|f| f64::from(f[0]).powi(2)).sum::<f64>();
-            let level = (power * 2. / middle.len() as f64).sqrt();
-            assert!((level - 16_384.).abs() < 200., "{rate}: {level}");
-            // twice in each period
-            let crossings = middle.windows(2).filter(|w| (w[0][0] < 0) != (w[1][0] < 0));
-            let crossings = crossings.count();
-            assert!((598..=602).contains(&crossings), "{rate}: {crossings}");
-        }
-    }
 
     #[test]
     #[ignore = "needs an output; makes what it takes to record, but records nothing"]

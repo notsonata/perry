@@ -1,5 +1,7 @@
 //! WASAPI.
 
+mod devices;
+mod microphone;
 mod play;
 mod quiet;
 
@@ -39,7 +41,7 @@ use windows::Win32::{
 };
 use windows_core::{HRESULT, IUnknown, Interface, PCWSTR, Ref, implement};
 
-use super::system::{Control, Fill, Heard, Running, System, Trouble, run};
+use super::system::{Control, Fill, Heard, Running, System, Trouble, Watch, run};
 
 /// how long the system may take to begin
 const BEGIN: Duration = Duration::from_secs(5);
@@ -47,6 +49,16 @@ const BEGIN: Duration = Duration::from_secs(5);
 const LOOK: Duration = Duration::from_millis(100);
 /// what the system may hold back at most, in units of 100 ns
 const BUFFER: i64 = 200_000;
+/// what is recorded: [`Frame`]s
+const SAMPLES_16: WAVEFORMATEX = WAVEFORMATEX {
+    wFormatTag: WAVE_FORMAT_PCM as u16,
+    nChannels: 2,
+    nSamplesPerSec: RATE,
+    nAvgBytesPerSec: RATE * 4,
+    nBlockAlign: 4,
+    wBitsPerSample: 16,
+    cbSize: 0,
+};
 
 pub struct Windows;
 
@@ -66,6 +78,31 @@ impl System for Windows {
     /// the speakers are muted
     fn quiet_is_for_all(&self) -> bool {
         true
+    }
+
+    fn listen(&self, mut heard: Heard, trouble: Trouble) -> Running {
+        run("listening", trouble, move |control| {
+            microphone::listen(&mut heard, control)
+        })
+    }
+
+    /// Windows does not ask. It is allowed or not.
+    fn ask_to_listen(&self) {}
+
+    fn speak(&self, mut fill: Fill, trouble: Trouble) -> Running {
+        run("passing on a microphone", trouble, move |control| {
+            microphone::speak(&mut fill, control)
+        })
+    }
+
+    fn watch(&self, report: Watch) -> Running {
+        run("watching the programs", Box::new(|_| {}), move |control| {
+            microphone::watch(&report, control)
+        })
+    }
+
+    fn is_locked(&self) -> bool {
+        microphone::is_locked()
     }
 }
 
@@ -96,11 +133,9 @@ impl Drop for Com {
 struct Event(HANDLE);
 
 impl Event {
-    fn new() -> Result<Self, String> {
+    fn new() -> windows_core::Result<Self> {
         // SAFETY: a plain call
-        unsafe { CreateEventW(None, false, false, None) }
-            .map(Self)
-            .map_err(|e| failed("cannot create an event", &e))
+        unsafe { CreateEventW(None, false, false, None) }.map(Self)
     }
 
     fn wait(&self, at_most: Duration) -> WAIT_EVENT {
@@ -130,49 +165,60 @@ pub fn record(
 ) -> Result<(), String> {
     let _com = Com::start()?;
     let client = activate(except)?;
-    let format = WAVEFORMATEX {
-        wFormatTag: WAVE_FORMAT_PCM as u16,
-        nChannels: 2,
-        nSamplesPerSec: RATE,
-        nAvgBytesPerSec: RATE * 4,
-        nBlockAlign: 4,
-        wBitsPerSample: 16,
-        cbSize: 0,
-    };
     // SAFETY: the format outlives the call
     unsafe {
         let flags = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
-        client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, BUFFER, 0, &format, None)
+        client.Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            flags,
+            BUFFER,
+            0,
+            &SAMPLES_16,
+            None,
+        )
     }
     .map_err(|e| failed("cannot set up the recording", &e))?;
+    // ends with this
+    let mut speakers = quiet::Quiet::default();
+    capture(&client, heard, control, || {
+        speakers.set(quiet.load(Relaxed));
+        true
+    })
+    .map_err(|e| failed("the recording has ended", &e))
+}
+
+/// Pass on what a client records that was set up for [`SAMPLES_16`] and events, until it has
+/// to end, or `goes_on` says no. That is asked often.
+fn capture(
+    client: &IAudioClient,
+    heard: &mut Heard,
+    control: &Control,
+    goes_on: impl FnMut() -> bool,
+) -> windows_core::Result<()> {
     let event = Event::new()?;
     // SAFETY: plain calls; the event outlives the client's use of it, which `Stop` ends
     let capture: IAudioCaptureClient = unsafe {
         client
             .SetEventHandle(event.0)
             .and_then(|()| client.GetService())
-    }
-    .map_err(|e| failed("cannot set up the recording", &e))?;
-    unsafe { client.Start() }.map_err(|e| failed("cannot start the recording", &e))?;
+    }?;
+    unsafe { client.Start() }?;
     control.works();
-    let recorded = listen(&capture, &event, heard, quiet, control);
+    let recorded = pass_on(&capture, &event, heard, control, goes_on);
     // SAFETY: it was started
     let _ = unsafe { client.Stop() };
-    recorded.map_err(|e| failed("the recording has ended", &e))
+    recorded
 }
 
-fn listen(
+fn pass_on(
     capture: &IAudioCaptureClient,
     event: &Event,
     heard: &mut Heard,
-    quiet: &AtomicBool,
     control: &Control,
+    mut goes_on: impl FnMut() -> bool,
 ) -> windows_core::Result<()> {
     let mut silence = Vec::new();
-    // ends with this
-    let mut speakers = quiet::Quiet::default();
-    while !control.stopped_within(Duration::ZERO) {
-        speakers.set(quiet.load(Relaxed));
+    while !control.stopped_within(Duration::ZERO) && goes_on() {
         match event.wait(LOOK) {
             WAIT_OBJECT_0 | WAIT_TIMEOUT => {}
             _ => return Err(windows_core::Error::from_thread()),

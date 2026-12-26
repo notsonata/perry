@@ -1,7 +1,7 @@
-//! Audio: where the sound of each device is played.
+//! Audio: where the sound of each device is played, and who may use the microphones.
 
-use eframe::egui::Ui;
-use perry_tray::control::{Output, Place, Sound, SoundLink, ToApp};
+use eframe::egui::{Color32, Ui};
+use perry_tray::control::{OtherMicrophone, Output, Place, Sound, SoundLink, ToApp};
 
 use super::{View, title};
 use crate::window::{
@@ -9,7 +9,7 @@ use crate::window::{
     theme::{self, Row, TOGGLE, palette},
 };
 
-/// one of the devices that can play a sound
+/// one of the devices that can be chosen
 struct Choice<T> {
     value: T,
     name: String,
@@ -30,7 +30,7 @@ impl View {
         if let Some(problem) = &sound.problem {
             ui.add_space(10.);
             theme::group(ui, |ui| {
-                Row::new("Something is wrong with the sound")
+                Row::new("Something is wrong with the audio")
                     .coloured_note(problem, Some(palette(ui).warn))
                     .show(ui, |_| {});
             });
@@ -39,13 +39,18 @@ impl View {
         for link in &sound.links {
             self.sound_of(ui, link);
         }
+        self.own_microphone(ui, &sound);
+        for link in &sound.links {
+            self.microphone_of(ui, &sound, link);
+        }
         theme::note(ui, "You can also choose this in Perry’s menu.");
     }
 
     fn share_sound(&mut self, ui: &mut Ui, sound: &Sound) {
         let on = sound.settings.shared;
-        let title = "Share sound";
-        let note = "Play the sound of any device on any other. This has to be on there, too.";
+        let title = "Share audio";
+        let note = "Play the sound of any device on any other, and use its microphone there. \
+                    This has to be on there, too.";
         ui.add_space(6.);
         theme::group(ui, |ui| {
             Row::new(title).note(note).width(TOGGLE.x).show(ui, |ui| {
@@ -92,7 +97,7 @@ impl View {
         });
         let choices = choices.collect();
         let title = format!("Play {this}’s sound on");
-        if let Some(output) = outputs_of(ui, (&title, &note), chosen, choices) {
+        if let Some(output) = choice(ui, &title, (&note, None), chosen, choices) {
             self.out.push(Effect::App(ToApp::PlaySoundOn(output)));
         }
     }
@@ -114,11 +119,107 @@ impl View {
         });
         let choices = choices.collect();
         let title = format!("Play {name}’s sound on");
-        if let Some(on) = outputs_of(ui, (&title, note), &link.output, choices) {
+        if let Some(on) = choice(ui, &title, (note, None), &link.output, choices) {
             let device = link.device.clone();
             self.out
                 .push(Effect::App(ToApp::PlaySoundOf { device, on }));
         }
+    }
+
+    /// who may use the microphone of this computer
+    fn own_microphone(&mut self, ui: &mut Ui, sound: &Sound) {
+        let this = self.model.os.computer();
+        let chosen = &sound.settings.microphone;
+        let link = sound
+            .links
+            .iter()
+            .find(|l| Some(&l.device) == chosen.as_ref());
+        let name = chosen.as_ref().map(|device| self.device_name(device));
+        let name = name.unwrap_or_default();
+        let note = match link {
+            _ if chosen.is_none() => String::new(),
+            None => format!("{name} is not connected or does not share audio."),
+            Some(link) if link.listens => format!("On: a program on {name} is listening."),
+            Some(link) => match link.virtual_microphone {
+                Some(microphone) => format!(
+                    "In a program on {name}, choose “{}” as the microphone. {} is only on while \
+                     a program listens.",
+                    microphone.name(),
+                    capitalized(this) + "’s microphone",
+                ),
+                None => format!("{name} needs a virtual microphone first. Perry there says how."),
+            },
+        };
+        let listens = link.is_some_and(|link| link.listens);
+        let choices = sound
+            .listeners()
+            .into_iter()
+            .map(|(value, enabled)| Choice {
+                name: match &value {
+                    None => "No other device".to_owned(),
+                    Some(device) => self.device_name(device),
+                },
+                value,
+                enabled,
+            });
+        let choices = choices.collect();
+        let title = format!("Use {this}’s microphone on");
+        let note = (&*note, listens.then(|| palette(ui).warn));
+        if let Some(device) = choice(ui, &title, note, chosen, choices) {
+            self.out.push(Effect::App(ToApp::OfferMicrophone(device)));
+        }
+    }
+
+    /// Whether the microphone of another device can be used here. Only there it can be chosen.
+    fn microphone_of(&mut self, ui: &mut Ui, sound: &Sound, link: &SoundLink) {
+        let this = self.model.os.computer();
+        let name = self.device_name(&link.device);
+        let needs = match self.model.os {
+            Os::Mac => {
+                "This Mac needs a virtual microphone for it: install BlackHole 2ch from \
+                 existential.audio/blackhole."
+            }
+            Os::Windows => {
+                "This PC needs a virtual microphone for it: install VB-CABLE from \
+                 vb-audio.com/Cable."
+            }
+        };
+        let (title, note) = match (link.microphone, sound.virtual_microphone) {
+            (OtherMicrophone::Private, _) => (
+                "Not shared with this computer",
+                format!("To use it here, open Perry on {name} and choose {this} under Audio."),
+            ),
+            (_, None) => ("It cannot be used yet", needs.to_owned()),
+            (OtherMicrophone::Offered, Some(microphone)) => (
+                "Ready",
+                format!(
+                    "In a program, choose “{}” as the microphone. It is only on while the program \
+                     listens.",
+                    microphone.name()
+                ),
+            ),
+            (OtherMicrophone::InUse, _) => ("On", format!("A program on {this} is listening.")),
+            (OtherMicrophone::Locked, _) => (
+                "Off, because that device was locked",
+                "It comes on again when a program here starts to listen anew.".to_owned(),
+            ),
+        };
+        theme::caption(ui, &format!("{name}’s microphone"));
+        let is_offered = link.microphone != OtherMicrophone::Private;
+        let button = "Don’t use";
+        let width = if is_offered {
+            theme::button_width(ui, button)
+        } else {
+            0.
+        };
+        theme::group(ui, |ui| {
+            Row::new(title).note(&note).width(width).show(ui, |ui| {
+                if is_offered && theme::button(ui, button).clicked() {
+                    let device = link.device.clone();
+                    self.out.push(Effect::App(ToApp::StopMicrophoneOf(device)));
+                }
+            });
+        });
     }
 
     fn device_name(&self, fingerprint: &str) -> String {
@@ -134,10 +235,12 @@ fn capitalized(text: &str) -> String {
     first.unwrap_or_default() + chars.as_str()
 }
 
-/// The devices that can play a sound, each one click away. Returns the one that was clicked.
-fn outputs_of<T: PartialEq>(
+/// Devices, each one click away. Returns the one that was clicked. The note below can have a
+/// colour.
+fn choice<T: PartialEq>(
     ui: &mut Ui,
-    (title, note): (&str, &str),
+    title: &str,
+    (note, colour): (&str, Option<Color32>),
     current: &T,
     choices: Vec<Choice<T>>,
 ) -> Option<T> {
@@ -157,7 +260,7 @@ fn outputs_of<T: PartialEq>(
         }
     });
     if !note.is_empty() {
-        theme::note(ui, note);
+        theme::coloured_note(ui, note, colour);
     }
     clicked
 }

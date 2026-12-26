@@ -1,4 +1,4 @@
-//! Sends the sound of this computer.
+//! Sends the sound of this computer, or its microphone.
 
 use std::{
     hash::{BuildHasher, Hasher, RandomState},
@@ -10,7 +10,7 @@ use std::{
 };
 
 use peer_link::Connection;
-use sound_stream::{Frame, Packer};
+use sound_stream::{Frame, Packer, Source};
 
 /// a little more than the packets of silence at the end
 const HEARD: Duration = Duration::from_millis(1500);
@@ -61,19 +61,17 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-impl Default for Outgoing {
-    fn default() -> Self {
+impl Outgoing {
+    pub fn new(source: Source) -> Self {
         // every `RandomState` is seeded by the system
         let stream = RandomState::new().build_hasher().finish() as u16;
         Self(Arc::new(Inner {
             targets: Mutex::default(),
-            packer: Mutex::new(Packer::new(stream)),
+            packer: Mutex::new(Packer::new(source, stream)),
             last: Last::default(),
         }))
     }
-}
 
-impl Outgoing {
     pub fn set_targets(&self, targets: Vec<Connection>) {
         *lock(&self.0.targets) = targets;
     }
