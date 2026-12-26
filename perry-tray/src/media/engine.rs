@@ -1,22 +1,28 @@
-//! Knows what is switched on, and has sound recorded and played accordingly.
+//! Knows where the sound of this computer is to be played, and has sound recorded and played
+//! accordingly.
 //!
 //! # Between two helpers
 //!
-//! Each side opens one stream in one direction, and says there what is switched on at its end:
+//! A helper only runs where sound is shared, so whoever is connected may be sent sound, and
+//! plays it. Each side opens one stream in one direction, and says there where its own sound
+//! is played, so that the other can show it, and what it wants the other to do:
 //!
 //! ```text
-//! version u8 = 1, then one u8 after every change:
-//!     bit 0    your sound is played here: send it
-//!     bit 1    my sound may be played there
+//! version u8 = 2, then any number of u8:
+//!     0x00 to 0x03    my sound is played here, on yours, everywhere, on a third device
+//!     0x10 to 0x12    play your sound there, here, everywhere
 //! ```
 //!
-//! Sound is only sent if both agree, as datagrams (see the crate `sound-stream`).
+//! The sound itself is sent as datagrams (see the crate `sound-stream`).
 
 use std::{
     collections::{HashMap, HashSet},
     io,
     net::SocketAddr,
-    sync::{Arc, atomic::Ordering::Relaxed},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
     time::Duration,
 };
 
@@ -24,10 +30,10 @@ use lan_mouse_ipc::{FrontendEvent, FrontendRequest, HelperPeer};
 use peer_link::{Config, Connection, Fingerprint, Identity, Traffic};
 use perry_tray::{
     backoff::Backoff,
-    control::{FromMedia, SoundLink, SoundSwitches, ToMedia},
+    control::{FromMedia, Output, Place, SoundLink, SoundSettings, ToMedia},
 };
 use tokio::{
-    sync::{mpsc::UnboundedReceiver, watch},
+    sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
     task::JoinHandle,
     time::{sleep, timeout},
 };
@@ -46,14 +52,16 @@ use crate::{
     ipc,
 };
 
-const VERSION: u8 = 1;
-const PLAYS: u8 = 1;
-const SENDS: u8 = 2;
+const VERSION: u8 = 2;
+/// set in what the other one is asked to do
+const ASKED: u8 = 0x10;
 
 /// the pauses before the certificate is read again
 const PAUSE: (Duration, Duration) = (Duration::from_millis(500), Duration::from_secs(30));
 /// how long the connections get to end in order
 const FAREWELL: Duration = Duration::from_millis(300);
+/// how long the recording gets to end, which may have turned off the speakers
+const RESTORE: Duration = Duration::from_millis(300);
 /// how often to look whether something is to be heard, for the window
 const LOOK: Duration = Duration::from_millis(500);
 
@@ -69,10 +77,10 @@ pub struct Options {
 pub enum Event {
     /// opened by either side
     Connected(Connection),
-    /// what is switched on there
+    /// what the other helper says
     Told {
         id: usize,
-        bits: u8,
+        byte: u8,
     },
     Lost {
         id: usize,
@@ -91,10 +99,11 @@ pub enum Part {
 
 struct Link {
     connection: Connection,
-    /// what is switched on there
+    /// where the sound of that device is played; `None` until it has told
+    output: Option<Place>,
+    /// what it was told last about the sound of this one
     told: u8,
-    /// what is switched on here
-    tell: watch::Sender<u8>,
+    tell: UnboundedSender<u8>,
     incoming: Arc<Incoming>,
     tasks: [JoinHandle<()>; 2],
 }
@@ -120,12 +129,14 @@ pub struct Engine {
     allowed: HashSet<Fingerprint>,
     peers: Vec<HelperPeer>,
 
-    switches: SoundSwitches,
+    settings: SoundSettings,
     connector: Option<Connector>,
     backoff: Backoff,
     links: HashMap<Fingerprint, Link>,
     outgoing: Outgoing,
     recording: Option<Running>,
+    /// it is not to be heard here meanwhile
+    quiet: Arc<AtomicBool>,
 
     problems: Vec<(Part, String)>,
     /// what the app was told last
@@ -149,12 +160,13 @@ impl Engine {
             own: None,
             allowed: HashSet::new(),
             peers: Vec::new(),
-            switches: SoundSwitches::default(),
+            settings: SoundSettings::default(),
             connector: None,
             backoff: Backoff::new(PAUSE.0, PAUSE.1),
             links: HashMap::new(),
             outgoing: Outgoing::default(),
             recording: None,
+            quiet: Arc::default(),
             problems: Vec::new(),
             told: Default::default(),
         }
@@ -173,7 +185,9 @@ impl Engine {
             }
             self.tell_app();
         }
-        self.recording = None;
+        if let Some(recording) = self.recording.take() {
+            recording.end(RESTORE);
+        }
         self.request(FrontendRequest::MediaReady(None));
         self.links.clear();
         if let Some(connector) = self.connector.take() {
@@ -194,10 +208,11 @@ impl Engine {
                     }
                 },
             },
-            Any::App(ToMedia::Sound(switches)) => {
-                self.switches = switches;
+            Any::App(ToMedia::Sound(settings)) => {
+                self.settings = settings;
                 self.update();
             }
+            Any::App(ToMedia::Choose { device, on }) => self.choose(&device, on),
             // see `run`
             Any::AppGone => {}
             Any::Service(event) => self.service(event),
@@ -215,16 +230,14 @@ impl Engine {
     /// if there is anything new
     fn tell_app(&mut self) {
         let is_sounding = self.recording.is_some() && self.outgoing.is_sounding();
-        let links = self.links.iter().map(|(device, link)| {
-            let device = device.to_string();
-            let on = self.switches.on.contains(&device);
-            SoundLink {
-                plays: link.told & PLAYS != 0,
-                sends: link.told & SENDS != 0,
-                heard_there: is_sounding && on && link.told & PLAYS != 0,
-                heard_here: self.switches.from.contains(&device) && link.incoming.last.is_recent(),
-                device,
-            }
+        let links = self.links.iter().filter_map(|(device, link)| {
+            let output = link.output?;
+            Some(SoundLink {
+                output,
+                heard_there: is_sounding && self.is_sent_to(*device, link),
+                heard_here: self.is_played(link) && link.incoming.last.is_recent(),
+                device: device.to_string(),
+            })
         });
         let mut links: Vec<_> = links.collect();
         links.sort_by(|a, b| a.device.cmp(&b.device));
@@ -377,12 +390,7 @@ impl Engine {
     fn link(&mut self, event: Event) {
         match event {
             Event::Connected(connection) => self.connected(connection),
-            Event::Told { id, bits } => {
-                if let Some(link) = self.links.values_mut().find(|l| l.connection.id() == id) {
-                    link.told = bits;
-                    self.update();
-                }
-            }
+            Event::Told { id, byte } => self.told_by(id, byte),
             Event::Lost { id } => {
                 self.links.retain(|_, link| link.connection.id() != id);
                 self.update();
@@ -400,7 +408,9 @@ impl Engine {
             return;
         }
         log::info!("sound can be exchanged with {}", device.short());
-        let (tell, telling) = watch::channel(self.bits(device));
+        let (tell, telling) = unbounded_channel();
+        let state = self.state(device);
+        let _ = tell.send(state);
         let incoming = Arc::<Incoming>::default();
         let playing = incoming::play(connection.clone(), incoming.clone(), self.system.clone(), {
             let events = self.events.clone();
@@ -410,7 +420,8 @@ impl Engine {
         let link = Link {
             tasks: [tokio::spawn(talking), tokio::spawn(playing)],
             connection,
-            told: 0,
+            output: None,
+            told: state,
             tell,
             incoming,
         };
@@ -418,38 +429,109 @@ impl Engine {
         self.update();
     }
 
-    /// what is switched on here for the device
-    fn bits(&self, device: Fingerprint) -> u8 {
-        let device = device.to_string();
-        let bit = |bit, on| if on { bit } else { 0 };
-        bit(PLAYS, self.switches.from.contains(&device))
-            | bit(SENDS, self.switches.on.contains(&device))
+    fn told_by(&mut self, id: usize, byte: u8) {
+        let link = (self.links.iter_mut()).find(|(_, link)| link.connection.id() == id);
+        let Some((device, link)) = link else {
+            return;
+        };
+        match byte {
+            0 => link.output = Some(Place::Itself),
+            1 => link.output = Some(Place::Here),
+            2 => link.output = Some(Place::Everywhere),
+            3 => link.output = Some(Place::Elsewhere),
+            asked if asked & !0x0F == ASKED => {
+                let output = match asked & 0x0F {
+                    0 => Output::Here,
+                    1 => Output::Only(device.to_string()),
+                    2 => Output::Everywhere,
+                    _ => return,
+                };
+                if self.settings.shared {
+                    log::info!("{} chose where the sound is played", device.short());
+                    self.settings.output = output.clone();
+                    // which keeps it
+                    (self.app)(FromMedia::Chosen(output));
+                }
+            }
+            // of a newer version
+            _ => return,
+        }
+        self.update();
     }
 
-    /// Something was switched here or there, or the connections changed.
+    /// ask another device to play its sound there
+    fn choose(&self, device: &str, on: Place) {
+        let link = device
+            .parse()
+            .ok()
+            .and_then(|device| self.links.get(&device));
+        let place = match on {
+            Place::Itself => 0,
+            Place::Here => 1,
+            Place::Everywhere => 2,
+            Place::Elsewhere => return,
+        };
+        if let Some(link) = link.filter(|_| self.settings.shared) {
+            let _ = link.tell.send(ASKED | place);
+        }
+    }
+
+    /// what the device is told about the sound of this one
+    fn state(&self, device: Fingerprint) -> u8 {
+        match &self.settings.output {
+            _ if !self.settings.shared => 0,
+            Output::Here => 0,
+            Output::Only(only) if *only == device.to_string() => 1,
+            Output::Everywhere => 2,
+            Output::Only(_) => 3,
+        }
+    }
+
+    fn is_sent_to(&self, device: Fingerprint, link: &Link) -> bool {
+        link.output.is_some() && matches!(self.state(device), 1 | 2)
+    }
+
+    /// whether the sound of that device is played here
+    fn is_played(&self, link: &Link) -> bool {
+        self.settings.shared && matches!(link.output, Some(Place::Here | Place::Everywhere))
+    }
+
+    /// Something was chosen here or there, or the connections changed.
     fn update(&mut self) {
         let mut targets = Vec::new();
+        let mut plays = false;
         for (device, link) in &self.links {
-            let bits = self.bits(*device);
-            link.tell
-                .send_if_modified(|b| std::mem::replace(b, bits) != bits);
-            link.incoming.wanted.store(bits & PLAYS != 0, Relaxed);
-            if bits & SENDS != 0 && link.told & PLAYS != 0 {
+            let is_played = self.is_played(link);
+            link.incoming.wanted.store(is_played, Relaxed);
+            plays |= is_played;
+            if self.is_sent_to(*device, link) {
                 targets.push(link.connection.clone());
             }
         }
+        let states: Vec<_> = self.links.keys().map(|d| (*d, self.state(*d))).collect();
+        for (device, state) in states {
+            if let Some(link) = self.links.get_mut(&device).filter(|l| l.told != state) {
+                link.told = state;
+                let _ = link.tell.send(state);
+            }
+        }
         let record = !targets.is_empty();
+        // it is to be heard somewhere at any rate
+        let only_there = record && matches!(self.settings.output, Output::Only(_));
+        let quiet = only_there && !(plays && self.system.quiet_is_for_all());
+        self.quiet.store(quiet, Relaxed);
         self.outgoing.set_targets(targets);
         if record && self.recording.is_none() {
             log::info!("the sound of this computer is played on another device");
             let heard = Box::new(self.outgoing.sender());
             let trouble = trouble(self.events.clone(), Part::Recording);
-            self.recording = Some(self.system.record(heard, trouble));
+            let recording = self.system.record(heard, self.quiet.clone(), trouble);
+            self.recording = Some(recording);
         } else if !record && self.recording.take().is_some() {
             log::info!("the sound of this computer is not played elsewhere any more");
             self.set_problem(Part::Recording, None);
         }
-        if self.switches.from.is_empty() {
+        if !plays {
             self.set_problem(Part::Playing, None);
         }
     }
@@ -467,16 +549,23 @@ fn trouble(events: Events, part: Part) -> Trouble {
     })
 }
 
-/// Tell the other helper what is switched on here, and listen to what it says, until the
+/// Tell the other helper what is in `telling`, and listen to what it says, until the
 /// connection ends.
-async fn talk(connection: Connection, telling: watch::Receiver<u8>, events: Events) {
+async fn talk(connection: Connection, telling: UnboundedReceiver<u8>, events: Events) {
     let id = connection.id();
     let listening = async {
         let mut stream = connection.quic().accept_uni().await.ok()?;
         let mut byte = [0];
         stream.read_exact(&mut byte).await.ok()?;
+        if byte[0] != VERSION {
+            log::warn!(
+                "{} has another version of Perry, and no sound can be exchanged with it",
+                connection.fingerprint().short()
+            );
+            return None;
+        }
         while stream.read_exact(&mut byte).await.is_ok() {
-            events.send(Any::Link(Event::Told { id, bits: byte[0] }));
+            events.send(Any::Link(Event::Told { id, byte: byte[0] }));
         }
         Some(())
     };
@@ -493,12 +582,11 @@ async fn talk(connection: Connection, telling: watch::Receiver<u8>, events: Even
     events.send(Any::Link(Event::Lost { id }));
 }
 
-async fn tell(connection: &Connection, mut telling: watch::Receiver<u8>) -> Option<()> {
+async fn tell(connection: &Connection, mut telling: UnboundedReceiver<u8>) -> Option<()> {
     let mut stream = connection.quic().open_uni().await.ok()?;
     stream.write_all(&[VERSION]).await.ok()?;
-    loop {
-        let bits = *telling.borrow_and_update();
-        stream.write_all(&[bits]).await.ok()?;
-        telling.changed().await.ok()?;
+    while let Some(byte) = telling.recv().await {
+        stream.write_all(&[byte]).await.ok()?;
     }
+    Some(())
 }

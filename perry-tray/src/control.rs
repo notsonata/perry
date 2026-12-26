@@ -9,7 +9,7 @@
 //! and [`FromFiles`]. What it does is shown in the window, by way of [`Status::files`]. So is the
 //! one for sound (`perry --media`, ADR 0010), with [`ToMedia`] and [`FromMedia`].
 
-use std::{collections::BTreeSet, path::PathBuf};
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
@@ -51,15 +51,14 @@ pub enum ToApp {
     SetDragFiles(bool),
     /// the [`Transfer::id`]
     CancelTransfer(u64),
-    /// play the sound of this computer on the device with this fingerprint
-    PlaySoundOn {
+    /// kept by the app and not offered to other programs
+    ShareSound(bool),
+    /// where the sound of this computer is played
+    PlaySoundOn(Output),
+    /// ask the device with this fingerprint to play its sound there
+    PlaySoundOf {
         device: String,
-        on: bool,
-    },
-    /// play the sound of the device with this fingerprint here
-    PlaySoundFrom {
-        device: String,
-        on: bool,
+        on: Place,
     },
     /// do not ask about the device with this fingerprint again until Perry is started anew
     IgnoreDevice(String),
@@ -242,45 +241,51 @@ impl Transfer {
     }
 }
 
-/// whether the sound of this system can be played on others
-pub const SOUND_LEAVES: bool = cfg!(windows);
-/// whether the sound of others can be played on this system
-pub const SOUND_ARRIVES: bool = cfg!(target_os = "macos");
+/// whether sound can be shared on this system
+pub const SOUND_AVAILABLE: bool = cfg!(any(windows, target_os = "macos"));
 
-/// The devices sound is exchanged with, by fingerprint. Kept by the app, and like the other
-/// switches not offered to other programs or devices.
+/// where the sound of this computer is played
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct SoundSwitches {
-    /// they play the sound of this one
-    pub on: BTreeSet<String>,
-    /// their sound is played here
-    pub from: BTreeSet<String>,
+pub enum Output {
+    #[default]
+    Here,
+    /// Only on the device with this fingerprint. While that is not connected, here.
+    Only(String),
+    /// here and on all connected devices
+    Everywhere,
 }
 
-impl SoundSwitches {
-    /// nothing that is not possible here
-    pub fn available(&self) -> Self {
-        let mut switches = self.clone();
-        if !SOUND_LEAVES {
-            switches.on.clear();
-        }
-        if !SOUND_ARRIVES {
-            switches.from.clear();
-        }
-        switches
-    }
+/// where the sound of another device is played, as seen from here
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Place {
+    #[default]
+    Itself,
+    /// only here
+    Here,
+    Everywhere,
+    /// only on a third device
+    Elsewhere,
+}
 
-    pub fn is_empty(&self) -> bool {
-        self.on.is_empty() && self.from.is_empty()
-    }
+/// Kept by the app. The switch is not offered to other programs or devices; the output can
+/// also be chosen on the other devices that share sound.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SoundSettings {
+    pub shared: bool,
+    pub output: Output,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ToMedia {
     /// First, and whenever the service was started: connect to it without a long wait.
     Connect,
-    Sound(SoundSwitches),
+    Sound(SoundSettings),
+    /// ask the device with this fingerprint to play its sound there
+    Choose {
+        device: String,
+        on: Place,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -289,33 +294,57 @@ pub enum FromMedia {
     Sound(Vec<SoundLink>),
     /// why something does not work, until it is solved
     Problem(Option<String>),
+    /// where the sound of this computer is played was chosen on another device
+    Chosen(Output),
 }
 
-/// a connected device, as far as sound goes
+/// a connected device that shares sound
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SoundLink {
     /// its fingerprint
     pub device: String,
-    /// it is switched on there that it plays the sound of this one
-    pub plays: bool,
-    /// it is switched on there that this one plays its sound
-    pub sends: bool,
+    /// where its sound is played
+    pub output: Place,
     /// something of this one is to be heard there
     pub heard_there: bool,
     /// something of it is to be heard here
     pub heard_here: bool,
 }
 
-/// Sound between devices, as the window shows it.
+/// Sound between devices, as the window and the menu show it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Sound {
-    /// this system can do that: [`SOUND_LEAVES`]
-    pub leaves: bool,
-    /// and [`SOUND_ARRIVES`]
-    pub arrives: bool,
-    pub switches: SoundSwitches,
+    pub settings: SoundSettings,
     pub links: Vec<SoundLink>,
     pub problem: Option<String>,
+}
+
+impl Sound {
+    /// What can be chosen for the sound of this computer, and whether it is there: the
+    /// device that is chosen may not be connected.
+    pub fn outputs(&self) -> Vec<(Output, bool)> {
+        let devices = self.links.iter().map(|link| link.device.clone());
+        let mut outputs = vec![(Output::Here, true)];
+        outputs.extend(devices.map(|device| (Output::Only(device), true)));
+        let chosen = &self.settings.output;
+        if outputs.iter().all(|(output, _)| output != chosen) && *chosen != Output::Everywhere {
+            outputs.push((chosen.clone(), false));
+        }
+        outputs.push((Output::Everywhere, true));
+        outputs
+    }
+}
+
+impl SoundLink {
+    /// what can be chosen for the sound of that device
+    pub fn outputs(&self) -> Vec<Place> {
+        let mut outputs = vec![Place::Itself, Place::Here, Place::Everywhere];
+        // can only be chosen there
+        if self.output == Place::Elsewhere {
+            outputs.push(Place::Elsewhere);
+        }
+        outputs
+    }
 }
 
 #[cfg(test)]

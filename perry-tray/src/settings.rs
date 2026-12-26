@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::control::SoundSwitches;
+use crate::control::SoundSettings;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -13,7 +13,7 @@ pub struct Settings {
     pub detailed_logs: bool,
     /// files are dragged between this device and the others
     pub drag_files: bool,
-    pub sound: SoundSwitches,
+    pub sound: SoundSettings,
 }
 
 impl Settings {
@@ -42,6 +42,7 @@ pub fn service_log_level(detailed: bool, inherited: bool) -> Option<&'static str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::control::Output;
 
     #[test]
     fn round_trip() {
@@ -52,9 +53,9 @@ mod tests {
                         stopped,
                         detailed_logs,
                         drag_files,
-                        sound: SoundSwitches {
-                            on: ["aa:bb".to_owned()].into(),
-                            from: Default::default(),
+                        sound: SoundSettings {
+                            shared: !drag_files,
+                            output: Output::Only("aa:bb".to_owned()),
                         },
                     };
                     assert_eq!(Settings::decode(&settings.encode()), Some(settings));
@@ -72,6 +73,9 @@ mod tests {
         let newer = r#"{"stopped": true, "added_later": 3}"#;
         assert_eq!(Settings::decode(newer), Some(stopped));
         assert_eq!(Settings::decode("{}"), Some(Settings::default()));
+        // sound is shared in another way since, and has to be turned on again
+        let older = r#"{"sound": {"on": ["aa:bb"], "from": []}}"#;
+        assert_eq!(Settings::decode(older), Some(Settings::default()));
         for broken in ["", "{", "[1]", r#"{"stopped": "yes"}"#, "{}{}"] {
             assert_eq!(Settings::decode(broken), None, "{broken}");
         }

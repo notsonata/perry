@@ -1,11 +1,9 @@
-//! Runs the helper for sound (`perry --media`, ADR 0010) while sound is exchanged with a
-//! device, and keeps what it said last, for the window.
+//! Runs the helper for sound (`perry --media`, ADR 0010) while sound is shared with
+//! other devices, and keeps what it said last, for the window.
 
 use std::{io, process::Command};
 
-use perry_tray::control::{
-    FromMedia, SOUND_ARRIVES, SOUND_LEAVES, Sound, SoundLink, SoundSwitches, ToMedia,
-};
+use perry_tray::control::{FromMedia, Output, Place, Sound, SoundLink, SoundSettings, ToMedia};
 
 use crate::{
     child,
@@ -19,7 +17,7 @@ pub type Event = helper_host::Event<FromMedia>;
 
 pub struct MediaHost {
     host: HelperHost<Pending, FromMedia>,
-    switches: SoundSwitches,
+    settings: SoundSettings,
     links: Vec<SoundLink>,
     problem: Option<String>,
 }
@@ -31,7 +29,7 @@ impl MediaHost {
     ) -> Self {
         Self {
             host: HelperHost::new("the helper for sound", command, report),
-            switches: SoundSwitches::default(),
+            settings: SoundSettings::default(),
             links: Vec::new(),
             problem: None,
         }
@@ -40,26 +38,29 @@ impl MediaHost {
     pub fn status(&self) -> Sound {
         let problem = self.host.problem().or(self.problem.as_deref());
         Sound {
-            leaves: SOUND_LEAVES,
-            arrives: SOUND_ARRIVES,
-            switches: self.switches.clone(),
+            settings: self.settings.clone(),
             links: self.links.clone(),
             problem: problem.map(str::to_owned),
         }
     }
 
-    /// It runs while anything is switched on.
-    pub fn set_switches(&mut self, switches: SoundSwitches) {
-        self.switches = switches;
-        let enabled = !self.switches.is_empty();
-        let first = || Pending::first(&self.switches);
-        if self.host.set_enabled(enabled, first) {
+    /// It runs while sound is shared.
+    pub fn set(&mut self, settings: SoundSettings) {
+        self.settings = settings;
+        let first = || Pending::first(&self.settings);
+        if self.host.set_enabled(self.settings.shared, first) {
             self.links.clear();
             self.problem = None;
         } else {
             self.host
-                .tell(|pending| pending.switches = Some(self.switches.clone()));
+                .tell(|pending| pending.settings = Some(self.settings.clone()));
         }
+    }
+
+    /// ask the device to play its sound there
+    pub fn choose(&self, device: String, on: Place) {
+        self.host
+            .tell(|pending| pending.choice = Some((device, on)));
     }
 
     /// the service was started
@@ -67,14 +68,18 @@ impl MediaHost {
         self.host.tell(|pending| pending.connect = true);
     }
 
-    pub fn event(&mut self, id: u64, event: Event) {
-        let first = || Pending::first(&self.switches);
+    /// Returns where the sound of this computer is played from now on, if that was chosen
+    /// on another device.
+    pub fn event(&mut self, id: u64, event: Event) -> Option<Output> {
+        let first = || Pending::first(&self.settings);
         match self.host.event(id, event, first) {
             Happened::Nothing => {}
             Happened::Said(FromMedia::Sound(links)) => self.links = links,
             Happened::Said(FromMedia::Problem(problem)) => self.problem = problem,
+            Happened::Said(FromMedia::Chosen(output)) => return Some(output),
             Happened::Stopped => self.links.clear(),
         }
+        None
     }
 
     /// Ask it to end, by closing its input, and see to it that it does. Does not wait.
@@ -92,14 +97,16 @@ impl MediaHost {
 #[derive(Default)]
 struct Pending {
     /// the last ones count
-    switches: Option<SoundSwitches>,
+    settings: Option<SoundSettings>,
+    choice: Option<(String, Place)>,
     connect: bool,
 }
 
 impl Pending {
-    fn first(switches: &SoundSwitches) -> Self {
+    fn first(settings: &SoundSettings) -> Self {
         Self {
-            switches: Some(switches.clone()),
+            settings: Some(settings.clone()),
+            choice: None,
             connect: true,
         }
     }
@@ -109,8 +116,11 @@ impl child::Pending for Pending {
     type Message = ToMedia;
 
     fn next(&mut self) -> Option<ToMedia> {
-        if let Some(switches) = self.switches.take() {
-            return Some(ToMedia::Sound(switches));
+        if let Some(settings) = self.settings.take() {
+            return Some(ToMedia::Sound(settings));
+        }
+        if let Some((device, on)) = self.choice.take() {
+            return Some(ToMedia::Choose { device, on });
         }
         std::mem::take(&mut self.connect).then_some(ToMedia::Connect)
     }

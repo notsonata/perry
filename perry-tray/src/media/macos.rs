@@ -1,6 +1,14 @@
 //! Core Audio.
 
-use std::{ffi::c_void, ptr::NonNull, slice, time::Duration};
+mod tap;
+
+use std::{
+    ffi::c_void,
+    ptr::NonNull,
+    slice,
+    sync::{Arc, Mutex, PoisonError, atomic::AtomicBool},
+    time::Duration,
+};
 
 use objc2_audio_toolbox::{
     AURenderCallbackStruct, AudioComponentDescription, AudioComponentFindNext,
@@ -17,14 +25,16 @@ use objc2_core_audio_types::{
 };
 use sound_stream::RATE;
 
-use super::system::{Fill, Heard, Running, System, Trouble, run};
+use super::system::{Control, Fill, Heard, Running, System, Trouble, run};
 
 pub struct Mac;
 
 impl System for Mac {
-    fn record(&self, _: Heard, trouble: Trouble) -> Running {
-        run("recording sound", trouble, |_| {
-            Err("this is not possible on a Mac yet".to_owned())
+    fn record(&self, mut heard: Heard, quiet: Arc<AtomicBool>, trouble: Trouble) -> Running {
+        // before the first sound is played, too
+        Playing::count(0);
+        run("recording sound", trouble, move |control| {
+            tap::record(&mut heard, &quiet, control)
         })
     }
 
@@ -33,10 +43,39 @@ impl System for Mac {
         run("playing sound", trouble, move |control| {
             // dropped before `fill` can be used again
             let _output = Output::start(&mut fill)?;
+            let _playing = Playing::new();
             control.works();
             while !control.stopped_within(Duration::from_secs(3600)) {}
             Ok(())
         })
+    }
+
+    /// only what the other programs play
+    fn quiet_is_for_all(&self) -> bool {
+        false
+    }
+}
+
+/// The Mac does not go to sleep by itself as long as one of these is there.
+struct Playing;
+
+impl Playing {
+    fn new() -> Self {
+        Self::count(1);
+        Self
+    }
+
+    fn count(change: isize) {
+        static OUTPUTS: Mutex<isize> = Mutex::new(0);
+        let mut outputs = OUTPUTS.lock().unwrap_or_else(PoisonError::into_inner);
+        *outputs += change;
+        tap::allow_sleep(*outputs == 0);
+    }
+}
+
+impl Drop for Playing {
+    fn drop(&mut self) {
+        Self::count(-1);
     }
 }
 

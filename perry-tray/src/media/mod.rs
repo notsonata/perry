@@ -1,7 +1,7 @@
-//! The helper for sound, `perry --media`: plays the sound of one device on the other (ADR
-//! 0010). A process of its own, started by the app while that is switched on for a device.
+//! The helper for sound, `perry --media`: plays the sound of one device on another (ADR
+//! 0010). A process of its own, started by the app while sound is shared.
 //!
-//! - [`engine`] knows what is switched on, here and on the other devices, and has sound
+//! - [`engine`] knows where the sound of each device is to be played, and has sound
 //!   recorded and played accordingly.
 //! - [`outgoing`] sends what is recorded, and [`incoming`] plays what arrives. What happens to
 //!   the sound itself is in the crate `sound-stream`.
@@ -76,6 +76,8 @@ pub fn run() {
 
 /// until the app is gone
 fn start() -> io::Result<()> {
+    #[cfg(windows)]
+    windows::restore();
     let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
     let events = Events(sender);
     let app = helper::tell_app()?;

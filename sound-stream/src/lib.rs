@@ -27,6 +27,7 @@ mod resampler;
 pub use packer::Packer;
 pub use packet::{PACKET_BYTES, Packet};
 pub use player::{Player, Report};
+pub use resampler::Resampler;
 
 use std::time::Duration;
 

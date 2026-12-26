@@ -29,7 +29,7 @@ const WAITING: usize = 256;
 /// what the engine and the task share
 #[derive(Default)]
 pub struct Incoming {
-    /// it is switched on
+    /// the sound of that device is played here
     pub wanted: AtomicBool,
     pub last: Last,
 }

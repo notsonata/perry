@@ -25,6 +25,12 @@ pub struct Resampler {
     fraction: f64,
 }
 
+impl Default for Resampler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Resampler {
     pub fn new() -> Self {
         let centre = (TAPS / 2 - 1) as f64;

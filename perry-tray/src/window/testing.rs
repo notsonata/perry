@@ -77,11 +77,7 @@ pub fn with_status(os: Os, change: impl FnOnce(&mut Status)) -> ToWindow {
         pending: vec![],
         error: None,
         files: mac.then(Files::default),
-        sound: Some(Sound {
-            leaves: !mac,
-            arrives: mac,
-            ..Default::default()
-        }),
+        sound: Some(Sound::default()),
         service_log: format!("{logs}lan-mouse.log").into(),
         app_log: format!("{logs}perry.log").into(),
     };

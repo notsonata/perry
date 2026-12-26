@@ -11,7 +11,7 @@ use std::{
 
 use lan_mouse_ipc::{FrontendEvent, FrontendRequest, HelperPeer};
 use peer_link::Identity;
-use perry_tray::control::{FromMedia, SoundLink, SoundSwitches, ToMedia};
+use perry_tray::control::{FromMedia, Output, Place, SoundLink, SoundSettings, ToMedia};
 use sound_stream::RATE;
 use tokio::{
     sync::mpsc::{UnboundedReceiver, unbounded_channel},
@@ -36,6 +36,9 @@ struct Fake {
     recording: AtomicBool,
     playing: AtomicBool,
     broken: AtomicBool,
+    /// not to be heard where it is recorded
+    quiet: AtomicBool,
+    quiet_is_for_all: AtomicBool,
     played: Mutex<Vec<f32>>,
 }
 
@@ -57,7 +60,7 @@ impl Drop for Set {
 
 impl System for FakeSystem {
     /// a tone of 480 Hz
-    fn record(&self, mut heard: Heard, trouble: Trouble) -> Running {
+    fn record(&self, mut heard: Heard, quiet: Arc<AtomicBool>, trouble: Trouble) -> Running {
         let fake = self.0.clone();
         run("recording", trouble, move |control| {
             if fake.broken.load(Relaxed) {
@@ -74,7 +77,9 @@ impl System for FakeSystem {
                     break;
                 }
                 heard(&tone);
+                fake.quiet.store(quiet.load(Relaxed), Relaxed);
             }
+            fake.quiet.store(false, Relaxed);
             Ok(())
         })
     }
@@ -93,12 +98,27 @@ impl System for FakeSystem {
                 fill(&mut out);
                 fake.played.lock().unwrap().extend(out.map(|f| f[0]));
             }
+            // it ends with silence
+            fake.played.lock().unwrap().extend([0.; 4800]);
             Ok(())
         })
+    }
+
+    fn quiet_is_for_all(&self) -> bool {
+        self.0.quiet_is_for_all.load(Relaxed)
     }
 }
 
 impl FakeSystem {
+    /// the sound of the other device is played, as loud as it was recorded
+    fn plays(&self) -> bool {
+        (self.loudness() - 0.177).abs() < 0.01
+    }
+
+    fn is_silent(&self) -> bool {
+        self.loudness() < 0.001
+    }
+
     fn is(&self, which: fn(&Fake) -> &AtomicBool) -> bool {
         which(&self.0).load(Relaxed)
     }
@@ -118,6 +138,8 @@ struct Device {
     app: UnboundedReceiver<FromMedia>,
     links: Vec<SoundLink>,
     problem: Option<String>,
+    /// for this device, on another one
+    chosen: Option<Output>,
     system: FakeSystem,
     port: u16,
 }
@@ -160,6 +182,7 @@ impl Device {
             app,
             links: Vec::new(),
             problem: None,
+            chosen: None,
             system,
             port: 0,
         }
@@ -204,13 +227,21 @@ impl Device {
         }]));
     }
 
-    fn switch(&self, on: Option<&str>, from: Option<&str>) {
-        let set = |device: Option<&str>| device.into_iter().map(str::to_owned).collect();
-        let switches = SoundSwitches {
-            on: set(on),
-            from: set(from),
+    fn play_on(&self, output: Output) {
+        let settings = SoundSettings {
+            shared: true,
+            output,
         };
-        self.events.send(Event::App(ToMedia::Sound(switches)));
+        self.events.send(Event::App(ToMedia::Sound(settings)));
+    }
+
+    fn choose(&self, other: &Device, on: Place) {
+        let device = other.fingerprint.clone();
+        self.events.send(Event::App(ToMedia::Choose { device, on }));
+    }
+
+    fn only(&self) -> Output {
+        Output::Only(self.fingerprint.clone())
     }
 
     /// until the app is told that its only connection is like this
@@ -220,6 +251,7 @@ impl Device {
                 match self.app.recv().await.expect("runs") {
                     FromMedia::Sound(links) => self.links = links,
                     FromMedia::Problem(problem) => self.problem = problem,
+                    FromMedia::Chosen(output) => self.chosen = Some(output),
                 }
             }
         };
@@ -232,6 +264,9 @@ async fn pair() -> (Device, Device) {
     let (pc_is, mac_is) = (pc.fingerprint.clone(), mac.fingerprint.clone());
     pc.connect(&mac_is).await;
     mac.connect(&pc_is).await;
+    // the app says this first
+    pc.play_on(Output::Here);
+    mac.play_on(Output::Here);
     // like the PC, whose firewall lets nobody in
     pc.sees(&mac);
     pc.link("connected", |link| link.is_some()).await;
@@ -240,54 +275,111 @@ async fn pair() -> (Device, Device) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn sound_is_played_there_only_if_both_want_it() {
+async fn sound_is_played_where_it_is_chosen() {
     let (mut pc, mut mac) = pair().await;
-    let (pc_is, mac_is) = (pc.fingerprint.clone(), mac.fingerprint.clone());
-
-    mac.switch(None, Some(&pc_is));
-    pc.link("told", |link| link.unwrap().plays).await;
-    assert!(!pc.links[0].heard_there);
     sleep(Duration::from_millis(100)).await;
-    assert!(!pc.system.is(|s| &s.recording), "not switched on here");
+    for device in [&pc, &mac] {
+        assert!(!device.system.is(|s| &s.recording));
+        assert!(!device.system.is(|s| &s.playing));
+    }
 
-    pc.switch(Some(&mac_is), None);
-    mac.link("told", |link| link.unwrap().sends).await;
-    until("a full tone", || {
-        (mac.system.loudness() - 0.177).abs() < 0.01
+    pc.play_on(Output::Everywhere);
+    until("a full tone", || mac.system.plays()).await;
+    pc.link("heard", |link| link.unwrap().heard_there).await;
+    mac.link("heard", |link| {
+        let link = link.unwrap();
+        link.heard_here && link.output == Place::Everywhere
     })
     .await;
-    pc.link("heard", |link| link.unwrap().heard_there).await;
-    mac.link("heard", |link| link.unwrap().heard_here).await;
     assert!(!mac.system.is(|s| &s.recording));
     assert!(!pc.system.is(|s| &s.playing));
+    assert!(!pc.system.is(|s| &s.quiet), "it is to be heard there too");
 
-    // switched off where it is played, and on again
-    for _ in 0..4 {
-        mac.switch(None, None);
-        until("not recorded", || !pc.system.is(|s| &s.recording)).await;
-        until("quiet", || mac.system.loudness() < 0.001).await;
-        mac.switch(None, Some(&pc_is));
-        until("a tone again", || mac.system.loudness() > 0.15).await;
-    }
-    mac.switch(None, None);
-    pc.link("told", |link| !link.unwrap().plays).await;
-    mac.link("not heard", |link| !link.unwrap().heard_here)
+    pc.play_on(mac.only());
+    until("not to be heard there", || pc.system.is(|s| &s.quiet)).await;
+    mac.link("told", |link| link.unwrap().output == Place::Here)
         .await;
-    mac.switch(None, Some(&pc_is));
-    until("a tone again", || mac.system.loudness() > 0.15).await;
-    // and where it comes from
-    pc.switch(None, None);
-    until("not recorded", || !pc.system.is(|s| &s.recording)).await;
-    mac.link("told", |link| !link.unwrap().sends).await;
+    assert!(mac.system.plays());
+
+    for _ in 0..4 {
+        pc.play_on(Output::Here);
+        until("not recorded", || !pc.system.is(|s| &s.recording)).await;
+        until("silence", || mac.system.is_silent()).await;
+        pc.play_on(mac.only());
+        until("a tone again", || mac.system.plays()).await;
+    }
+    pc.play_on(Output::Here);
+    mac.link("not heard", |link| {
+        let link = link.unwrap();
+        !link.heard_here && link.output == Place::Itself
+    })
+    .await;
+    // a device that is not there
+    pc.play_on(Output::Only("aa:bb".to_owned()));
+    mac.link("told", |link| link.unwrap().output == Place::Elsewhere)
+        .await;
+    sleep(Duration::from_millis(100)).await;
+    assert!(!pc.system.is(|s| &s.recording));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sound_goes_both_ways_at_once() {
+    let (pc, mac) = pair().await;
+    // like Windows
+    pc.system.0.quiet_is_for_all.store(true, Relaxed);
+    pc.play_on(mac.only());
+    mac.play_on(Output::Here);
+    until("a tone", || mac.system.plays()).await;
+    until("quiet", || pc.system.is(|s| &s.quiet)).await;
+    mac.play_on(pc.only());
+    until("a tone", || pc.system.plays() && mac.system.plays()).await;
+    until("quiet", || mac.system.is(|s| &s.quiet)).await;
+    // the sound of the Mac would not be heard either
+    until("not quiet", || !pc.system.is(|s| &s.quiet)).await;
+    mac.play_on(Output::Here);
+    until("quiet", || pc.system.is(|s| &s.quiet)).await;
+    assert!(!mac.system.is(|s| &s.quiet));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn it_can_be_chosen_on_the_other_device() {
+    let (mut pc, mut mac) = pair().await;
+    for (place, output) in [
+        (Place::Here, mac.only()),
+        (Place::Everywhere, Output::Everywhere),
+        (Place::Itself, Output::Here),
+    ] {
+        mac.choose(&pc, place);
+        mac.link("chosen", |link| link.unwrap().output == place)
+            .await;
+        let plays = place != Place::Itself;
+        until("it is so", || {
+            mac.system.plays() == plays && pc.system.is(|s| &s.recording) == plays
+        })
+        .await;
+        // for the app
+        pc.link("told", |_| true).await;
+        while pc.chosen.as_ref() != Some(&output) {
+            let told = timeout(Duration::from_secs(5), pc.app.recv()).await;
+            if let Some(FromMedia::Chosen(output)) = told.expect("told") {
+                pc.chosen = Some(output);
+            }
+        }
+    }
+    // not while it shares nothing
+    pc.events
+        .send(Event::App(ToMedia::Sound(SoundSettings::default())));
+    mac.choose(&pc, Place::Here);
+    sleep(Duration::from_millis(200)).await;
+    assert!(!pc.system.is(|s| &s.recording));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sound_ends_with_the_permission_and_with_the_helper() {
     let (mut pc, mut mac) = pair().await;
-    let (pc_is, mac_is) = (pc.fingerprint.clone(), mac.fingerprint.clone());
-    mac.switch(None, Some(&pc_is));
-    pc.switch(Some(&mac_is), None);
-    until("a tone", || mac.system.loudness() > 0.15).await;
+    let mac_is = mac.fingerprint.clone();
+    pc.play_on(mac.only());
+    until("a tone", || mac.system.plays()).await;
 
     pc.allow(&[]);
     until("not recorded", || !pc.system.is(|s| &s.recording)).await;
@@ -297,7 +389,7 @@ async fn sound_ends_with_the_permission_and_with_the_helper() {
     // it is as before when it is allowed again
     pc.allow(&[&mac_is]);
     until("a tone again", || {
-        pc.system.is(|s| &s.recording) && mac.system.loudness() > 0.15
+        pc.system.is(|s| &s.recording) && mac.system.plays()
     })
     .await;
 
@@ -306,16 +398,14 @@ async fn sound_ends_with_the_permission_and_with_the_helper() {
     let gone =
         async { while pc.requests.recv().await != Some(FrontendRequest::MediaReady(None)) {} };
     timeout(Duration::from_secs(5), gone).await.expect("gone");
-    until("quiet", || mac.system.loudness() < 0.001).await;
+    until("quiet", || mac.system.is_silent()).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_problem_is_told_until_it_is_solved() {
     let (mut pc, mac) = pair().await;
     pc.system.0.broken.store(true, Relaxed);
-    let (pc_is, mac_is) = (pc.fingerprint.clone(), mac.fingerprint.clone());
-    mac.switch(None, Some(&pc_is));
-    pc.switch(Some(&mac_is), None);
+    pc.play_on(mac.only());
     let mut problem = async |wanted: Option<&str>| {
         let waiting = async {
             loop {
@@ -334,5 +424,5 @@ async fn a_problem_is_told_until_it_is_solved() {
     problem(Some(broken)).await;
     pc.system.0.broken.store(false, Relaxed);
     problem(None).await;
-    until("a tone", || mac.system.loudness() > 0.15).await;
+    until("a tone", || mac.system.plays()).await;
 }

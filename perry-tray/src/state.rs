@@ -174,6 +174,7 @@ pub struct State {
     /// fingerprints the user chose to ignore for the lifetime of the tray
     ignored: HashSet<String>,
     error: Option<String>,
+    sound: control::Sound,
     /// `None` where the system has no such permissions (Windows)
     permissions: Option<Permissions>,
     /// `None` hides "Launch at login"
@@ -473,6 +474,14 @@ impl State {
             service_log: service_log.to_owned(),
             app_log: app_log.to_owned(),
         }
+    }
+
+    pub fn set_sound(&mut self, sound: control::Sound) {
+        self.sound = sound;
+    }
+
+    pub fn sound(&self) -> &control::Sound {
+        &self.sound
     }
 
     /// `None` if it cannot be told

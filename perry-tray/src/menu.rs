@@ -4,7 +4,7 @@
 use lan_mouse_ipc::{ClientHandle, ClipboardStatus, Status};
 
 use crate::{
-    control::Page,
+    control::{Output, Page, Place, Sound},
     state::{Connection, Health, Process, State},
 };
 
@@ -15,6 +15,10 @@ pub enum Action {
     SetActive(ClientHandle, bool),
     Approve(String),
     ShareClipboard(bool),
+    /// where the sound of this computer is played
+    PlaySoundOn(Output),
+    /// ask the device with this fingerprint to play its sound there
+    PlaySoundOf(String, Place),
     /// open the System Settings pane for access to what other apps copied
     GrantClipboard,
     /// open the Accessibility pane of System Settings
@@ -200,6 +204,52 @@ fn clipboard_entry(status: ClipboardStatus) -> Option<Entry> {
     })
 }
 
+const HERE: &str = if cfg!(windows) { "This PC" } else { "This Mac" };
+
+/// Where the sound of each device is played. Nothing before there is another one.
+fn sound_entries(state: &State, sound: &Sound) -> Vec<Entry> {
+    let settings = &sound.settings;
+    if !settings.shared || sound.links.is_empty() && settings.output == Output::Here {
+        return vec![];
+    }
+    let mut entries = vec![];
+    if let Some(problem) = &sound.problem {
+        entries.push(Entry::Label(format!("Problem: {}", shortened(problem))));
+    }
+    let this = if cfg!(windows) { "this PC" } else { "this Mac" };
+    entries.push(Entry::Label(format!("Play {this}’s sound on")));
+    entries.extend(sound.outputs().into_iter().map(|(output, is_there)| {
+        let label = match &output {
+            Output::Here => HERE.to_owned(),
+            Output::Only(device) if is_there => state.name_of(device),
+            Output::Only(device) => format!("{} (not connected)", state.name_of(device)),
+            Output::Everywhere => "Everywhere".to_owned(),
+        };
+        Entry::Check {
+            label,
+            checked: output == settings.output,
+            enabled: is_there,
+            action: Action::PlaySoundOn(output),
+        }
+    }));
+    for link in &sound.links {
+        let name = state.name_of(&link.device);
+        entries.push(Entry::Label(format!("Play the sound of {name} on")));
+        entries.extend(link.outputs().into_iter().map(|place| Entry::Check {
+            label: match place {
+                Place::Itself => name.clone(),
+                Place::Here => HERE.to_owned(),
+                Place::Everywhere => "Everywhere".to_owned(),
+                Place::Elsewhere => "Another device".to_owned(),
+            },
+            checked: place == link.output,
+            enabled: place != Place::Elsewhere,
+            action: Action::PlaySoundOf(link.device.clone(), place),
+        }));
+    }
+    entries
+}
+
 fn service_entries(process: &Process) -> Vec<Entry> {
     match process {
         Process::Stopped => vec![item("Start", Action::Start)],
@@ -253,11 +303,18 @@ pub fn menu_model(state: &State, settled: bool) -> Vec<Entry> {
         item("Logs…", Action::OpenWindow(Page::Logs)),
         item("Quit Perry", Action::Quit),
     ];
-    [first, devices, service_entries(state.process()), last]
-        .into_iter()
-        .filter(|group| !group.is_empty())
-        .collect::<Vec<_>>()
-        .join(&Entry::Separator)
+    let sound = sound_entries(state, state.sound());
+    [
+        first,
+        devices,
+        sound,
+        service_entries(state.process()),
+        last,
+    ]
+    .into_iter()
+    .filter(|group| !group.is_empty())
+    .collect::<Vec<_>>()
+    .join(&Entry::Separator)
 }
 
 #[cfg(test)]
@@ -267,6 +324,7 @@ mod tests {
     use lan_mouse_ipc::{ClientConfig, ClientState, FrontendEvent, Position};
 
     use super::*;
+    use crate::control::SoundLink;
     use crate::permissions::Permissions;
 
     /// all actions in the menu that can be clicked
@@ -668,6 +726,65 @@ mod tests {
         // a new service has to report it again
         state.disconnected();
         assert_eq!(entry(&state), None);
+    }
+
+    #[test]
+    fn the_output_of_each_device_can_be_chosen() {
+        const PC: &str = "ab:cd:ef:01:02";
+        let entries = |sound: &Sound| {
+            let mut state = running();
+            state.set_sound(sound.clone());
+            let menu = menu_model(&state, true);
+            let checked = menu.iter().filter_map(|entry| match entry {
+                Entry::Check {
+                    checked: true,
+                    enabled,
+                    action,
+                    ..
+                } => Some((action.clone(), *enabled)),
+                _ => None,
+            });
+            let labels = labels(&menu).into_iter().map(str::to_owned);
+            (
+                labels.collect::<Vec<_>>().join("|"),
+                checked.collect::<Vec<_>>(),
+            )
+        };
+        let mut sound = Sound::default();
+        sound.links.push(SoundLink {
+            device: PC.to_owned(),
+            output: Place::Itself,
+            ..Default::default()
+        });
+        assert!(!entries(&sound).0.contains("sound"), "not shared");
+        sound.settings.shared = true;
+        let pc = "Device ab:cd:ef:01";
+        let (labels, checked) = entries(&sound);
+        let own = format!("’s sound on|{HERE}|{pc}|Everywhere|Play the sound of");
+        assert!(labels.contains(&own), "{labels}");
+        let others = format!("Play the sound of {pc} on|{pc}|{HERE}|Everywhere|-");
+        assert!(labels.contains(&others), "{labels}");
+        let itself = (Action::PlaySoundOf(PC.to_owned(), Place::Itself), true);
+        assert_eq!(
+            checked,
+            [(Action::PlaySoundOn(Output::Here), true), itself.clone()]
+        );
+
+        sound.settings.output = Output::Only(PC.to_owned());
+        let only = Action::PlaySoundOn(sound.settings.output.clone());
+        assert_eq!(entries(&sound).1, [(only.clone(), true), itself]);
+        sound.links[0].output = Place::Elsewhere;
+        assert!(entries(&sound).0.contains("Everywhere|Another device|-"));
+        // it is still what is chosen
+        sound.links.clear();
+        let (labels, checked) = entries(&sound);
+        assert!(labels.contains(&format!("|{pc} (not connected)|Everywhere|-")));
+        assert_eq!(checked, [(only, false)]);
+        sound.settings.output = Output::Here;
+        assert!(
+            !entries(&sound).0.contains("sound"),
+            "there is nothing to choose"
+        );
     }
 
     #[test]

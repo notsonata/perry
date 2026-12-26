@@ -3,7 +3,6 @@
 //! Nothing here may block on the daemon, or Quit would stop responding.
 
 use std::{
-    collections::BTreeSet,
     io,
     path::{Path, PathBuf},
     thread,
@@ -14,7 +13,7 @@ use lan_mouse_ipc::{FrontendEvent, FrontendRequest};
 #[cfg(windows)]
 use perry_tray::uac_helper;
 use perry_tray::{
-    control::{FILES_AVAILABLE, Page, SOUND_ARRIVES, SOUND_LEAVES, SoundSwitches, ToApp},
+    control::{FILES_AVAILABLE, Page, SOUND_AVAILABLE, SoundSettings, ToApp},
     icon::{IconState, Settle, icon_state},
     menu::{Action, menu_model},
     paths,
@@ -222,13 +221,6 @@ pub fn run() {
 
 /// a missing or broken file means the defaults
 /// put the device into the set, or take it out
-fn switch(devices: &mut BTreeSet<String>, device: String, on: bool) {
-    match on {
-        true => devices.insert(device),
-        false => devices.remove(&device),
-    };
-}
-
 fn load_settings(file: Option<&Path>) -> Settings {
     let Some(file) = file else {
         return Settings::default();
@@ -314,7 +306,7 @@ impl App {
         }
         self.files
             .set_enabled(FILES_AVAILABLE && self.settings.drag_files);
-        self.media.set_switches(self.settings.sound.available());
+        self.media.set(self.settings.sound.clone());
         #[cfg(target_os = "macos")]
         self.watch_permissions();
         self.watch_login_item();
@@ -445,6 +437,7 @@ impl App {
             self.window.set_status(status);
         }
         let settled = self.settled();
+        self.state.set_sound(self.media.status());
         let Some(tray) = &mut self.tray else { return };
         tray.set_icon_state(icon);
         match tray.update(menu_model(&self.state, settled)) {
@@ -464,7 +457,7 @@ impl App {
             self.settled(),
             &self.settings,
             FILES_AVAILABLE.then(|| self.files.status()),
-            (SOUND_LEAVES || SOUND_ARRIVES).then(|| self.media.status()),
+            SOUND_AVAILABLE.then(|| self.media.status()),
             &self.log_dir.join(logging::DAEMON_LOG),
             &self.log_dir.join(logging::TRAY_LOG),
         )
@@ -502,17 +495,11 @@ impl App {
     fn window_request(&mut self, message: ToApp) -> bool {
         match &message {
             ToApp::IgnoreDevice(fp) => log::info!("window: ignore {}", device_names::short(fp)),
-            ToApp::PlaySoundOn { device, on } => {
-                log::info!(
-                    "window: play sound on {}: {on}",
-                    device_names::short(device)
-                );
-            }
-            ToApp::PlaySoundFrom { device, on } => {
-                log::info!(
-                    "window: play sound from {}: {on}",
-                    device_names::short(device)
-                );
+            // without the fingerprint
+            ToApp::PlaySoundOn(_) => log::info!("window: play sound somewhere else"),
+            ToApp::PlaySoundOf { device, on } => {
+                let device = device_names::short(device);
+                log::info!("window: play the sound of {device}: {on:?}");
             }
             other => {
                 log::info!("window: {other:?}");
@@ -526,12 +513,11 @@ impl App {
             ToApp::SetDetailedLogs(enabled) => self.set_detailed_logs(enabled),
             ToApp::SetDragFiles(enabled) => self.set_drag_files(enabled && FILES_AVAILABLE),
             ToApp::CancelTransfer(id) => self.files.cancel(id),
-            ToApp::PlaySoundOn { device, on } => {
-                self.set_sound(|sound| switch(&mut sound.on, device, on));
+            ToApp::ShareSound(shared) => {
+                self.set_sound(|sound| sound.shared = shared && SOUND_AVAILABLE);
             }
-            ToApp::PlaySoundFrom { device, on } => {
-                self.set_sound(|sound| switch(&mut sound.from, device, on));
-            }
+            ToApp::PlaySoundOn(output) => self.set_sound(|sound| sound.output = output),
+            ToApp::PlaySoundOf { device, on } => self.media.choose(device, on),
             ToApp::SetLaunchAtLogin(enabled) => self.set_launch_at_login(enabled),
             ToApp::OpenLoginItems => autostart::open_approval_settings(),
             ToApp::InstallUacHelper => self.change_uac_helper(Command::Install),
@@ -611,9 +597,9 @@ impl App {
         self.files.set_enabled(enabled);
     }
 
-    fn set_sound(&mut self, change: impl FnOnce(&mut SoundSwitches)) {
+    fn set_sound(&mut self, change: impl FnOnce(&mut SoundSettings)) {
         self.change_settings(|settings| change(&mut settings.sound));
-        self.media.set_switches(self.settings.sound.available());
+        self.media.set(self.settings.sound.clone());
     }
 
     fn change_settings(&mut self, change: impl FnOnce(&mut Settings)) {
@@ -685,7 +671,12 @@ impl App {
             } => self.decide(session, fingerprint, decision),
             UserEvent::Error(error) => self.report_error(error),
             UserEvent::Files(id, event) => self.files.event(id, event),
-            UserEvent::Media(id, event) => self.media.event(id, event),
+            UserEvent::Media(id, event) => {
+                if let Some(output) = self.media.event(id, event) {
+                    log::info!("another device chose where the sound is played");
+                    self.set_sound(|sound| sound.output = output);
+                }
+            }
             UserEvent::MenuRetry => self.retrying_menu = false,
             UserEvent::Poll => {
                 if self.writer.is_some() {
@@ -839,6 +830,8 @@ impl App {
             Action::ShareClipboard(enabled) => {
                 self.request(FrontendRequest::ShareClipboard(enabled));
             }
+            Action::PlaySoundOn(output) => self.set_sound(|sound| sound.output = output),
+            Action::PlaySoundOf(device, place) => self.media.choose(device, place),
             Action::SetActive(handle, active) => {
                 self.request(FrontendRequest::Activate(handle, active));
             }

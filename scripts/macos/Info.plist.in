@@ -24,8 +24,9 @@
   <string>@VERSION@</string>
   <key>CFBundleVersion</key>
   <string>@VERSION@</string>
+  <!-- for process taps, which record the sound of other programs -->
   <key>LSMinimumSystemVersion</key>
-  <string>13.0</string>
+  <string>14.4</string>
   <!-- Menu bar app: no Dock icon, no app menu (same keys as build-aux/macos-lsui-element.plist). -->
   <key>LSUIElement</key>
   <true/>
@@ -35,5 +36,7 @@
   <true/>
   <key>NSInputMonitoringUsageDescription</key>
   <string>Perry needs Input Monitoring to capture your keyboard and mouse and send them to your other computer.</string>
+  <key>NSAudioCaptureUsageDescription</key>
+  <string>Perry needs this to play the sound of this Mac on your other computer.</string>
 </dict>
 </plist>

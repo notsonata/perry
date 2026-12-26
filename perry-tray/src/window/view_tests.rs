@@ -13,8 +13,8 @@ use lan_mouse_ipc::{
 };
 use perry_tray::{
     control::{
-        Files, LaunchAtLogin, Page, Service, Sound, SoundLink, ToApp, Transfer, TransferState,
-        Trouble, UacHelper,
+        Files, LaunchAtLogin, Output, Page, Place, Service, Sound, SoundLink, SoundSettings, ToApp,
+        Transfer, TransferState, Trouble, UacHelper,
     },
     permissions::Permissions,
     state::two_lines,
@@ -1078,61 +1078,67 @@ fn dragging_files_is_switched_on_where_it_is_possible() {
 }
 
 #[test]
-fn sound_is_switched_on_for_each_device() {
-    let with_sound = |os, sound: Sound| {
+fn the_output_of_the_sound_is_chosen_for_each_device() {
+    let with_sound = |os, sound: &Sound| {
         let mut model = ready(os);
+        let sound = sound.clone();
         model.app(with_status(os, |status| status.sound = Some(sound)));
         model.page = Page::General;
         open(model)
     };
-    let heard = "Play the sound of Office PC here";
-    let sound = Sound {
-        arrives: true,
-        ..Default::default()
-    };
-    let mut window = with_sound(Os::Mac, sound.clone());
-    assert!(shows(&window, "Play the sound of Living room here"));
-    assert!(!shows(&window, "Play this Mac’s sound on Office PC"));
-    click(&mut window, heard);
-    let device = FP_PC.to_owned();
-    let request = ToApp::PlaySoundFrom { device, on: true };
-    assert_eq!(sent(&mut window), [Effect::App(request)]);
+    let own = "Play this Mac’s sound on";
+    let mut sound = Sound::default();
+    let mut window = with_sound(Os::Mac, &sound);
+    assert!(!shows(&window, own));
+    click(&mut window, "Share sound");
+    assert_eq!(sent(&mut window), [Effect::App(ToApp::ShareSound(true))]);
 
-    let mut sound = sound;
-    sound.switches.from.insert(FP_PC.to_owned());
-    let window = with_sound(Os::Mac, sound.clone());
-    assert!(contains(&window, "Office PC is not connected"));
-    let mut link = SoundLink {
+    sound.settings.shared = true;
+    let window = with_sound(Os::Mac, &sound);
+    assert!(shows(&window, own));
+    assert!(contains(&window, "No other device that shares sound"));
+
+    sound.links = vec![SoundLink {
         device: FP_PC.to_owned(),
         ..Default::default()
-    };
-    for (sends, heard_here, expected) in [
-        (false, false, "Turn it on on Office PC as well"),
-        (true, false, "Ready."),
-        (true, true, "Playing."),
-    ] {
-        (link.sends, link.heard_here) = (sends, heard_here);
-        sound.links = vec![link.clone()];
-        let window = with_sound(Os::Mac, sound.clone());
-        assert!(contains(&window, expected), "{expected}");
-    }
-    sound.problem = Some("The sound cannot be played: no.".to_owned());
-    let mut window = with_sound(Os::Mac, sound);
-    assert!(contains(&window, "The sound cannot be played: no."));
-    click(&mut window, heard);
-    let device = FP_PC.to_owned();
-    let request = ToApp::PlaySoundFrom { device, on: false };
+    }];
+    let mut window = with_sound(Os::Mac, &sound);
+    click(&mut window, own);
+    click(&mut window, "Office PC");
+    let only = Output::Only(FP_PC.to_owned());
+    let request = ToApp::PlaySoundOn(only.clone());
     assert_eq!(sent(&mut window), [Effect::App(request)]);
 
-    let sound = Sound {
-        leaves: true,
-        ..Default::default()
+    let mut window = with_sound(Os::Mac, &sound);
+    click(&mut window, "Play the sound of Office PC on");
+    click(&mut window, "This Mac");
+    let request = ToApp::PlaySoundOf {
+        device: FP_PC.to_owned(),
+        on: Place::Here,
     };
-    let mut window = with_sound(Os::Windows, sound);
-    click(&mut window, "Play this PC’s sound on Office PC");
-    let device = FP_PC.to_owned();
-    let request = ToApp::PlaySoundOn { device, on: true };
     assert_eq!(sent(&mut window), [Effect::App(request)]);
+
+    sound.settings.output = only;
+    assert!(contains(
+        &with_sound(Os::Mac, &sound),
+        "This Mac stays silent."
+    ));
+    assert!(contains(
+        &with_sound(Os::Windows, &sound),
+        "This PC is muted"
+    ));
+    sound.links[0].output = Place::Everywhere;
+    (sound.links[0].heard_there, sound.links[0].heard_here) = (true, true);
+    sound.problem = Some("The sound cannot be played: no.".to_owned());
+    let window = with_sound(Os::Mac, &sound);
+    assert!(contains(&window, "Playing on Office PC."));
+    assert!(contains(&window, "Playing here."));
+    assert!(contains(&window, "The sound cannot be played: no."));
+    sound.links.clear();
+    assert!(contains(
+        &with_sound(Os::Mac, &sound),
+        "so this Mac plays it"
+    ));
 }
 
 #[test]
@@ -1324,6 +1330,47 @@ fn an_idle_window_does_not_draw() {
     }
 }
 
+/// Not a test: like `window_shots`, the sound while it is shared.
+#[test]
+#[ignore = "draws pictures to look at"]
+fn sound_shots() {
+    let dir = std::env::var("PERRY_SHOTS").expect("PERRY_SHOTS is a directory");
+    let link = SoundLink {
+        device: FP_PC.to_owned(),
+        output: Place::Here,
+        heard_there: false,
+        heard_here: true,
+    };
+    let sound = Sound {
+        settings: SoundSettings {
+            shared: true,
+            output: Output::Only(FP_PC.to_owned()),
+        },
+        links: vec![link],
+        problem: None,
+    };
+    for os in [Os::Mac, Os::Windows] {
+        let mut model = known(os, None, &[(FP_PC, "DESKTOP-4F7K2")]);
+        let sound = sound.clone();
+        model.app(with_status(os, |status| status.sound = Some(sound)));
+        model.page = Page::General;
+        let look = Look {
+            theme: Theme::Dark,
+            ..Default::default()
+        };
+        let mut window = open_as(model, &look);
+        for menu in ["", "-open"] {
+            if !menu.is_empty() {
+                let this = if os == Os::Mac { "Mac" } else { "PC" };
+                click(&mut window, &format!("Play this {this}’s sound on"));
+            }
+            let image = window.render().unwrap();
+            let file = format!("{dir}/sound-{os:?}{menu}.png");
+            image.save(file).unwrap();
+        }
+    }
+}
+
 /// Not a test: draws all pages to look at them.
 ///
 /// `PERRY_SHOTS=<dir> cargo test -p perry-tray window_shots -- --ignored`
@@ -1392,7 +1439,7 @@ fn window_shots() {
             };
             shoot(&format!("{system}-{name}-tall"), devices(os), page, &tall);
             let narrow = Look {
-                size: [700., 440.],
+                size: [900., 600.],
                 scale: 2.,
                 ..Default::default()
             };

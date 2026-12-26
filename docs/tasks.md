@@ -180,19 +180,22 @@ To check on the machines, in this order:
 
 Known: with swapped mouse buttons on Windows the press reaches the card as a right click (`input-emulation` injects the physical left button); two Windows machines cannot exchange files; paths over 259 characters within a drag are left out.
 
-Sound: [ADR 0010](decisions/0010-sound.md). Built on 2026-12-26: the PC's sound on the Mac, off by default, with a switch for each device under General → Sound on both machines. To check on the machines:
-- **Switch on, on both:** the PC's log has no "cannot"; the Mac asks for nothing. Music and a video on the PC are heard on the Mac, evenly, for several minutes, and the picture fits the sound.
-- **Mute the PC:** it is still heard on the Mac.
+Sound: [ADR 0010](decisions/0010-sound.md). Built on 2026-12-26 for both systems and all directions: "Share sound" under General on each machine, off by default, and an output for the sound of each one in Perry's menu and settings. To check on the machines:
+- **Share sound, on both:** the Mac asks for System Audio Recording, and the question names Perry. After it was allowed, no "Problem" in the menu.
+- **PC → Mac and Mac → PC,** only there and everywhere: music and a video are heard evenly for several minutes, and the picture fits the sound. "Only there" is silent where it comes from; the PC's speaker icon shows it as muted.
+- **Chosen on the other machine:** the same, and both menus show it.
+- **Both at once,** each heard on the other.
+- **Back to normal** at both ends after: choosing the own output, turning sharing off at either end, quitting Perry, ending `perry.exe --media` in the Task Manager while the PC is muted, pulling the network.
 - **While using the Mac's trackpad on the PC, and while files are copied:** no gaps, and the pointer is as smooth as without sound.
-- **Another output on the Mac** (headphones in and out): the sound moves along.
-- **Off** at either end, Perry quit at either end, the PC locked, the Mac's lid closed and opened: the sound ends or goes on as expected, without noise.
-- The Mac still goes to sleep by itself when nothing plays.
-- The log of the Mac's app says once a minute how far behind it plays, and how many packets were late or lost.
+- **Another output** (headphones in and out) on either machine: the sound moves along, recorded and played.
+- The PC locked, the Mac's lid closed and opened: the sound ends or goes on as expected, without noise.
+- Both still go to sleep by themselves when nothing plays.
+- The log of the app says once a minute how far behind it plays, and how many packets were late or lost.
 
-Next: the Mac's sound on the PC, then the microphones, then the camera.
+Next: the microphones, then the camera.
 
 - **Files**: src/{helpers.rs,files/}, sound-stream/, perry-tray/src/{media,helper,drag}/, peer-link/, file-transfer/, input-capture/src/hand.rs
-- **Status**: Active (dragging files works in both directions; the rarer cases above are open; the PC's sound on the Mac is built and to be tested)
+- **Status**: Active (dragging files works in both directions; the rarer cases above are open; sound is built and to be tested)
 
 ### [P1] Take over upstream's release of 2026-12-24
 

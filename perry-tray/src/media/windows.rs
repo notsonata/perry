@@ -1,15 +1,22 @@
 //! WASAPI.
 
+mod play;
+mod quiet;
+
 use std::{
     mem::ManuallyDrop,
     process,
-    sync::mpsc::{self, SyncSender},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering::Relaxed},
+        mpsc::{self, SyncSender},
+    },
     time::Duration,
 };
 
 use sound_stream::{Frame, RATE};
 use windows::Win32::{
-    Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
+    Foundation::{CloseHandle, HANDLE, WAIT_EVENT, WAIT_OBJECT_0, WAIT_TIMEOUT},
     Media::Audio::{
         AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
         AUDCLNT_STREAMFLAGS_LOOPBACK, AUDIOCLIENT_ACTIVATION_PARAMS,
@@ -30,7 +37,7 @@ use windows::Win32::{
         Variant::VT_BLOB,
     },
 };
-use windows_core::{HRESULT, IUnknown, Interface, Ref, implement};
+use windows_core::{HRESULT, IUnknown, Interface, PCWSTR, Ref, implement};
 
 use super::system::{Control, Fill, Heard, Running, System, Trouble, run};
 
@@ -44,17 +51,27 @@ const BUFFER: i64 = 200_000;
 pub struct Windows;
 
 impl System for Windows {
-    fn record(&self, mut heard: Heard, trouble: Trouble) -> Running {
+    fn record(&self, mut heard: Heard, quiet: Arc<AtomicBool>, trouble: Trouble) -> Running {
         run("recording sound", trouble, move |control| {
-            record(process::id(), &mut heard, control)
+            record(process::id(), &mut heard, &quiet, control)
         })
     }
 
-    fn play(&self, _: Fill, trouble: Trouble) -> Running {
-        run("playing sound", trouble, |_| {
-            Err("this is not possible on a PC yet".to_owned())
+    fn play(&self, mut fill: Fill, trouble: Trouble) -> Running {
+        run("playing sound", trouble, move |control| {
+            play::play(&mut fill, control)
         })
     }
+
+    /// the speakers are muted
+    fn quiet_is_for_all(&self) -> bool {
+        true
+    }
+}
+
+/// Undo what was left behind when it ended at a bad moment.
+pub fn restore() {
+    quiet::restore();
 }
 
 /// COM for this thread
@@ -78,6 +95,20 @@ impl Drop for Com {
 
 struct Event(HANDLE);
 
+impl Event {
+    fn new() -> Result<Self, String> {
+        // SAFETY: a plain call
+        unsafe { CreateEventW(None, false, false, None) }
+            .map(Self)
+            .map_err(|e| failed("cannot create an event", &e))
+    }
+
+    fn wait(&self, at_most: Duration) -> WAIT_EVENT {
+        // SAFETY: the event is there as long as this is
+        unsafe { WaitForSingleObject(self.0, at_most.as_millis() as u32) }
+    }
+}
+
 impl Drop for Event {
     fn drop(&mut self) {
         // SAFETY: it is ours, and nobody else uses it any more
@@ -91,7 +122,12 @@ fn failed(what: &str, e: &windows_core::Error) -> String {
 
 /// Everything that is to be heard, on whichever device, except for what the process `except`
 /// and those it has started play. Muting the speakers does not matter.
-pub fn record(except: u32, heard: &mut Heard, control: &Control) -> Result<(), String> {
+pub fn record(
+    except: u32,
+    heard: &mut Heard,
+    quiet: &AtomicBool,
+    control: &Control,
+) -> Result<(), String> {
     let _com = Com::start()?;
     let client = activate(except)?;
     let format = WAVEFORMATEX {
@@ -109,11 +145,8 @@ pub fn record(except: u32, heard: &mut Heard, control: &Control) -> Result<(), S
         client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, BUFFER, 0, &format, None)
     }
     .map_err(|e| failed("cannot set up the recording", &e))?;
+    let event = Event::new()?;
     // SAFETY: plain calls; the event outlives the client's use of it, which `Stop` ends
-    let event = Event(
-        unsafe { CreateEventW(None, false, false, None) }
-            .map_err(|e| failed("cannot create an event", &e))?,
-    );
     let capture: IAudioCaptureClient = unsafe {
         client
             .SetEventHandle(event.0)
@@ -122,7 +155,7 @@ pub fn record(except: u32, heard: &mut Heard, control: &Control) -> Result<(), S
     .map_err(|e| failed("cannot set up the recording", &e))?;
     unsafe { client.Start() }.map_err(|e| failed("cannot start the recording", &e))?;
     control.works();
-    let recorded = listen(&capture, &event, heard, control);
+    let recorded = listen(&capture, &event, heard, quiet, control);
     // SAFETY: it was started
     let _ = unsafe { client.Stop() };
     recorded.map_err(|e| failed("the recording has ended", &e))
@@ -132,12 +165,15 @@ fn listen(
     capture: &IAudioCaptureClient,
     event: &Event,
     heard: &mut Heard,
+    quiet: &AtomicBool,
     control: &Control,
 ) -> windows_core::Result<()> {
     let mut silence = Vec::new();
+    // ends with this
+    let mut speakers = quiet::Quiet::default();
     while !control.stopped_within(Duration::ZERO) {
-        // SAFETY: the event is there as long as this runs
-        match unsafe { WaitForSingleObject(event.0, LOOK.as_millis() as u32) } {
+        speakers.set(quiet.load(Relaxed));
+        match event.wait(LOOK) {
             WAIT_OBJECT_0 | WAIT_TIMEOUT => {}
             _ => return Err(windows_core::Error::from_thread()),
         }
@@ -177,6 +213,7 @@ impl IActivateAudioInterfaceCompletionHandler_Impl for Done_Impl {
 
 impl IAgileObject_Impl for Done_Impl {}
 
+/// the sound of the other programs
 fn activate(except: u32) -> Result<IAudioClient, String> {
     let mut parameters = AUDIOCLIENT_ACTIVATION_PARAMS {
         ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
@@ -204,16 +241,25 @@ fn activate(except: u32) -> Result<IAudioClient, String> {
             }),
         },
     });
+    let what = "cannot listen to the sound of the other programs";
+    activate_device(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, Some(&variant), what)
+}
+
+/// `what` failed otherwise
+fn activate_device(
+    device: PCWSTR,
+    parameters: Option<&PROPVARIANT>,
+    what: &str,
+) -> Result<IAudioClient, String> {
     let (done, is_done) = mpsc::sync_channel(1);
     let handler: IActivateAudioInterfaceCompletionHandler = Done(done).into();
-    let what = "cannot listen to the sound of the other programs";
-    // SAFETY: `variant` and `parameters` are there until the operation is over, or this has
-    // given up on it; the system copies them in the call.
+    // SAFETY: the parameters are there until the operation is over, or this has given up on
+    // it; the system copies them in the call
     let operation = unsafe {
         ActivateAudioInterfaceAsync(
-            VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+            device,
             &IAudioClient::IID,
-            Some(&*variant),
+            parameters.map(std::ptr::from_ref),
             &handler,
         )
     }
@@ -237,10 +283,11 @@ mod tests {
     use std::{
         f64::consts::PI,
         process::{Command, Stdio},
-        sync::{Arc, Mutex},
+        sync::{Mutex, atomic::AtomicUsize},
         thread,
     };
 
+    use super::*;
     use windows::Win32::{
         Media::Audio::{
             Endpoints::IAudioEndpointVolume, IMMDeviceEnumerator, MMDeviceEnumerator, PlaySoundW,
@@ -248,9 +295,6 @@ mod tests {
         },
         System::Com::{CLSCTX_ALL, CoCreateInstance},
     };
-    use windows_core::PCWSTR;
-
-    use super::*;
 
     /// so quiet that nobody hears it
     const LEVEL: f64 = 60.;
@@ -290,7 +334,7 @@ mod tests {
                 let mut heard: Heard = Box::new(move |frames| {
                     heard.lock().unwrap().extend(frames.iter().map(|f| f[0]));
                 });
-                record(except, &mut heard, control)
+                record(except, &mut heard, &AtomicBool::new(false), control)
             },
         );
         thread::sleep(Duration::from_millis(300));
@@ -364,5 +408,27 @@ mod tests {
         assert!(tone > LEVEL / 2., "{tone}");
         assert!(own < LEVEL / 10., "{own}");
         assert!(muted.is_none_or(|muted| muted > LEVEL / 2.), "{muted:?}");
+    }
+
+    #[test]
+    #[ignore = "needs an output, which plays silence"]
+    fn the_output_asks_for_sound() {
+        let frames = Arc::<AtomicUsize>::default();
+        let asked = frames.clone();
+        let fill: Fill = Box::new(move |out| {
+            out.fill([0.; 2]);
+            asked.fetch_add(out.len(), Relaxed);
+        });
+        let running = Windows.play(fill, Box::new(|problem| assert_eq!(problem, None)));
+        thread::sleep(Duration::from_millis(1500));
+        let begun = frames.load(Relaxed);
+        thread::sleep(Duration::from_secs(1));
+        let a_second = frames.load(Relaxed) - begun;
+        println!("{a_second} frames in a second");
+        running.end(Duration::from_secs(1));
+        let end = frames.load(Relaxed);
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(frames.load(Relaxed), end, "it has ended");
+        assert!((45_000..51_000).contains(&a_second), "{a_second}");
     }
 }

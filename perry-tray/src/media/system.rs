@@ -1,7 +1,7 @@
 //! The sound of this computer, as far as the engine is concerned.
 
 use std::{
-    sync::{Arc, Condvar, Mutex, PoisonError},
+    sync::{Arc, Condvar, Mutex, PoisonError, atomic::AtomicBool},
     thread,
     time::Duration,
 };
@@ -18,9 +18,12 @@ pub type Trouble = Box<dyn Fn(Option<String>) + Send>;
 
 /// Both go on until what they return is dropped, and are tried again after a problem.
 pub trait System: Send + Sync + 'static {
-    /// what is to be heard on this computer, except for what [`Self::play`] plays
-    fn record(&self, heard: Heard, trouble: Trouble) -> Running;
+    /// What is to be heard on this computer, except for what [`Self::play`] plays. While
+    /// `quiet` is set, it is recorded, but not to be heard here.
+    fn record(&self, heard: Heard, quiet: Arc<AtomicBool>, trouble: Trouble) -> Running;
     fn play(&self, fill: Fill, trouble: Trouble) -> Running;
+    /// whether `quiet` also silences what [`Self::play`] plays
+    fn quiet_is_for_all(&self) -> bool;
 }
 
 /// the pause after a problem
@@ -31,19 +34,55 @@ pub struct Running(Arc<Stop>);
 
 impl Drop for Running {
     fn drop(&mut self) {
-        *self
-            .0
-            .stopped
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = true;
-        self.0.changed.notify_all();
+        self.0.set(|state| state.stopped = true);
+    }
+}
+
+impl Running {
+    /// End it, and wait until it has, but not longer than `at_most`.
+    pub fn end(self, at_most: Duration) {
+        let stop = self.0.clone();
+        drop(self);
+        if !stop.wait(at_most, |state| state.ended) {
+            log::warn!("the sound does not end in time");
+        }
     }
 }
 
 #[derive(Default)]
 struct Stop {
-    stopped: Mutex<bool>,
+    state: Mutex<StopState>,
     changed: Condvar,
+}
+
+#[derive(Default)]
+struct StopState {
+    /// it has to end
+    stopped: bool,
+    ended: bool,
+}
+
+impl Stop {
+    fn set(&self, change: impl FnOnce(&mut StopState)) {
+        change(&mut self.state.lock().unwrap_or_else(PoisonError::into_inner));
+        self.changed.notify_all();
+    }
+
+    /// returns whether it is so
+    fn wait(&self, at_most: Duration, is_so: impl Fn(&StopState) -> bool) -> bool {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let waited = (self.changed).wait_timeout_while(state, at_most, |state| !is_so(state));
+        is_so(&waited.unwrap_or_else(PoisonError::into_inner).0)
+    }
+}
+
+/// sets that it has ended, however it does
+struct Ends(Arc<Stop>);
+
+impl Drop for Ends {
+    fn drop(&mut self) {
+        self.0.set(|state| state.ended = true);
+    }
 }
 
 /// for the work of [`run`]
@@ -60,10 +99,7 @@ impl Control {
 
     /// Wait until it has to end, but not longer than `at_most`. Returns whether it has to.
     pub fn stopped_within(&self, at_most: Duration) -> bool {
-        let stopped = self.stop.stopped.lock();
-        let stopped = stopped.unwrap_or_else(PoisonError::into_inner);
-        let waited = (self.stop.changed).wait_timeout_while(stopped, at_most, |stopped| !*stopped);
-        *waited.unwrap_or_else(PoisonError::into_inner).0
+        self.stop.wait(at_most, |state| state.stopped)
     }
 }
 
@@ -79,7 +115,9 @@ pub fn run(
         stop: stop.clone(),
         trouble,
     };
+    let ends = Ends(stop.clone());
     let running = thread::Builder::new().name(name.into()).spawn(move || {
+        let _ends = ends;
         // not again and again
         let mut last = None;
         while let Err(e) = work(&control) {
