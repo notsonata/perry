@@ -6,3 +6,9 @@ edition = "2021"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/notsonata/perry"
 publish = false
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_SystemInformation",
+] }

@@ -46,7 +46,7 @@ impl Default for Look {
         Self {
             theme: Theme::Light,
             scale: 1.,
-            size: [760., 540.],
+            size: [1100., 760.],
         }
     }
 }
@@ -85,7 +85,7 @@ fn open_as(model: Model, look: &Look) -> Window {
 
 fn open(model: Model) -> Window {
     // all of a page is in sight
-    let size = [760., 1200.];
+    let size = [1100., 1200.];
     open_as(
         model,
         &Look {
@@ -407,7 +407,7 @@ fn a_new_device_is_allowed_by_its_code() {
     let mut model = ready(Os::Mac);
     model.app(with_status(Os::Mac, |s| s.pending = vec![FP_NEW.into()]));
     let mut window = open(model);
-    let name = device_names::generated(FP_NEW);
+    let name = device_names::unnamed(FP_NEW);
     assert!(shows(&window, &format!("“{name}” wants to connect")));
     // all of it, as anybody can have the name
     assert!(shows(&window, &two_lines(FP_NEW)));
@@ -421,7 +421,7 @@ fn a_new_device_is_allowed_by_its_code() {
 
 #[test]
 fn a_new_device_with_the_name_of_another_one_is_told_apart() {
-    let name = device_names::generated(FP_NEW);
+    let name = device_names::unnamed(FP_NEW);
     let mut model = known(Os::Mac, None, &[(FP_PC, &name)]);
     model.app(with_status(Os::Mac, |s| s.pending = vec![FP_NEW.into()]));
     let window = open(model);
@@ -433,7 +433,7 @@ fn a_new_device_with_the_name_of_another_one_is_told_apart() {
 #[test]
 fn a_device_has_one_name_everywhere() {
     let mut window = open(known(Os::Mac, None, &[]));
-    let [pc, laptop] = [FP_PC, FP_LAPTOP].map(device_names::generated);
+    let [pc, laptop] = [FP_PC, FP_LAPTOP].map(device_names::unnamed);
     for name in [&pc, &laptop] {
         assert!(shows(&window, &format!("Use {name}")));
         assert!(shows(&window, &format!("Remove {name}…")));
@@ -441,17 +441,18 @@ fn a_device_has_one_name_everywhere() {
     // how it is reached can still be seen
     assert!(shows(&window, "Right of this Mac · office-pc"));
     assert!(shows(&window, "Left of this Mac · 192.0.2.31"));
-    assert!(shows(&window, &device_names::generated(FP_OWN)));
+    assert!(shows(&window, COMPUTER));
 
     let names = |name: &str| FrontendEvent::DeviceNames {
         own: None,
+        computer: Some(COMPUTER.to_owned()),
         given: [(FP_PC.to_owned(), name.to_owned())].into(),
     };
     event(&mut window, names("Studio"));
     assert!(shows(&window, "Use Studio") && shows(&window, "Remove Studio…"));
     // two that call themselves the same
     event(&mut window, names(&laptop));
-    let both = format!("{laptop} ({pc})");
+    let both = format!("{laptop} (a4:07:5d:c2)");
     assert!(shows(&window, &format!("Use {both}")));
     // the dialogs as well
     event(&mut window, names("Studio"));
@@ -467,8 +468,7 @@ fn a_device_has_one_name_everywhere() {
 #[test]
 fn this_computer_is_renamed() {
     let mut window = on_page(Os::Windows, Page::Devices);
-    let generated = device_names::generated(FP_OWN);
-    let reset = format!("Use “{generated}”");
+    let reset = format!("Use “{COMPUTER}”");
     let edit = |window: &mut Window, text: &str| {
         window.key_press_modifiers(Modifiers::COMMAND, Key::A);
         window.key_press(Key::Backspace);
@@ -479,7 +479,7 @@ fn this_computer_is_renamed() {
     click(&mut window, "Rename…");
     assert!(control(&window, "Name").is_focused());
     let name = control(&window, "Name").value();
-    assert_eq!(name.as_deref(), Some(generated.as_str()));
+    assert_eq!(name.as_deref(), Some(COMPUTER));
     assert!(!shows(&window, &reset), "it has this name");
 
     edit(&mut window, " ");
@@ -494,16 +494,11 @@ fn this_computer_is_renamed() {
 
     let renamed = FrontendEvent::DeviceNames {
         own: Some("Büro PC".to_owned()),
+        computer: Some(COMPUTER.to_owned()),
         given: Default::default(),
     };
     event(&mut window, renamed);
     assert!(shows(&window, "Büro PC"));
-    // which those who do not know it yet cannot know
-    let note = format!(
-        "Your other devices show this name. One that has not allowed this PC yet shows \
-         “{generated}”."
-    );
-    assert!(shows(&window, &note));
     click(&mut window, "Rename…");
     click(&mut window, &reset);
     click(&mut window, "Save");
@@ -520,7 +515,7 @@ fn a_service_without_names_does_not_offer_to_change_them() {
         }
     }
     let window = open(model);
-    assert!(shows(&window, &device_names::generated(FP_OWN)));
+    assert!(shows(&window, &device_names::unnamed(FP_OWN)));
     assert!(!shows(&window, "Rename…"));
 }
 
@@ -1145,7 +1140,7 @@ fn the_sidebar_tells_about_files_that_are_copied() {
     let copying = transfer(false, 3, TransferState::Copying { percent: 42 });
     let mut window = open(with_files(vec![copying], None));
     assert!(shows(&window, "Copying 3 files"));
-    assert!(shows(&window, "to Jazzy Kite, 42%"));
+    assert!(shows(&window, "to DESKTOP-4F7K2, 42%"));
     click(&mut window, "Cancel");
     assert_eq!(sent(&mut window), [Effect::App(ToApp::CancelTransfer(77))]);
 
@@ -1154,25 +1149,25 @@ fn the_sidebar_tells_about_files_that_are_copied() {
         (
             TransferState::Copied { at, missing: 0 },
             "Copied 1 file",
-            "from Jazzy Kite",
+            "from DESKTOP-4F7K2",
         ),
         (
             TransferState::Copied { at, missing: 2 },
             "Copied 1 file",
-            "from Jazzy Kite. 2 files could not be read and are missing.",
+            "from DESKTOP-4F7K2. 2 files could not be read and are missing.",
         ),
         (
             TransferState::Failed {
                 at,
-                reason: "the connection to Jazzy Kite was lost".to_owned(),
+                reason: "the connection to DESKTOP-4F7K2 was lost".to_owned(),
             },
             "Files not copied",
-            "from Jazzy Kite: the connection to Jazzy Kite was lost.",
+            "from DESKTOP-4F7K2: the connection to DESKTOP-4F7K2 was lost.",
         ),
         (
             TransferState::Cancelled { at },
             "Copying cancelled",
-            "1 file from Jazzy Kite",
+            "1 file from DESKTOP-4F7K2",
         ),
     ] {
         let window = open(with_files(vec![transfer(true, 1, state)], None));
@@ -1392,7 +1387,7 @@ fn window_shots() {
                 &dark(1.),
             );
             let tall = Look {
-                size: [760., 1000.],
+                size: [1100., 1000.],
                 ..dark(2.)
             };
             shoot(&format!("{system}-{name}-tall"), devices(os), page, &tall);
@@ -1418,7 +1413,7 @@ fn window_shots() {
             };
             let name = |what: &str| format!("{system}-names-{what}-{suffix}");
             let page = Page::Devices;
-            let tall = sized([760., 900.]);
+            let tall = sized([1100., 900.]);
             let waiting = |mut model: Model| {
                 model.app(with_status(os, |s| s.pending = vec![FP_NEW.into()]));
                 model
@@ -1436,7 +1431,7 @@ fn window_shots() {
             let narrow = sized([700., 1000.]);
             shoot(&name("long-narrow"), waiting(long()), page, &narrow);
             for (what, own) in [("rename", None), ("rename-back", Some(own))] {
-                let look = sized([760., 540.]);
+                let look = sized([1100., 760.]);
                 let mut window = open_as(known(os, own, &[(FP_PC, "Studio")]), &look);
                 control(&window, "Rename…").click_accesskit();
                 window.run();
@@ -1444,7 +1439,7 @@ fn window_shots() {
             }
             let mut model = long();
             model.page = Page::Input;
-            let mut window = open_as(model, &sized([760., 540.]));
+            let mut window = open_as(model, &sized([1100., 760.]));
             event(
                 &mut window,
                 last_sync(false, &[wide], &[own], Duration::from_secs(60)),
@@ -1468,9 +1463,9 @@ fn window_shots() {
         let copied = transfer(true, 3, TransferState::Copied { at, missing: 0 });
         let problem = Some("It stopped unexpectedly.");
         for (what, transfers, problem, size) in [
-            ("copying", vec![copying.clone()], None, [760., 800.]),
-            ("copied", vec![copied], None, [760., 540.]),
-            ("failed", vec![failed.clone()], problem, [760., 540.]),
+            ("copying", vec![copying.clone()], None, [1100., 800.]),
+            ("copied", vec![copied], None, [1100., 760.]),
+            ("failed", vec![failed.clone()], problem, [1100., 760.]),
             (
                 "several",
                 vec![failed, copying.clone(), copying.clone(), copying],
@@ -1520,7 +1515,7 @@ fn window_shots() {
         });
     });
     let tall = Look {
-        size: [760., 900.],
+        size: [1100., 900.],
         ..dark(2.)
     };
     shoot("state-permission", missing, Page::General, &tall);
@@ -1576,7 +1571,7 @@ fn window_shots() {
     }
     let mut model = ready(Os::Windows);
     model.page = Page::Input;
-    let size = [760., 900.];
+    let size = [1100., 900.];
     let look = Look {
         size,
         scale: 2.,

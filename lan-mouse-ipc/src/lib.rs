@@ -222,6 +222,9 @@ pub enum FrontendEvent {
     DeviceNames {
         /// `None` if the user has not renamed this device
         own: Option<String>,
+        /// what it is called then: the name of the computer
+        #[serde(default)]
+        computer: Option<String>,
         /// Names of allowed devices, by fingerprint. Those without one are not listed.
         given: HashMap<String, String>,
     },
@@ -398,7 +401,7 @@ pub enum FrontendRequest {
     ShareClipboard(bool),
     /// change `[incoming.default]`; values out of range are refused with an `Error`
     SetIncoming(IncomingSettings),
-    /// Call this device so on all devices, or with `None` by its generated name.
+    /// Call this device so on all devices, or with `None` by the name of the computer.
     SetName(Option<String>),
     /// Replace `[incoming.default]` of these clients by `settings`, which are what the user
     /// confirmed. `id` is chosen by the frontend and comes back with each

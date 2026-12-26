@@ -3,11 +3,11 @@
 //! The certificate fingerprint is the identity of a device. Everything here is for people:
 //! names are easy to imitate, so nothing may be decided by them.
 
-mod words;
+mod computer;
 
 use std::collections::HashMap;
 
-use words::{ADJECTIVES, NOUNS};
+pub use computer::computer;
 
 /// longest name a device can give itself, in characters
 pub const MAX_CHARS: usize = 32;
@@ -22,13 +22,12 @@ pub fn approval_description(date: &str) -> String {
     format!("{APPROVED_VIA} {date}")
 }
 
-/// The two words that belong to a fingerprint. Everyone who knows it gets the same ones.
-pub fn generated(fingerprint: &str) -> String {
-    let byte = |group| u8::from_str_radix(group, 16).ok();
-    let bytes: Option<Vec<u8>> = fingerprint.split(':').map(byte).collect();
-    let hash = hash(&bytes.unwrap_or_else(|| fingerprint.as_bytes().to_vec()));
-    let [.., a, b] = hash.to_be_bytes();
-    format!("{} {}", ADJECTIVES[a as usize], NOUNS[b as usize])
+/// for a device that has not told its name (yet)
+pub fn unnamed(fingerprint: &str) -> String {
+    match short(fingerprint) {
+        code if code.is_empty() => "Unknown device".to_owned(),
+        code => format!("Device {code}"),
+    }
 }
 
 /// Stands for a name in messages between devices: changing this makes them send their names
@@ -100,8 +99,10 @@ pub fn short(fingerprint: &str) -> String {
 pub struct Names {
     /// the fingerprint of this device, once it is known
     pub own_fingerprint: Option<String>,
-    /// what the user calls this device, instead of the generated name
+    /// what the user calls this device in Perry, instead of the name of the computer
     pub own: Option<String>,
+    /// what this computer is called in the settings of its system
+    pub computer: Option<String>,
     /// descriptions of the allowed devices, by fingerprint, as typed on this device
     pub typed: HashMap<String, String>,
     /// what the allowed devices call themselves, by fingerprint
@@ -112,12 +113,13 @@ impl Names {
     /// what this device is called
     pub fn this(&self) -> Option<String> {
         let own = self.own.as_deref().and_then(clean);
-        own.or_else(|| self.own_generated())
+        own.or_else(|| self.own_computer())
+            .or_else(|| self.own_fingerprint.as_deref().map(unnamed))
     }
 
-    /// what this device is called unless the user has renamed it
-    pub fn own_generated(&self) -> Option<String> {
-        self.own_fingerprint.as_deref().map(generated)
+    /// what this device is called unless the user has renamed it in Perry
+    pub fn own_computer(&self) -> Option<String> {
+        self.computer.as_deref().and_then(clean)
     }
 
     /// What another device is called here. If an allowed device or this one has the same
@@ -128,23 +130,16 @@ impl Names {
         let others = others.map(|other| self.plain(other));
         let taken: Vec<_> = others.chain(self.this()).collect();
         let is_taken = |name: &str| taken.iter().any(|other| is_same(other, name));
-        if !is_taken(&name) {
-            return name;
+        match is_taken(&name) {
+            true => format!("{name} ({})", short(fingerprint)),
+            false => name,
         }
-        let generated = generated(fingerprint);
-        let apart = match is_same(&generated, &name) || is_taken(&generated) {
-            true => short(fingerprint),
-            false => generated,
-        };
-        format!("{name} ({apart})")
     }
 
     fn plain(&self, fingerprint: &str) -> String {
         let typed = self.typed.get(fingerprint).and_then(|t| typed_name(t));
         let given = || self.given.get(fingerprint).and_then(|name| clean(name));
-        typed
-            .or_else(given)
-            .unwrap_or_else(|| generated(fingerprint))
+        typed.or_else(given).unwrap_or_else(|| unnamed(fingerprint))
     }
 }
 
@@ -169,80 +164,11 @@ fn typed_name(description: &str) -> Option<String> {
 mod tests {
     use super::*;
 
-    /// 32 bytes that start with `first`
-    fn fingerprint(first: u16) -> String {
-        let [a, b] = first.to_be_bytes();
-        let rest = (2..32).map(|i| format!(":{i:02x}")).collect::<String>();
-        format!("{a:02x}:{b:02x}{rest}")
-    }
-
-    /// If this fails, everybody's devices have got another name, on every machine with this
-    /// version and not on the others. Don't change the lists or the hash.
+    /// what is sent must not change
     #[test]
-    fn a_fingerprint_keeps_its_name() {
-        let names = [0, 1, 0x3e91, 0xa407, 0xffff].map(|first| generated(&fingerprint(first)));
-        assert_eq!(names, PINNED);
-        // the bytes count, not how they are written
-        let upper = fingerprint(0xa407).to_uppercase();
-        assert_eq!(generated(&upper), names[3]);
-        // not a fingerprint, but something can be shown
-        assert!(generated("").contains(' ') && generated("x").contains(' '));
-        // what is sent must not change either
-        assert_eq!(digest(""), DIGEST_OF_NOTHING);
-        assert_eq!(digest("Brave Otter"), DIGEST_OF_A_NAME);
-    }
-
-    const PINNED: [&str; 5] = [
-        "Chirpy Tractor",
-        "Stable Mandolin",
-        "Verdant Falcon",
-        "Organic Saturn",
-        "Flowing Snowman",
-    ];
-    const DIGEST_OF_NOTHING: u64 = 0xcbf2_9ce4_4fd0_bfc1;
-    const DIGEST_OF_A_NAME: u64 = 0x5a32_6307_e980_442c;
-
-    fn distance(a: &str, b: &str) -> usize {
-        let b: Vec<char> = b.chars().collect();
-        let mut row: Vec<usize> = (0..=b.len()).collect();
-        for (i, x) in a.chars().enumerate() {
-            let mut last = std::mem::replace(&mut row[0], i + 1);
-            for (j, y) in b.iter().enumerate() {
-                let replaced = last + usize::from(x != *y);
-                last = row[j + 1];
-                row[j + 1] = replaced.min(last + 1).min(row[j] + 1);
-            }
-        }
-        row[b.len()]
-    }
-
-    #[test]
-    fn the_words_are_short_and_do_not_look_alike() {
-        for words in [&ADJECTIVES, &NOUNS] {
-            for (i, a) in words.iter().enumerate() {
-                assert!((3..=9).contains(&a.len()), "{a}");
-                let (first, rest) = a.split_at(1);
-                assert!(first.chars().all(|c| c.is_ascii_uppercase()), "{a}");
-                assert!(rest.chars().all(|c| c.is_ascii_lowercase()), "{a}");
-                for b in &words[..i] {
-                    let least = if a[..1] == b[..1] { 3 } else { 2 };
-                    assert!(distance(a, b) >= least, "{a} {b}");
-                    assert!(a[..3] != b[..3] || a.get(..4) != b.get(..4), "{a} {b}");
-                }
-            }
-        }
-        assert!(ADJECTIVES.iter().all(|word| !NOUNS.contains(word)));
-    }
-
-    #[test]
-    fn all_words_are_used() {
-        let names: Vec<_> = (0..20_000).map(|i| generated(&fingerprint(i))).collect();
-        for (i, words) in [&ADJECTIVES, &NOUNS].into_iter().enumerate() {
-            for word in words {
-                let used = names.iter().filter(|n| n.split(' ').nth(i) == Some(word));
-                assert!(used.count() > 20, "{word}");
-            }
-        }
+    fn digests_stay_the_same() {
+        assert_eq!(digest(""), 0xcbf2_9ce4_4fd0_bfc1);
+        assert_eq!(digest("Brave Otter"), 0x5a32_6307_e980_442c);
     }
 
     #[test]
@@ -281,6 +207,7 @@ mod tests {
         Names {
             own_fingerprint: Some(OWN.to_owned()),
             own: None,
+            computer: Some("Workshop".to_owned()),
             typed: map(typed),
             given: map(given),
         }
@@ -289,8 +216,8 @@ mod tests {
     #[test]
     fn what_was_typed_here_comes_first() {
         let approved = approval_description("2026-12-16");
-        assert_eq!(names(&[], &[]).of(A), generated(A));
-        assert_eq!(names(&[(A, &approved)], &[]).of(A), generated(A));
+        assert_eq!(names(&[], &[]).of(A), unnamed(A));
+        assert_eq!(names(&[(A, &approved)], &[]).of(A), unnamed(A));
         assert_eq!(names(&[(A, " ")], &[(A, "Studio")]).of(A), "Studio");
         assert_eq!(names(&[(A, &approved)], &[(A, "Studio")]).of(A), "Studio");
         assert_eq!(names(&[(A, "Desk")], &[(A, "Studio")]).of(A), "Desk");
@@ -302,35 +229,32 @@ mod tests {
     #[test]
     fn devices_with_the_same_name_are_told_apart() {
         let mut names = names(&[(A, ""), (B, "")], &[(A, "Studio"), (B, "studio")]);
-        assert_eq!(names.of(A), format!("Studio ({})", generated(A)));
-        assert_eq!(names.of(B), format!("studio ({})", generated(B)));
+        assert_eq!(names.of(A), "Studio (a4:07:5d:c2)");
+        assert_eq!(names.of(B), "studio (d8:33:6a:f5)");
 
         // the name of this device is taken as well
         names.given.remove(B);
         assert_eq!(names.of(A), "Studio");
         names.own = Some("Studio".to_owned());
-        assert_eq!(names.of(A), format!("Studio ({})", generated(A)));
+        assert_eq!(names.of(A), "Studio (a4:07:5d:c2)");
         assert_eq!(names.this().unwrap(), "Studio");
-
-        // one that calls itself what another is called
-        names.given.insert(A.to_owned(), generated(B));
-        assert_eq!(names.of(B), format!("{} (d8:33:6a:f5)", generated(B)));
-        assert_eq!(names.of(A), format!("{} ({})", generated(B), generated(A)));
-        // also if that other one is not allowed yet
-        names.typed.remove(B);
-        assert_eq!(names.of(B), format!("{} (d8:33:6a:f5)", generated(B)));
-        assert_eq!(names.of(A), generated(B));
+        names.given.insert(A.to_owned(), "Workshop".to_owned());
+        assert_eq!(names.of(A), "Workshop");
+        names.own = None;
+        assert_eq!(names.of(A), "Workshop (a4:07:5d:c2)");
     }
 
     #[test]
-    fn this_device_has_a_name_once_its_fingerprint_is_known() {
+    fn this_device_is_called_what_the_computer_is_called() {
         let mut names = names(&[], &[]);
-        assert_eq!(names.this(), Some(generated(OWN)));
+        assert_eq!(names.this().as_deref(), Some("Workshop"));
         names.own = Some("\n".to_owned());
-        assert_eq!(names.this(), Some(generated(OWN)));
+        assert_eq!(names.this().as_deref(), Some("Workshop"));
         names.own = Some("Studio".to_owned());
         assert_eq!(names.this().as_deref(), Some("Studio"));
-        assert_eq!(names.own_generated(), Some(generated(OWN)));
+        assert_eq!(names.own_computer().as_deref(), Some("Workshop"));
+        (names.own, names.computer) = (None, None);
+        assert_eq!(names.this().as_deref(), Some("Device 3e:91:0c:d4"));
         assert_eq!(Names::default().this(), None);
     }
 
@@ -338,5 +262,7 @@ mod tests {
     fn short_codes() {
         assert_eq!(short("aa:bb:cc:dd:ee:ff"), "aa:bb:cc:dd");
         assert_eq!(short("x\n\u{202E}é"), "");
+        assert_eq!(unnamed("aa:bb:cc:dd:ee:ff"), "Device aa:bb:cc:dd");
+        assert_eq!(unnamed("x"), "Unknown device");
     }
 }

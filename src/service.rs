@@ -93,6 +93,8 @@ pub struct Service {
     connector: Connector,
     /// when to save what was found out about the devices
     remember_at: Option<Instant>,
+    /// what this computer is called in the settings of its system
+    computer: Option<String>,
     redial: Redial,
     /// a device brought dragged files, and the drag goes on here
     dragging: bool,
@@ -184,7 +186,10 @@ impl Service {
             clipboard_sync::system(),
         );
         let (settings_sync, sync_events) = SettingsSync::new(authorized_keys.clone());
-        settings_sync.names().set_own(config.name());
+        let computer = device_names::computer();
+        settings_sync
+            .names()
+            .set_own(config.name().or_else(|| computer.clone()));
         settings_sync.names().set_given(config.device_names());
         // listener + connection
         let listener = LanMouseListener::new(
@@ -271,6 +276,7 @@ impl Service {
             last_sent: None,
             connector,
             remember_at: None,
+            computer,
             redial: Redial::new(),
             dragging: false,
             capture_window_id,
@@ -437,10 +443,10 @@ impl Service {
             }
             FrontendRequest::SetName(name) => {
                 let name = name.as_deref().and_then(device_names::clean);
-                let generated = device_names::generated(&self.public_key_fingerprint);
-                let name = name.filter(|name| *name != generated);
+                let name = name.filter(|name| Some(name) != self.computer.as_ref());
                 self.config.set_name(name.clone());
-                self.settings_sync.names().set_own(name);
+                let own = name.or_else(|| self.computer.clone());
+                self.settings_sync.names().set_own(own);
                 self.save_config();
                 self.notify_names();
             }
@@ -603,6 +609,7 @@ impl Service {
         Names {
             own_fingerprint: Some(self.public_key_fingerprint.clone()),
             own: self.config.name(),
+            computer: self.computer.clone(),
             typed: self.authorized_keys.read().expect("lock").clone(),
             given: self.settings_sync.names().given(),
         }
@@ -709,7 +716,7 @@ impl Service {
             .clone_from(&authorized_keys);
         self.settings_sync.helpers().iter().for_each(|h| h.check());
         let names = self.settings_sync.names();
-        names.set_own(self.config.name());
+        names.set_own(self.config.name().or_else(|| self.computer.clone()));
         names.set_given(self.config.device_names());
         self.link_clients();
         self.sync_frontend();
@@ -992,6 +999,7 @@ impl Service {
     fn notify_names(&mut self) {
         let event = FrontendEvent::DeviceNames {
             own: self.config.name(),
+            computer: self.computer.clone(),
             given: self.settings_sync.names().given(),
         };
         self.notify_frontend(event);

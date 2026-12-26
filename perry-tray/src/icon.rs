@@ -186,19 +186,25 @@ pub fn color_rgba(state: IconState) -> Vec<u8> {
 /// width and height of [`app_rgba`] for the window's icon
 pub const APP_SIZE: u32 = 256;
 
-/// `size`² RGBA pixels of the app icon, for where it does not come from the app
-/// bundle: `app-icon.svg` with a plain plate and without its margin.
+/// `size`² RGBA pixels of the app icon on Windows: the platypus that sits, on the plate of
+/// `design/icons/platypus/app-icon.svg`. `build-aux/perry.ico` is made of these. In the
+/// small sizes the platypus takes more of the plate, so that it can be recognized.
 pub fn app_rgba(size: u32) -> Vec<u8> {
-    // where the plate and the platypus are in the 1024 units of the SVG
-    const PLATE: (f32, f32) = (100.0, 824.0);
-    let plate = superellipse(PLATE.1).to_vec();
-    let place = |&(x, y): &Point| (172.0 - PLATE.0 + 6.8 * x, 160.0 - PLATE.0 + 6.8 * y);
-    let silhouette = OUTLINE.iter().map(place).collect();
+    let (margin, eye_radius) = match size {
+        0..=24 => (0.05, 24.0),
+        25..=48 => (0.09, 20.0),
+        _ => (0.14, 15.0),
+    };
+    let side = size as f32;
+    let width = side * (1.0 - 2.0 * margin);
+    let height = width * Place::HEIGHT / Place::WIDTH;
+    let place = Place::new(side * margin, (side - height) / 2.0, width);
     let layers = [
-        Layer::new(vec![plate], Some(SLATE)),
-        Layer::new(vec![silhouette], Some(BONE)),
+        Layer::new(vec![superellipse(side).to_vec()], Some(SLATE)),
+        Layer::new(vec![place.all(&sitting(size > 24))], Some(BONE)),
+        Layer::new(vec![place.all(&eye(eye_radius))], Some(SLATE)),
     ];
-    render((size, size), PLATE.1 / size as f32, &layers)
+    render((size, size), 1.0, &layers)
 }
 
 /// the middle of the plate's two colours
@@ -215,33 +221,6 @@ fn superellipse(size: f32) -> [Point; 128] {
 }
 
 type Point = (f32, f32);
-
-/// The platypus of `design/icons/platypus/`, 22 vertices on the 100×100 canvas
-/// (`mark.svg`), for the app icon.
-const OUTLINE: [Point; 22] = [
-    (6.0, 62.0),
-    (11.5, 55.5),
-    (26.0, 53.0),
-    (34.5, 39.0),
-    (46.5, 34.5),
-    (60.0, 39.0),
-    (68.5, 36.0),
-    (75.5, 40.0),
-    (79.5, 45.5),
-    (94.0, 48.0),
-    (91.0, 53.5),
-    (76.5, 53.5),
-    (65.5, 59.0),
-    (69.0, 65.5),
-    (58.5, 65.5),
-    (54.5, 61.0),
-    (42.0, 61.0),
-    (42.5, 65.5),
-    (32.0, 65.5),
-    (27.5, 62.0),
-    (20.0, 65.5),
-    (10.5, 65.5),
-];
 
 /// The platypus that sits, on the 512×512 canvas of its picture. Clockwise from its forehead.
 /// An outline has no room for the toes of the hind leg.
@@ -288,6 +267,7 @@ impl Place {
     const LEFT: f32 = 33.0;
     const TOP: f32 = 133.0;
     const WIDTH: f32 = 445.0;
+    const HEIGHT: f32 = 246.0;
 
     fn new(left: f32, top: f32, width: f32) -> Self {
         let scale = width / Self::WIDTH;
@@ -753,5 +733,69 @@ mod tests {
         let layer = Layer::new(stroke(&tip, 2.0), Some([0, 0, 0]));
         assert!(!layer.contains(-0.5, 0.0));
         assert!(layer.contains(-0.2, 0.0));
+    }
+
+    /// where the pictures of an icon file start and how wide they are
+    fn pictures(ico: &[u8]) -> Vec<(u32, usize)> {
+        let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
+        let entries = ico[6..].chunks(16).take(count);
+        let width = |b: u8| if b == 0 { 256 } else { b as u32 };
+        let offset = |e: &[u8]| u32::from_le_bytes(e[12..16].try_into().unwrap()) as usize;
+        entries.map(|e| (width(e[0]), offset(e))).collect()
+    }
+
+    #[test]
+    fn the_icon_of_the_programs_is_the_one_drawn_here() {
+        let ico = include_bytes!("../../build-aux/perry.ico");
+        let pictures = pictures(ico);
+        assert_eq!(pictures.iter().map(|p| p.0).collect::<Vec<_>>(), ICO_SIZES);
+        // the large ones take long to draw in a debug build
+        for (size, offset) in pictures.into_iter().filter(|p| p.0 <= 64) {
+            let drawn = bitmap(size);
+            let filed = &ico[offset..offset + drawn.len()];
+            // another computer may round differently
+            let same = drawn.iter().zip(filed).all(|(a, b)| a.abs_diff(*b) <= 4);
+            assert!(
+                same,
+                "{size}: run `cargo test -p perry-tray write_ico -- --ignored`"
+            );
+        }
+    }
+
+    const ICO_SIZES: [u32; 9] = [16, 20, 24, 32, 40, 48, 64, 128, 256];
+
+    /// a picture in an icon file: a header, the pixels from the bottom up as BGRA, and a
+    /// mask that is not used
+    fn bitmap(size: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        // the height counts the mask as well
+        for v in [40, size, 2 * size, 1 | 32 << 16, 0, 0, 0, 0, 0, 0] {
+            out.extend(v.to_le_bytes());
+        }
+        let rgba = app_rgba(size);
+        for row in rgba.chunks(4 * size as usize).rev() {
+            out.extend(row.chunks(4).flat_map(|p| [p[2], p[1], p[0], p[3]]));
+        }
+        let mask = size.div_ceil(32) * 4 * size;
+        out.resize(out.len() + mask as usize, 0);
+        out
+    }
+
+    #[test]
+    #[ignore = "writes build-aux/perry.ico"]
+    fn write_ico() {
+        let pictures = ICO_SIZES.map(bitmap);
+        let mut out = vec![0, 0, 1, 0, ICO_SIZES.len() as u8, 0];
+        let mut offset = 6 + 16 * ICO_SIZES.len() as u32;
+        for (size, picture) in ICO_SIZES.iter().zip(&pictures) {
+            // 0 is 256
+            out.extend([*size as u8, *size as u8, 0, 0, 1, 0, 32, 0]);
+            out.extend((picture.len() as u32).to_le_bytes());
+            out.extend(offset.to_le_bytes());
+            offset += picture.len() as u32;
+        }
+        out.extend(pictures.concat());
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../build-aux/perry.ico");
+        std::fs::write(path, out).unwrap();
     }
 }

@@ -442,8 +442,13 @@ impl Engine {
                 self.names.own_fingerprint = Some(own);
                 self.connect();
             }
-            FrontendEvent::DeviceNames { own, given } => {
+            FrontendEvent::DeviceNames {
+                own,
+                computer,
+                given,
+            } => {
                 self.names.own = own;
+                self.names.computer = computer;
                 self.names.given = given;
             }
             FrontendEvent::FilesPeers(peers) => {

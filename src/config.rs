@@ -70,7 +70,7 @@ struct ConfigToml {
     port: Option<u16>,
     release_bind: Option<Vec<scancode::Linux>>,
     cert_path: Option<PathBuf>,
-    /// Perry: what this device is called, instead of the generated name
+    /// Perry: what this device is called, instead of the name of the computer
     name: Option<String>,
     /// Perry: share clipboard text with authorized peers (default: true)
     clipboard: Option<bool>,

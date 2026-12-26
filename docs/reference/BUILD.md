@@ -234,7 +234,7 @@ On each machine, use Perry's menu:
    activate_on_startup = true
    ```
 2. Move the pointer across the edge. The other machine shows **Approve new device …** with the name of the first
-   one, two words such as "Brave Otter". Compare the security code with the one in Perry's settings
+   one, for example "Device ab:cd:ef:01". Compare the security code with the one in Perry's settings
    (**Settings… → Devices**) on the first machine, then allow it: any device can have the same name, but not the same code
    ([ADR 0006](../decisions/0006-device-names.md)).
 3. Both machines must approve each other, so the first one asks as well. Perry sends nothing to a machine you have not approved.

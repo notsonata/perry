@@ -218,8 +218,13 @@ impl State {
             | FrontendEvent::DragArrived { .. }
             | FrontendEvent::DragCancelled { .. } => {}
             FrontendEvent::PublicKeyFingerprint(fp) => self.names.own_fingerprint = Some(fp),
-            FrontendEvent::DeviceNames { own, given } => {
+            FrontendEvent::DeviceNames {
+                own,
+                computer,
+                given,
+            } => {
                 self.names.own = own;
+                self.names.computer = computer;
                 self.names.given = given;
             }
             // the peer keeps retrying, so the same fingerprint arrives repeatedly
@@ -923,14 +928,14 @@ mod tests {
         state.apply(incoming(false, "10.0.0.2:50000", "aa"));
         assert_eq!(state.connection(), None, "its end would not be reported");
         state.apply(incoming(true, "10.0.0.2:50000", "aa"));
-        let generated = device_names::generated("aa");
-        assert_eq!(state.connection(), connected_to(&[&generated]));
+        let unnamed = device_names::unnamed("aa");
+        assert_eq!(state.connection(), connected_to(&[&unnamed]));
         let mut keys = HashMap::from([("aa".to_owned(), "desk".to_owned())]);
         state.apply(FrontendEvent::AuthorizedUpdated(keys.clone()));
         assert_eq!(state.connection(), connected_to(&["desk"]));
         keys.insert("aa".to_owned(), approval_description(UNIX_EPOCH));
         state.apply(FrontendEvent::AuthorizedUpdated(keys));
-        assert_eq!(state.connection(), connected_to(&[&generated]));
+        assert_eq!(state.connection(), connected_to(&[&unnamed]));
         // recognized by its address, and only named once
         named_peer(&mut state, 1, "pc", true);
         assert_eq!(state.connection(), connected_to(&["pc"]));
@@ -938,9 +943,10 @@ mod tests {
         let mut peer = state.peer(1).unwrap().clone();
         peer.state.fingerprint = Some("aa".to_owned());
         state.apply(FrontendEvent::State(1, peer.config, peer.state));
-        assert_eq!(state.connection(), connected_to(&[&generated]));
+        assert_eq!(state.connection(), connected_to(&[&unnamed]));
         state.apply(FrontendEvent::DeviceNames {
             own: None,
+            computer: None,
             given: HashMap::from([("aa".to_owned(), "Studio".to_owned())]),
         });
         assert_eq!(state.connection(), connected_to(&["Studio"]));

@@ -208,7 +208,7 @@ v0.12.0 (69 commits) merged on 2026-12-25; what it brought and where Perry diffe
 
 ### [P1] Device names, and finding a device again
 
-Asked for 2026-12-16: two-word names instead of addresses and codes, the same on both machines (under way). Then: find a device whose address has changed by its certificate, as the "2nd connector". The PC's firewall rule is bound to the Mac's address and would have to allow the local network instead; that needs the user.
+Asked for 2026-12-16: names instead of addresses and codes, the same on both machines. Since 2026-12-26 they are the computers' real names. Then: find a device whose address has changed by its certificate, as the "2nd connector". The PC's firewall rule is bound to the Mac's address and would have to allow the local network instead; that needs the user.
 
 - **Files**: src/{config,client,service,connect}.rs, lan-mouse-ipc, perry-tray/
 - **Status**: Active

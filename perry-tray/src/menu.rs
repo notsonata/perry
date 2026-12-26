@@ -504,11 +504,12 @@ mod tests {
         client.fingerprint = Some(fp.clone());
         state.apply(FrontendEvent::Created(handle, config, client));
         let before = menu_model(&state, true);
-        let generated = format!("{} (right)", device_names::generated(&fp));
-        assert!(labels(&before).contains(&generated.as_str()));
+        let unnamed = format!("{} (right)", device_names::unnamed(&fp));
+        assert!(labels(&before).contains(&unnamed.as_str()));
 
         state.apply(FrontendEvent::DeviceNames {
             own: None,
+            computer: None,
             given: [(fp.clone(), "Studio".to_owned())].into(),
         });
         state.apply(FrontendEvent::Controlling(true));
@@ -537,7 +538,7 @@ mod tests {
             .into_iter()
             .filter(|l| l.starts_with("Approve"))
             .collect();
-        let name = device_names::generated(&fp);
+        let name = device_names::unnamed(&fp);
         assert_eq!(approvals, [format!("Approve new device {name}…")]);
         assert!(actions(&menu).contains(&Action::Approve(fp.clone())));
 

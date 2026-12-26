@@ -281,7 +281,7 @@ mod tests {
         ] {
             assert!(text.contains(part), "{part}");
         }
-        assert!(approval_title("Brave Otter").contains("Brave Otter"));
+        assert!(approval_title("DESKTOP-4F7K2").contains("DESKTOP-4F7K2"));
     }
 
     #[test]

@@ -165,8 +165,6 @@ impl View {
     fn this_computer(&mut self, ui: &mut Ui, names: &Names, can_rename: bool) {
         let here = self.model.os.computer();
         let name = names.this();
-        // a service that has no names yet
-        let generated = names.own_generated().filter(|_| can_rename);
         theme::cell(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 4.;
             let button = theme::button_width(ui, "Rename…");
@@ -178,7 +176,7 @@ impl View {
                     ui.add(Label::new(text.font(theme::semibold(20.))).wrap());
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if generated.is_some() && theme::button(ui, "Rename…").clicked() {
+                    if can_rename && theme::button(ui, "Rename…").clicked() {
                         self.dialog = Some(Dialog::Rename {
                             name: name.clone().unwrap_or_default(),
                             error: None,
@@ -187,14 +185,7 @@ impl View {
                     }
                 });
             });
-            let note = match &generated {
-                Some(generated) if name.as_ref() != Some(generated) => format!(
-                    "Your other devices show this name. One that has not allowed {here} yet shows \
-                     “{generated}”."
-                ),
-                _ => "Your other devices show this name.".to_owned(),
-            };
-            theme::note(ui, &note);
+            theme::note(ui, "Your other devices show this name.");
         });
         theme::line(ui);
         theme::cell(ui, |ui| {
@@ -626,11 +617,11 @@ impl View {
         let text = "Your other devices show this name too, as soon as they are connected.";
         ui.add(Label::new(RichText::new(text).small().weak()).wrap());
         let remote = self.model.ready();
-        let generated = remote.and_then(|r| r.names.own_generated());
-        if let Some(generated) = generated.filter(|g| g != name) {
-            let text = format!("Use “{generated}”");
+        let computer = remote.and_then(|r| r.names.own_computer());
+        if let Some(computer) = computer.filter(|computer| computer != name) {
+            let text = format!("Use “{computer}”");
             if theme::button(ui, &text).clicked() {
-                *name = generated;
+                *name = computer;
                 *error = None;
             }
         }

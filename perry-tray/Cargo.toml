@@ -20,6 +20,9 @@ log = "0.4"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 
+[build-dependencies]
+winresource = "0.1.34"
+
 # Everything that touches the desktop is limited to macOS and Windows, so that
 # upstream's Linux `--workspace` builds don't pull in GTK through tray-icon/tao.
 [target.'cfg(any(target_os = "macos", windows))'.dependencies]

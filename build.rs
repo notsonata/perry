@@ -1,7 +1,7 @@
 use shadow_rs::ShadowBuilder;
 
-/// Generated from the SVG by `cargo xtask bundle-windows`.
-const WINDOWS_ICO: &str = "build-aux/lan-mouse.ico";
+/// Perry's; written by the test `write_ico` of `perry-tray/src/icon.rs`.
+const WINDOWS_ICO: &str = "build-aux/perry.ico";
 
 fn main() {
     ShadowBuilder::builder()
@@ -22,8 +22,8 @@ fn main() {
     if windows {
         winresource::WindowsResource::new()
             .set_icon(WINDOWS_ICO)
-            .set("ProductName", "Lan Mouse")
-            .set("FileDescription", "Lan Mouse")
+            .set("ProductName", "Perry")
+            .set("FileDescription", "Perry (Lan Mouse service)")
             .compile()
             .expect("compile windows resources");
     }

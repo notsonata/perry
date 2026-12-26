@@ -123,14 +123,24 @@ fn options() -> NativeOptions {
             height: icon::APP_SIZE,
         }
     };
+    // Size and position, next to the app's other files. The number leaves behind the small
+    // size that was kept before the window got a larger one.
+    let place = paths::log_dir(cfg!(windows), env).and_then(|logs| {
+        let dir = if cfg!(windows) {
+            logs.parent()?.to_owned()
+        } else {
+            paths::lock_file(env)?.parent()?.to_owned()
+        };
+        Some(dir.join("window-2.ron"))
+    });
     let mut setup = WgpuSetupCreateNew::without_display_handle();
     // settings are no reason to start the fast graphics card
     setup.power_preference = eframe::wgpu::PowerPreference::LowPower;
     NativeOptions {
         viewport: ViewportBuilder::default()
             .with_title("Perry")
-            .with_inner_size([760., 540.])
-            .with_min_inner_size([700., 440.])
+            .with_inner_size([1100., 760.])
+            .with_min_inner_size([900., 600.])
             .with_icon(Arc::new(icon)),
         renderer: Renderer::Wgpu,
         wgpu_options: WgpuConfiguration {
@@ -143,15 +153,9 @@ fn options() -> NativeOptions {
             // the app bundle says it has no Dock icon, which is meant for the menu bar app
             builder.with_activation_policy(ActivationPolicy::Regular);
         })),
-        // size and position, next to the app's other files
-        persistence_path: paths::log_dir(cfg!(windows), env).and_then(|logs| {
-            let dir = if cfg!(windows) {
-                logs.parent()?.to_owned()
-            } else {
-                paths::lock_file(env)?.parent()?.to_owned()
-            };
-            Some(dir.join("window.ron"))
-        }),
+        // would also move it there when it has a place already
+        centered: !place.as_ref().is_some_and(|file| file.exists()),
+        persistence_path: place,
         ..Default::default()
     }
 }

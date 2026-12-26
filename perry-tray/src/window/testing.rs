@@ -21,11 +21,14 @@ pub const FP_PC: &str = "a4:07:5d:c2:88:1e:f3:6b:90:2a:d7:4c:11:be:65:39:e8:70:0
 pub const FP_LAPTOP: &str = "d8:33:6a:f5:0b:9e:41:c7:2c:80:e4:59:b6:1d:73:fa:15:ce:97:08:ab:62:3f:d0:84:e9:56:2a:bd:71:c3:0e";
 pub const FP_NEW: &str = "5c:e2:19:8f:b0:47:da:76:03:ad:6e:c8:34:f1:9a:20:7d:bb:48:15:e6:5f:82:d0:29:c7:94:3b:f8:61:0e:a5";
 
+/// what this computer is called
+pub const COMPUTER: &str = "Kim’s MacBook Air";
+
 /// what the helper for files has told, all on this computer's side
 pub fn transfer(receiving: bool, files: u32, state: TransferState) -> Transfer {
     Transfer {
         id: 77,
-        device: "Jazzy Kite".to_owned(),
+        device: "DESKTOP-4F7K2".to_owned(),
         receiving,
         files,
         folders: 0,
@@ -120,6 +123,7 @@ pub fn snapshot(os: Os) -> Vec<FrontendEvent> {
         FrontendEvent::PublicKeyFingerprint(FP_OWN.to_owned()),
         FrontendEvent::DeviceNames {
             own: None,
+            computer: Some(COMPUTER.to_owned()),
             given: Default::default(),
         },
         FrontendEvent::AuthorizedUpdated(
@@ -156,6 +160,7 @@ pub fn known(os: Os, own: Option<&str>, given: &[(&str, &str)]) -> Model {
         FrontendEvent::AuthorizedUpdated(approved.into()),
         FrontendEvent::DeviceNames {
             own: own.map(str::to_owned),
+            computer: Some(COMPUTER.to_owned()),
             given: given
                 .map(|(fp, name)| ((*fp).to_owned(), (*name).to_owned()))
                 .collect(),

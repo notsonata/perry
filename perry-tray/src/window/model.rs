@@ -249,8 +249,13 @@ impl Model {
                 remote.knows_allowed = true;
             }
             FrontendEvent::PublicKeyFingerprint(fp) => remote.names.own_fingerprint = Some(fp),
-            FrontendEvent::DeviceNames { own, given } => {
+            FrontendEvent::DeviceNames {
+                own,
+                computer,
+                given,
+            } => {
                 remote.names.own = own;
+                remote.names.computer = computer;
                 remote.names.given = given;
                 remote.can_rename = true;
             }
@@ -429,8 +434,8 @@ impl Model {
 
     /// Call this computer so on all devices.
     pub fn rename(&self, name: &str, out: &mut Vec<Effect>) {
-        let generated = self.remote.as_ref().and_then(|r| r.names.own_generated());
-        let name = (generated.as_deref() != Some(name)).then(|| name.to_owned());
+        let computer = self.remote.as_ref().and_then(|r| r.names.own_computer());
+        let name = (computer.as_deref() != Some(name)).then(|| name.to_owned());
         out.push(Effect::Service(FrontendRequest::SetName(name)));
     }
 
