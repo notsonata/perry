@@ -539,8 +539,8 @@ async fn connect_any(
     Ok(connected)
 }
 
-/// Opens connections in the background: when there is input to send, and for
-/// [`SettingsSync`].
+/// Opens connections in the background: when there is input to send, for [`SettingsSync`], and
+/// for [`crate::redial`].
 #[derive(Clone)]
 pub(crate) struct Connector {
     cert: Certificate,
@@ -564,12 +564,18 @@ impl Connector {
         self.client_manager.get_client_states()
     }
 
+    /// whether there is a connection that was opened from here
+    pub(crate) async fn is_connected(&self, handle: ClientHandle) -> bool {
+        match self.client_manager.active_addr(handle) {
+            Some(addr) => self.conns.lock().await.contains_key(&addr),
+            None => false,
+        }
+    }
+
     /// Does nothing if there is a connection, or an attempt is under way or has just failed.
     pub(crate) async fn connect(&self, handle: ClientHandle) {
-        if let Some(addr) = self.client_manager.active_addr(handle) {
-            if self.conns.lock().await.contains_key(&addr) {
-                return;
-            }
+        if self.is_connected(handle).await {
+            return;
         }
         let mut connecting = self.connecting.lock().await;
         if !connecting.contains(&handle) && !self.auth.must_wait(handle) {

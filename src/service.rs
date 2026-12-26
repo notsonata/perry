@@ -11,6 +11,7 @@ use crate::{
     files::target::CANCEL,
     helpers::Helpers,
     listen::{LanMouseListener, ListenerCreationError},
+    redial::Redial,
     settings_sync::{Received, SettingsSync, SyncEvent, is_same_device},
 };
 use ::device_names::{self, Names};
@@ -92,6 +93,7 @@ pub struct Service {
     connector: Connector,
     /// when to save what was found out about the devices
     remember_at: Option<Instant>,
+    redial: Redial,
     /// a device brought dragged files, and the drag goes on here
     dragging: bool,
     capture_window_id: Arc<Mutex<Option<input_capture::WindowIdentifier>>>,
@@ -269,6 +271,7 @@ impl Service {
             last_sent: None,
             connector,
             remember_at: None,
+            redial: Redial::new(),
             dragging: false,
             capture_window_id,
             emulation_window_id,
@@ -316,6 +319,9 @@ impl Service {
                 _ = media.changed() => self.notify_media_peers(),
                 _ = self.clipboard.status_changed() => self.notify_clipboard(),
                 Some(()) = until(self.remember_at) => self.remember(),
+                Some(()) = until(self.redial.at()) => {
+                    self.redial.dial(&self.connector, &self.authorized_keys).await;
+                }
                 reload = self.config.changed() => match reload {
                     Ok(Reload::Changed) => self.handle_config_change(),
                     Ok(Reload::Invalid(message)) => {
@@ -463,6 +469,7 @@ impl Service {
                     if port.is_some() { "ready" } else { "gone" }
                 );
                 self.settings_sync.media().set_helper(port);
+                self.redial.set_wanted(port.is_some());
             }
             FrontendRequest::TakeDrag { drag } => self.capture.take_drag(drag),
             FrontendRequest::LeaveDrag { drag } => self.capture.leave_drag(drag),

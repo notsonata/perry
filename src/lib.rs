@@ -16,6 +16,7 @@ mod helpers;
 mod listen;
 #[cfg(windows)]
 pub mod logging;
+mod redial;
 mod search;
 pub mod service;
 mod settings_sync;

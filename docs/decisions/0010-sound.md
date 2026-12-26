@@ -5,7 +5,7 @@
 
 ## Decision
 
-1. **A helper `perry --media`,** run by the app while a switch for sound is on, like `perry --files`. Its port is announced over the input connection (`0xF4`, otherwise like the file helper's `0xF3`), and it has a QUIC connection of its own, marked as voice traffic on the Wi-Fi.
+1. **A helper `perry --media`,** run by the app while a switch for sound is on, like `perry --files`. Its port is announced over the input connection (`0xF4`, otherwise like the file helper's `0xF3`), and it has a QUIC connection of its own, marked as voice traffic on the Wi-Fi. While it is ready, the service keeps the known devices connected by itself, so that sound does not wait until the pointer has gone there; a device that is away is tried every 5 to 60 seconds.
 2. **Two switches for each device, both off at first:** on the device that is heard, "Play this computer's sound on …", and on the one that plays it, "Play sound from …". The app keeps them, by the device's fingerprint. Both helpers tell each other what is switched on, and nothing is captured unless both are.
 3. **Uncompressed:** 48 kHz, stereo, 16 bits, in QUIC datagrams of 5 ms. That is 1.6 Mbit/s, which any network here has, and saves a codec, its delay and a dependency. Nothing is sent again: it would be too late.
 4. **Silence is not sent.** After a second of it the stream ends, and the next sound begins a new one. The other device then closes its output a little later, so that it can go to sleep.
