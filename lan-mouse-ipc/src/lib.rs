@@ -254,7 +254,9 @@ pub enum FrontendEvent {
     LastSync(LastSync),
     /// where the file helpers of connected, allowed devices can be reached, after every change
     /// and whenever a frontend asks for everything
-    FilesPeers(Vec<FilesPeer>),
+    FilesPeers(Vec<HelperPeer>),
+    /// the same for the helpers for sound
+    MediaPeers(Vec<HelperPeer>),
     /// The left button is held at the edge to this device. If files are being dragged, the file
     /// helper takes them over and answers with [`FrontendRequest::TakeDrag`] within 2 s.
     DragAtEdge { drag: u64, fingerprint: String },
@@ -267,9 +269,9 @@ pub enum FrontendEvent {
     DragCancelled { drag: u64 },
 }
 
-/// a device whose file helper is ready
+/// a device whose helper for something is ready
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct FilesPeer {
+pub struct HelperPeer {
     pub fingerprint: String,
     /// the address it is connected from or at
     pub addr: IpAddr,
@@ -410,6 +412,8 @@ pub enum FrontendRequest {
     /// other devices, 0 if they cannot connect to it. The end of the connection this came over
     /// counts as `None`.
     FilesReady(Option<u16>),
+    /// the same for Perry's helper for sound
+    MediaReady(Option<u16>),
     /// Files are dragged and have been taken over, and the button has been released for the
     /// system: go to the other device with them.
     TakeDrag { drag: u64 },

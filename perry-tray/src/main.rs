@@ -16,6 +16,10 @@ mod files;
 #[cfg(any(target_os = "macos", windows))]
 mod files_host;
 #[cfg(any(target_os = "macos", windows))]
+mod helper;
+#[cfg(any(target_os = "macos", windows))]
+mod helper_host;
+#[cfg(any(target_os = "macos", windows))]
 mod instance;
 #[cfg(any(target_os = "macos", windows))]
 mod ipc;
@@ -23,6 +27,10 @@ mod ipc;
 mod logging;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(any(target_os = "macos", windows))]
+mod media;
+#[cfg(any(target_os = "macos", windows))]
+mod media_host;
 #[cfg(any(target_os = "macos", windows))]
 mod platform;
 #[cfg(any(target_os = "macos", windows))]
@@ -39,9 +47,10 @@ mod windows;
 #[cfg(any(target_os = "macos", windows))]
 fn main() {
     match std::env::args().nth(1).as_deref() {
-        // both are started by the app
+        // started by the app
         Some(window_host::WINDOW_ARG) => window::run(),
         Some(files_host::FILES_ARG) => drag::run(),
+        Some(media_host::MEDIA_ARG) => media::run(),
         _ => app::run(),
     }
 }

@@ -32,6 +32,8 @@ eframe = { version = "0.35", default-features = false, features = [
 env_logger = "0.11"
 file-transfer = { path = "../file-transfer", version = "0.1.0" }
 peer-link = { path = "../peer-link", version = "0.1.0" }
+rtrb = "0.4.1"
+sound-stream = { path = "../sound-stream", version = "0.1.0" }
 tao = { version = "0.38", default-features = false, features = ["rwh_06"] }
 tokio = { version = "1.32.0", features = ["macros", "rt-multi-thread", "sync", "time"] }
 toml = "0.8"
@@ -53,6 +55,19 @@ egui-wgpu = { version = "0.35", default-features = false, features = [
 ] }
 libc = "0.2"
 objc2 = "0.6"
+objc2-audio-toolbox = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "AUComponent",
+    "AudioComponent",
+    "AudioOutputUnit",
+    "AudioUnitProperties",
+    "objc2-core-audio",
+    "objc2-core-audio-types",
+] }
+objc2-core-audio-types = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "CoreAudioBaseTypes",
+] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "std",
     "NSApplication",
@@ -143,6 +158,8 @@ winit = { version = "0.30", default-features = false }
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
@@ -154,6 +171,7 @@ windows = { version = "0.62.2", features = [
     "Win32_System_Ole",
     "Win32_System_SystemServices",
     "Win32_System_Threading",
+    "Win32_System_Variant",
     "Win32_UI_Controls",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",

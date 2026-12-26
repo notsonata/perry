@@ -3,7 +3,9 @@
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+use crate::control::SoundSwitches;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     /// the user stopped the service; it stays stopped until it is started again
@@ -11,6 +13,7 @@ pub struct Settings {
     pub detailed_logs: bool,
     /// files are dragged between this device and the others
     pub drag_files: bool,
+    pub sound: SoundSwitches,
 }
 
 impl Settings {
@@ -49,6 +52,10 @@ mod tests {
                         stopped,
                         detailed_logs,
                         drag_files,
+                        sound: SoundSwitches {
+                            on: ["aa:bb".to_owned()].into(),
+                            from: Default::default(),
+                        },
                     };
                     assert_eq!(Settings::decode(&settings.encode()), Some(settings));
                 }

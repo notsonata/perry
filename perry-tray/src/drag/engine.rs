@@ -14,12 +14,11 @@ use device_names::Names;
 use file_transfer::{
     End, EntryReader, Error, IncomingOffer, OfferOptions, OutgoingOffer, RateLimit,
 };
-use lan_mouse_ipc::{FilesPeer, FrontendEvent, FrontendRequest};
+use lan_mouse_ipc::{FrontendEvent, FrontendRequest, HelperPeer};
 use peer_link::{Fingerprint, Identity};
 use perry_tray::{
     backoff::Backoff,
     control::{FromFiles, ToFiles},
-    paths,
 };
 use tokio::{
     runtime::Handle,
@@ -34,13 +33,15 @@ use super::{
     early::{self, Copies, Folder},
     flow::{Drag, Flow, Input, Output},
     link::{self, Links},
-    service::{self, Requests},
     system::{
         self, Command, Contents, Item, List, Locate, Open, Place, Save, Shown, System, Unsaved,
     },
     transfers::{self, Transfers},
 };
-use crate::ipc;
+use crate::{
+    helper::service::{self, Requests},
+    ipc,
+};
 
 /// More items than this are not dragged: the system would stop while it looks at them.
 pub const MAX_ITEMS: usize = 1000;
@@ -226,7 +227,7 @@ pub struct Engine {
     service: Option<(u64, Requests)>,
     /// as the service has told
     names: Names,
-    peers: Vec<FilesPeer>,
+    peers: Vec<HelperPeer>,
 
     links: Option<Links>,
     backoff: Backoff,
@@ -1445,46 +1446,4 @@ async fn save_item(
 /// only plain inserts and removals happen while it is locked
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// The one the service uses, which creates it when it is started for the first time.
-pub fn certificate() -> io::Result<Identity> {
-    let config = paths::config_file(cfg!(windows), |key| std::env::var(key).ok())
-        .ok_or_else(|| io::Error::other("it cannot be located"))?;
-    let text = fs::read_to_string(&config).unwrap_or_default();
-    Identity::load(&certificate_path(&config, &text)).map_err(io::Error::other)
-}
-
-/// `cert_path` in the config file, or `lan-mouse.pem` next to it
-fn certificate_path(config: &Path, text: &str) -> PathBuf {
-    #[derive(serde::Deserialize)]
-    struct Config {
-        cert_path: Option<PathBuf>,
-    }
-    let configured = toml::from_str::<Config>(text).ok();
-    configured
-        .and_then(|config| config.cert_path)
-        .unwrap_or_else(|| config.with_file_name(CERTIFICATE))
-}
-
-/// `CERT_FILE_NAME` in the service's `src/config.rs`
-const CERTIFICATE: &str = "lan-mouse.pem";
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_certificate_is_where_the_service_has_it() {
-        let config = Path::new("/home/me/.config/lan-mouse/config.toml");
-        let default = Path::new("/home/me/.config/lan-mouse/lan-mouse.pem");
-        for text in ["", "port = 4242\n[incoming.default]\n", "not toml"] {
-            assert_eq!(certificate_path(config, text), default);
-        }
-        let text = "cert_path = \"/elsewhere/own.pem\"\nport = 1\n[[clients]]\n";
-        assert_eq!(
-            certificate_path(config, text),
-            Path::new("/elsewhere/own.pem")
-        );
-    }
 }

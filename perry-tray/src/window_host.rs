@@ -188,6 +188,7 @@ mod tests {
             pending: vec![],
             error: None,
             files: None,
+            sound: None,
             service_log: "service".into(),
             app_log: "app".into(),
         }

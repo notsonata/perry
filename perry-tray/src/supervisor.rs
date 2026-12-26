@@ -1197,11 +1197,12 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    const STOPPED: Settings = Settings {
-        stopped: true,
-        detailed_logs: false,
-        drag_files: false,
-    };
+    fn stopped() -> Settings {
+        Settings {
+            stopped: true,
+            ..Default::default()
+        }
+    }
 
     fn assert_quiet(rx: &mpsc::Receiver<Process>) {
         let report = rx.recv_timeout(Duration::from_millis(700));
@@ -1244,7 +1245,7 @@ mod tests {
 
     #[test]
     fn a_stop_is_remembered_from_the_last_run() {
-        let (mut supervisor, rx) = start_with("/bin/sleep", || false, STOPPED);
+        let (mut supervisor, rx) = start_with("/bin/sleep", || false, stopped());
         assert_eq!(next(&rx), Process::Stopped);
         assert_quiet(&rx);
         supervisor.handle().start();
@@ -1308,7 +1309,7 @@ mod tests {
         let pid_file = dir.join("pid");
         let body = format!("echo $$ > '{}'\nexec sleep 30", pid_file.display());
         let binary = script(&dir, &body);
-        let (mut supervisor, rx) = start_with(binary.to_str().unwrap(), || false, STOPPED);
+        let (mut supervisor, rx) = start_with(binary.to_str().unwrap(), || false, stopped());
         assert_eq!(next(&rx), Process::Stopped);
         supervisor.handle().start();
         assert_eq!(next(&rx), Process::Spawned);
@@ -1332,7 +1333,7 @@ mod tests {
 
         static FOREIGN: AtomicBool = AtomicBool::new(false);
         let is_running = || FOREIGN.load(Ordering::SeqCst);
-        let (mut supervisor, rx) = start_with("/bin/sleep", is_running, STOPPED);
+        let (mut supervisor, rx) = start_with("/bin/sleep", is_running, stopped());
         assert_eq!(next(&rx), Process::Stopped);
         FOREIGN.store(true, Ordering::SeqCst);
         supervisor.handle().connected();

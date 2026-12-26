@@ -36,6 +36,7 @@ mod endpoint;
 mod identity;
 mod registry;
 mod socket;
+mod steady;
 mod tls;
 
 pub use endpoint::{Config, Connection, Endpoint, Error};

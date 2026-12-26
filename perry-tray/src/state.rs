@@ -211,8 +211,9 @@ impl State {
             FrontendEvent::Incoming(_)
             | FrontendEvent::IncomingSynced { .. }
             | FrontendEvent::LastSync(_)
-            // for the helper for files
+            // for the helpers
             | FrontendEvent::FilesPeers(_)
+            | FrontendEvent::MediaPeers(_)
             | FrontendEvent::DragAtEdge { .. }
             | FrontendEvent::DragArrived { .. }
             | FrontendEvent::DragCancelled { .. } => {}
@@ -442,6 +443,7 @@ impl State {
         settled: bool,
         settings: &Settings,
         files: Option<control::Files>,
+        sound: Option<control::Sound>,
         service_log: &Path,
         app_log: &Path,
     ) -> control::Status {
@@ -462,6 +464,7 @@ impl State {
             pending: self.pending.clone(),
             error: self.error().map(str::to_owned),
             files,
+            sound,
             service_log: service_log.to_owned(),
             app_log: app_log.to_owned(),
         }
@@ -990,7 +993,8 @@ mod tests {
             detailed_logs: true,
             ..Default::default()
         };
-        let status = state.window_status(false, &settings, None, Path::new("s"), Path::new("a"));
+        let status =
+            state.window_status(false, &settings, None, None, Path::new("s"), Path::new("a"));
         let expected = control::Status {
             service: Service::Running,
             trouble: None,
@@ -1005,6 +1009,7 @@ mod tests {
             pending: vec!["aa".to_owned()],
             error: Some("boom".to_owned()),
             files: None,
+            sound: None,
             service_log: "s".into(),
             app_log: "a".into(),
         };

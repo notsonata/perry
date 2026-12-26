@@ -180,8 +180,19 @@ To check on the machines, in this order:
 
 Known: with swapped mouse buttons on Windows the press reaches the card as a right click (`input-emulation` injects the physical left button); two Windows machines cannot exchange files; paths over 259 characters within a drag are left out.
 
-- **Files**: src/files/, perry-tray/src/drag/, peer-link/, file-transfer/, input-capture/src/hand.rs
-- **Status**: Active (dragging files works in both directions; the rarer cases above are open; next are sound and camera)
+Sound: [ADR 0010](decisions/0010-sound.md). Built on 2026-12-26: the PC's sound on the Mac, off by default, with a switch for each device under General → Sound on both machines. To check on the machines:
+- **Switch on, on both:** the PC's log has no "cannot"; the Mac asks for nothing. Music and a video on the PC are heard on the Mac, evenly, for several minutes, and the picture fits the sound.
+- **Mute the PC:** it is still heard on the Mac.
+- **While using the Mac's trackpad on the PC, and while files are copied:** no gaps, and the pointer is as smooth as without sound.
+- **Another output on the Mac** (headphones in and out): the sound moves along.
+- **Off** at either end, Perry quit at either end, the PC locked, the Mac's lid closed and opened: the sound ends or goes on as expected, without noise.
+- The Mac still goes to sleep by itself when nothing plays.
+- The log of the Mac's app says once a minute how far behind it plays, and how many packets were late or lost.
+
+Next: the Mac's sound on the PC, then the microphones, then the camera.
+
+- **Files**: src/{helpers.rs,files/}, sound-stream/, perry-tray/src/{media,helper,drag}/, peer-link/, file-transfer/, input-capture/src/hand.rs
+- **Status**: Active (dragging files works in both directions; the rarer cases above are open; the PC's sound on the Mac is built and to be tested)
 
 ### [P1] Take over upstream's release of 2026-12-24
 

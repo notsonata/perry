@@ -419,6 +419,7 @@ fn build_ui(app: &Application, service_spawned: bool) {
                     | FrontendEvent::IncomingSynced { .. }
                     | FrontendEvent::LastSync(_)
                     | FrontendEvent::FilesPeers(_)
+                    | FrontendEvent::MediaPeers(_)
                     | FrontendEvent::DragAtEdge { .. }
                     | FrontendEvent::DragArrived { .. }
                     | FrontendEvent::DragCancelled { .. } => {}

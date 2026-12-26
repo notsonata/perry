@@ -439,7 +439,14 @@ mod tests {
 
         let window = |state: &State, settled| {
             let settings = Default::default();
-            state.window_status(settled, &settings, None, Path::new("s"), Path::new("a"))
+            state.window_status(
+                settled,
+                &settings,
+                None,
+                None,
+                Path::new("s"),
+                Path::new("a"),
+            )
         };
         let mut state = running();
         report(&mut state, Status::Disabled, Status::Enabled);

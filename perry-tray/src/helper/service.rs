@@ -4,7 +4,6 @@ use std::io;
 
 use lan_mouse_ipc::{FrontendEvent, FrontendRequest};
 
-use super::Events;
 use crate::ipc;
 
 pub enum Event {
@@ -25,20 +24,23 @@ pub enum Event {
 /// Never waits. Returns whether the service takes requests.
 pub type Requests = Box<dyn Fn(FrontendRequest) -> bool + Send>;
 
-/// connect, and connect again whenever the connection is lost
-pub fn connect(events: Events) -> io::Result<ipc::Reconnect> {
+/// Connect, and connect again whenever the connection is lost. `report` is called from other
+/// threads, and returns `false` once nobody listens any more.
+pub fn connect(
+    report: impl Fn(Event) -> bool + Clone + Send + 'static,
+) -> io::Result<ipc::Reconnect> {
     ipc::spawn(move |message| {
         let event = match message {
             ipc::Message::Connected {
                 session,
                 mut writer,
             } => {
-                let failed = events.clone();
+                let failed = report.clone();
                 let writer = ipc::Writer::spawn(
                     move |request| writer.request(request),
                     move |e| {
                         log::warn!("cannot reach the service: {e}");
-                        failed.service(Event::Lost { session });
+                        failed(Event::Lost { session });
                     },
                 );
                 match writer {
@@ -58,6 +60,6 @@ pub fn connect(events: Events) -> io::Result<ipc::Reconnect> {
             }
             ipc::Message::Unreachable => return true,
         };
-        events.service(event)
+        report(event)
     })
 }

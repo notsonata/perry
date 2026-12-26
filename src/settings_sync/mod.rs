@@ -29,7 +29,7 @@
 //! is anything of a run that another one came after.
 //!
 //! The same connections carry the names of the devices, see [`crate::device_names`], and who
-//! has a file helper, see [`crate::files`].
+//! has a helper for files or sound, see [`crate::helpers`].
 //!
 //! An allowed device can control this computer anyway, so nobody is asked. The sender must
 //! be allowed at the moment the request arrives, and can change nothing but
@@ -42,6 +42,7 @@ use crate::{
     crypto::{self, AuthorizedKeys},
     device_names::{DeviceNames, Outcome},
     files::Files,
+    helpers::{Helpers, Kind},
 };
 use lan_mouse_ipc::{ClientConfig, ClientHandle, ClientState, IncomingSettings, SyncResult};
 use local_channel::mpsc::{Receiver, Sender, channel};
@@ -170,6 +171,7 @@ struct Inner {
     names: DeviceNames,
     /// announced over the same connections
     files: Files,
+    media: Helpers,
     events: Sender<SyncEvent>,
     conns: RefCell<Vec<Rc<Connection>>>,
     /// see [`Id`]
@@ -198,6 +200,7 @@ impl SettingsSync {
         let (events, events_rx) = channel();
         let inner = Inner {
             files: Files::new(authorized_keys.clone()),
+            media: Helpers::new(Kind::Media, authorized_keys.clone()),
             authorized_keys,
             names: Default::default(),
             events,
@@ -247,6 +250,16 @@ impl SettingsSync {
 
     pub(crate) fn files(&self) -> &Files {
         &self.0.files
+    }
+
+    /// the helpers for sound
+    pub(crate) fn media(&self) -> &Helpers {
+        &self.0.media
+    }
+
+    /// of every kind
+    pub(crate) fn helpers(&self) -> [&Helpers; 2] {
+        [&self.0.files, &self.0.media]
     }
 
     /// The fingerprint of the device this client has turned out to be, and whether this side
@@ -468,7 +481,7 @@ impl SettingsConnection {
     pub(crate) fn received(&self, datagram: &[u8]) -> bool {
         self.connection.heard.set(Instant::now());
         match Message::decode(datagram) {
-            None => return self.received_name(datagram) || self.received_files(datagram),
+            None => return self.received_name(datagram) || self.received_helper(datagram),
             Some(Message::Announcement) => {
                 self.connection.supported.set(true);
                 let Connection {
@@ -476,8 +489,10 @@ impl SettingsConnection {
                 } = &*self.connection;
                 if self.is_allowed() {
                     send(conn.clone(), self.sync.0.names.announcement(fingerprint));
-                    if let Some(announcement) = self.sync.0.files.announcement() {
-                        send(conn.clone(), announcement);
+                    for helpers in self.sync.helpers() {
+                        if let Some(announcement) = helpers.announcement() {
+                            send(conn.clone(), announcement);
+                        }
                     }
                 }
             }
@@ -516,13 +531,14 @@ impl SettingsConnection {
         true
     }
 
-    /// Returns whether `datagram` was a message about the peer's file helper.
-    fn received_files(&self, datagram: &[u8]) -> bool {
+    /// Returns whether `datagram` was a message about a helper of the peer.
+    fn received_helper(&self, datagram: &[u8]) -> bool {
         let Connection {
             addr, fingerprint, ..
         } = &*self.connection;
-        let files = &self.sync.0.files;
-        files.received(datagram, self.id(), fingerprint, addr.ip(), Instant::now())
+        let now = Instant::now();
+        (self.sync.helpers().iter())
+            .any(|h| h.received(datagram, self.id(), fingerprint, addr.ip(), now))
     }
 
     fn id(&self) -> usize {

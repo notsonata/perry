@@ -5,6 +5,7 @@ use futures::{
 #[cfg(unix)]
 use std::path::PathBuf;
 use std::{
+    collections::VecDeque,
     io::ErrorKind,
     pin::Pin,
     task::{Context, Poll},
@@ -41,14 +42,49 @@ pub struct AsyncFrontendListener {
     #[cfg(windows)]
     tx_streams: Vec<(FrontendId, WriteHalf<TcpStream>)>,
     next_id: FrontendId,
-    /// the frontend whose file helper is ready
-    files: Option<FrontendId>,
-    /// it does not get any events any more, which is still to be reported
-    files_cut_off: bool,
+    helpers: Helpers,
 }
 
 /// numbers the connections
 type FrontendId = u64;
+
+/// which frontends are the helpers of the app that are ready
+#[derive(Default)]
+struct Helpers {
+    files: Option<FrontendId>,
+    media: Option<FrontendId>,
+    /// that some are gone, which is still to be reported
+    gone: VecDeque<FrontendRequest>,
+}
+
+impl Helpers {
+    /// Returns whether the request of this frontend counts. That a helper is gone does not if
+    /// another one has replaced it, or if it was none.
+    fn requested(&mut self, id: FrontendId, request: &FrontendRequest) -> bool {
+        let (helper, port) = match request {
+            FrontendRequest::FilesReady(port) => (&mut self.files, port),
+            FrontendRequest::MediaReady(port) => (&mut self.media, port),
+            _ => return true,
+        };
+        match port {
+            Some(_) => *helper = Some(id),
+            None => return helper.take_if(|helper| *helper == id).is_some(),
+        }
+        true
+    }
+
+    /// this frontend is gone, or does not get any events any more
+    fn lost(&mut self, id: FrontendId) {
+        for gone in [
+            FrontendRequest::FilesReady(None),
+            FrontendRequest::MediaReady(None),
+        ] {
+            if self.requested(id, &gone) {
+                self.gone.push_back(gone);
+            }
+        }
+    }
+}
 
 /// the lines a frontend sends, then `None` once
 fn lines(
@@ -114,8 +150,7 @@ impl AsyncFrontendListener {
             line_streams: SelectAll::new(),
             tx_streams: vec![],
             next_id: 0,
-            files: None,
-            files_cut_off: false,
+            helpers: Helpers::default(),
         };
 
         Ok(adapter)
@@ -139,7 +174,7 @@ impl AsyncFrontendListener {
                 keep.push(false);
                 // It would not notice otherwise, as the other half keeps the connection.
                 let _ = tokio::time::timeout(FRONTEND_SEND_TIMEOUT, tx.shutdown()).await;
-                self.files_cut_off |= self.files == Some(*id);
+                self.helpers.lost(*id);
                 continue;
             }
             keep.push(true);
@@ -162,26 +197,26 @@ impl Drop for AsyncFrontendListener {
 impl Stream for AsyncFrontendListener {
     type Item = Result<FrontendRequest, IpcError>;
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        if std::mem::take(&mut self.files_cut_off) && self.files.take().is_some() {
-            return Poll::Ready(Some(Ok(FrontendRequest::FilesReady(None))));
-        }
         // Has to be polled until it is pending (or empty), otherwise we are not
         // woken up for further requests.
-        while let Poll::Ready(Some((id, line))) = self.line_streams.poll_next_unpin(cx) {
-            let request = match line {
-                Some(line) => serde_json::from_str(line.as_str()),
-                None => {
-                    // drops the connection, which tells the frontend that we read everything
-                    self.tx_streams.retain(|(tx_id, _)| *tx_id != id);
-                    Ok(FrontendRequest::FilesReady(None))
-                }
+        loop {
+            if let Some(gone) = self.helpers.gone.pop_front() {
+                return Poll::Ready(Some(Ok(gone)));
+            }
+            let Poll::Ready(Some((id, line))) = self.line_streams.poll_next_unpin(cx) else {
+                break;
             };
-            match request {
-                Ok(FrontendRequest::FilesReady(Some(_))) => self.files = Some(id),
-                // that of a helper that another one has replaced, or of any other frontend
-                Ok(FrontendRequest::FilesReady(None)) if self.files != Some(id) => continue,
-                Ok(FrontendRequest::FilesReady(None)) => self.files = None,
-                _ => {}
+            let Some(line) = line else {
+                // drops the connection, which tells the frontend that we read everything
+                self.tx_streams.retain(|(tx_id, _)| *tx_id != id);
+                self.helpers.lost(id);
+                continue;
+            };
+            let request = serde_json::from_str(line.as_str());
+            if let Ok(request) = &request {
+                if !self.helpers.requested(id, request) {
+                    continue;
+                }
             }
             return Poll::Ready(Some(request.map_err(|e| e.into())));
         }
@@ -217,8 +252,7 @@ mod tests {
             line_streams: SelectAll::new(),
             tx_streams: vec![],
             next_id: 0,
-            files: None,
-            files_cut_off: false,
+            helpers: Helpers::default(),
         }
     }
 
@@ -279,6 +313,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn each_helper_counts_for_itself() {
+        let mut listener = listener("kinds");
+        let media = FrontendRequest::MediaReady(Some(8));
+        let mut files = connect(&mut listener).await;
+        send(&mut files, &READY).await;
+        assert_eq!(next(&mut listener).await, READY);
+        let mut helper = connect(&mut listener).await;
+        send(&mut helper, &media).await;
+        assert_eq!(next(&mut listener).await, media);
+        drop(files);
+        assert_eq!(next(&mut listener).await, GONE);
+        drop(helper);
+        let gone = FrontendRequest::MediaReady(None);
+        assert_eq!(next(&mut listener).await, gone);
+    }
+
+    #[tokio::test]
     async fn a_frontend_that_is_cut_off_notices_it() {
         use tokio::io::AsyncReadExt;
         let mut listener = listener("cut-off");
@@ -311,8 +362,7 @@ mod windows_tests {
             line_streams: SelectAll::new(),
             tx_streams: vec![],
             next_id: 0,
-            files: None,
-            files_cut_off: false,
+            helpers: Helpers::default(),
         };
         (listener, addr)
     }

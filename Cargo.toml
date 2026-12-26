@@ -14,6 +14,7 @@ members = [
     "peer-link",
     "perry-input-helper",
     "perry-tray",
+    "sound-stream",
     "xtask",
 ]
 

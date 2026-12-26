@@ -1,6 +1,6 @@
 # ADR 0007: Sound, camera and files
 
-- **Status:** Accepted (2026-12-16). Nothing built yet.
+- **Status:** Accepted (2026-12-16). Files: [ADR 0008](0008-dragging-files.md). Sound: [ADR 0010](0010-sound.md), PC → Mac first.
 - **Context:** The user asked for "the other peripherals as well like the plan. microphone, camera, speakers, and dragging and dropping files between machines". The plan had sound as an optional last phase and files as a non-goal.
 - **Sources:** three research reports, a test of the virtual microphone on the PC, and an advisor consult (Claude Fable 5.2), all 2026-12-16.
 

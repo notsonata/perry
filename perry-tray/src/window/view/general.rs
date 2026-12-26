@@ -3,7 +3,7 @@
 use eframe::egui::{Label, RichText, Ui};
 use lan_mouse_ipc::{ClipboardStatus, FrontendRequest};
 use perry_tray::{
-    control::{Files, Status, ToApp, UacHelper},
+    control::{Files, Sound, SoundLink, Status, ToApp, UacHelper},
     permissions::Permissions,
 };
 
@@ -24,6 +24,9 @@ impl View {
         };
         if let Some(files) = &status.files {
             self.files(ui, files);
+        }
+        if let Some(sound) = &status.sound {
+            self.sound(ui, sound);
         }
         self.start(ui, &status);
         if let Some(helper) = status.uac_helper {
@@ -106,6 +109,65 @@ impl View {
             if let Some(problem) = files.problem.as_ref().filter(|_| files.enabled) {
                 theme::line(ui);
                 Row::new("No files can be dragged right now")
+                    .note(problem)
+                    .show(ui, |_| {});
+            }
+        });
+    }
+
+    /// two switches for each allowed device, as far as this system can do both
+    fn sound(&mut self, ui: &mut Ui, sound: &Sound) {
+        let devices = self.model.ready().and_then(|remote| remote.allowed());
+        let devices = devices.unwrap_or_default();
+        if devices.is_empty() {
+            return;
+        }
+        let this = match self.model.os {
+            Os::Mac => "this Mac",
+            Os::Windows => "this PC",
+        };
+        theme::caption(ui, "Sound");
+        theme::group(ui, |ui| {
+            let mut first = true;
+            for (name, device) in &devices {
+                let link = sound.links.iter().find(|link| link.device == *device);
+                if sound.leaves {
+                    let on = sound.switches.on.contains(device);
+                    let title = format!("Play {this}’s sound on {name}");
+                    let about = format!(
+                        "What you hear on {this} is played there as well, if this is on there, too. To \
+                         hear it only there, mute {this}."
+                    );
+                    let state = |link: &SoundLink| (link.plays, link.heard_there);
+                    let note = sound_note(&about, on, name, link.map(state));
+                    if sound_row(ui, &mut first, (&title, &note), on) {
+                        let device = device.clone();
+                        self.out
+                            .push(Effect::App(ToApp::PlaySoundOn { device, on: !on }));
+                    }
+                }
+                if sound.arrives {
+                    let on = sound.switches.from.contains(device);
+                    let title = format!("Play the sound of {name} here");
+                    let about = format!(
+                        "What you hear there is played on {this} as well, if this is on there, too."
+                    );
+                    let state = |link: &SoundLink| (link.sends, link.heard_here);
+                    let note = sound_note(&about, on, name, link.map(state));
+                    if sound_row(ui, &mut first, (&title, &note), on) {
+                        let device = device.clone();
+                        self.out
+                            .push(Effect::App(ToApp::PlaySoundFrom { device, on: !on }));
+                    }
+                }
+            }
+            if let Some(problem) = sound
+                .problem
+                .as_ref()
+                .filter(|_| !sound.switches.is_empty())
+            {
+                theme::line(ui);
+                Row::new("Something is wrong with the sound")
                     .note(problem)
                     .show(ui, |_| {});
             }
@@ -235,4 +297,26 @@ impl View {
             );
         });
     }
+}
+
+/// `link`: whether it is switched on at the other end as well, and whether something is to be
+/// heard; `None` if it is not connected
+fn sound_note(about: &str, on: bool, name: &str, link: Option<(bool, bool)>) -> String {
+    let state = match link {
+        _ if !on => return about.to_owned(),
+        None => format!("{name} is not connected, or this is off there."),
+        Some((false, _)) => format!("Turn it on on {name} as well, in Perry under General."),
+        Some((true, false)) => "Ready. Nothing is playing at the moment.".to_owned(),
+        Some((true, true)) => "Playing.".to_owned(),
+    };
+    format!("{about}\n{state}")
+}
+
+/// returns whether it was clicked
+fn sound_row(ui: &mut Ui, first: &mut bool, (title, note): (&str, &str), on: bool) -> bool {
+    if !std::mem::take(first) {
+        theme::line(ui);
+    }
+    let row = Row::new(title).note(note).width(TOGGLE.x);
+    row.show(ui, |ui| theme::toggle(ui, on, title).clicked())
 }

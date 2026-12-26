@@ -1,0 +1,10 @@
+[package]
+name = "sound-stream"
+description = "sound in small packets, played evenly although they arrive unevenly"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/notsonata/perry"
+publish = false
+
+[dependencies]

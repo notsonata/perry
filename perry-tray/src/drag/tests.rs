@@ -13,7 +13,7 @@ use std::{
 };
 
 use file_transfer::RateLimit;
-use lan_mouse_ipc::{FilesPeer, FrontendEvent, FrontendRequest};
+use lan_mouse_ipc::{FrontendEvent, FrontendRequest, HelperPeer};
 use peer_link::Identity;
 use perry_tray::control::{FromFiles, ToFiles, Transfer, TransferState};
 use tempfile::TempDir;
@@ -32,11 +32,11 @@ use super::{
     early::Folder,
     engine::{Engine, Options},
     flow::Drag,
-    service,
     system::{
         self, Command, Contents, Item, List, Locate, Open, Place, Save, Shown, System, Unsaved,
     },
 };
+use crate::helper::service;
 
 const DRAG: Drag = u64::MAX - 7;
 
@@ -165,8 +165,8 @@ impl Device {
         self.service(FrontendEvent::AuthorizedUpdated(allowed.collect()));
     }
 
-    fn peer(&self, port: u16) -> FilesPeer {
-        FilesPeer {
+    fn peer(&self, port: u16) -> HelperPeer {
+        HelperPeer {
             fingerprint: self.fingerprint.clone(),
             addr: [127, 0, 0, 1].into(),
             port,

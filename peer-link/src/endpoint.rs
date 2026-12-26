@@ -2,6 +2,7 @@ use crate::{
     Fingerprint, Identity, Traffic, code,
     registry::{Choice, Link, Registry},
     socket::{Marker, bind},
+    steady::Steady,
     tls::{self, Allowed},
 };
 use quinn::{
@@ -40,6 +41,8 @@ const RECEIVE_WINDOW: u32 = 32 * 1024 * 1024;
 /// Limits what is still sent after the program slows down.
 const SEND_WINDOW: u64 = 4 * 1024 * 1024;
 const STREAMS: u32 = 64;
+/// how much sound may wait to be sent, in bytes: a quarter of a second, uncompressed
+const VOICE_BUFFER: usize = 48 * 1024;
 
 /// connections that are being set up at the same time
 const PENDING: usize = 32;
@@ -188,7 +191,7 @@ impl Endpoint {
         } = config;
         let allowed = Arc::new(Allowed::default());
         allowed.set(devices);
-        let transport = Arc::new(transport());
+        let transport = Arc::new(transport(traffic));
 
         let tls = tls::server(&identity, allowed.clone())?;
         let tls = QuicServerConfig::try_from(tls)
@@ -298,7 +301,7 @@ impl Drop for Endpoint {
     }
 }
 
-fn transport() -> TransportConfig {
+fn transport(traffic: Traffic) -> TransportConfig {
     let mut config = TransportConfig::default();
     config
         .max_idle_timeout(Some(IdleTimeout::try_from(IDLE).expect("is a few seconds")))
@@ -309,6 +312,12 @@ fn transport() -> TransportConfig {
         .send_window(SEND_WINDOW)
         .max_concurrent_bidi_streams(STREAMS.into())
         .max_concurrent_uni_streams(STREAMS.into());
+    if traffic == Traffic::Voice {
+        // what is late is of no use: the oldest go first
+        config
+            .datagram_send_buffer_size(VOICE_BUFFER)
+            .congestion_controller_factory(Arc::new(Steady));
+    }
     config
 }
 

@@ -12,6 +12,7 @@ mod dns;
 mod emulation;
 pub mod emulation_test;
 mod files;
+mod helpers;
 mod listen;
 #[cfg(windows)]
 pub mod logging;

@@ -9,7 +9,7 @@ use lan_mouse_ipc::{
 };
 use perry_tray::{
     control::{
-        Files, LaunchAtLogin, Service, Status, ToWindow, Transfer, TransferState, UacHelper,
+        Files, LaunchAtLogin, Service, Sound, Status, ToWindow, Transfer, TransferState, UacHelper,
     },
     permissions::Permissions,
 };
@@ -74,6 +74,11 @@ pub fn with_status(os: Os, change: impl FnOnce(&mut Status)) -> ToWindow {
         pending: vec![],
         error: None,
         files: mac.then(Files::default),
+        sound: Some(Sound {
+            leaves: !mac,
+            arrives: mac,
+            ..Default::default()
+        }),
         service_log: format!("{logs}lan-mouse.log").into(),
         app_log: format!("{logs}perry.log").into(),
     };

@@ -2,7 +2,7 @@
 //! 0008). A process of its own, started by the app while that is switched on.
 //!
 //! - [`flow`] decides what happens to a drag, on both sides.
-//! - [`engine`] carries it out: it connects the flow with the service ([`service`]), the
+//! - [`engine`] carries it out: it connects the flow with the service, the
 //!   other devices ([`link`]), the system ([`system`]) and the app (stdin and stdout).
 //! - [`catch`] decides how a drag is taken over, for the system's part, and [`contents`] reads
 //!   files for a system that asks for them.
@@ -26,7 +26,6 @@ mod link;
 mod macos;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod received;
-mod service;
 mod system;
 mod transfers;
 #[cfg(windows)]
@@ -35,19 +34,10 @@ mod windows;
 #[cfg(test)]
 mod tests;
 
-use std::{
-    io::{self, Write},
-    process,
-    sync::{Arc, mpsc},
-    thread,
-    time::Duration,
-};
+use std::{io, process, sync::Arc, thread, time::Duration};
 
 use file_transfer::RateLimit;
-use perry_tray::{
-    control::{FromFiles, ToFiles},
-    paths,
-};
+use perry_tray::{control::ToFiles, paths};
 use tokio::sync::mpsc::UnboundedSender;
 
 #[cfg(target_os = "macos")]
@@ -55,7 +45,10 @@ use self::macos::Mac as ThisSystem;
 #[cfg(windows)]
 use self::windows::Windows as ThisSystem;
 
-use crate::child;
+use crate::{
+    child,
+    helper::{self, service},
+};
 use engine::{Engine, Options};
 
 /// After the app has closed the input, how long the helper may take to end in order. The app
@@ -123,7 +116,7 @@ pub fn run() {
 fn start() -> io::Result<()> {
     let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
     let events = Events(sender);
-    let app = write_app()?;
+    let app = helper::tell_app()?;
     thread::Builder::new().name("stdin".into()).spawn({
         let events = events.clone();
         move || read_app(&events)
@@ -134,14 +127,14 @@ fn start() -> io::Result<()> {
         .build()?;
     let dropped_files = paths::dropped_files(cfg!(windows), |key| std::env::var(key).ok());
     let options = Options {
-        certificate: Box::new(engine::certificate),
-        listen: link::any_address(),
+        certificate: Box::new(helper::certificate),
+        listen: helper::any_address(),
         // the firewall of Windows asks before it lets others connect
         announce: !cfg!(windows),
         // the socket is marked as background traffic, which makes way for input
         limit: RateLimit::default(),
         dropped_files: dropped_files.clone(),
-        connect: Box::new(service::connect),
+        connect: Box::new(|events| service::connect(move |event| events.service(event))),
     };
     let system = Arc::new(ThisSystem::new(events.clone(), dropped_files));
     let engine = Engine::new(options, system, app, events);
@@ -150,29 +143,6 @@ fn start() -> io::Result<()> {
         leave();
     })?;
     Ok(())
-}
-
-/// what the app is told, on a thread of its own, so that nothing waits for the app
-fn write_app() -> io::Result<Box<dyn Fn(FromFiles) + Send>> {
-    let (messages, queue) = mpsc::channel::<FromFiles>();
-    thread::Builder::new()
-        .name("stdout".into())
-        .spawn(move || {
-            for message in queue {
-                let written = serde_json::to_string(&message).map_err(io::Error::from);
-                let mut stdout = io::stdout();
-                let written = written
-                    .and_then(|line| writeln!(stdout, "{line}"))
-                    .and_then(|()| stdout.flush());
-                // if the app is gone, stdin ends as well
-                if let Err(e) = written {
-                    log::warn!("cannot reach the app: {e}");
-                }
-            }
-        })?;
-    Ok(Box::new(move |message| {
-        let _ = messages.send(message);
-    }))
 }
 
 /// until the app closes its end, which ends the helper

@@ -9,13 +9,14 @@ use crate::{
     dns::{DnsEvent, DnsResolver},
     emulation::{Emulation, EmulationEvent, FileHelper},
     files::target::CANCEL,
+    helpers::Helpers,
     listen::{LanMouseListener, ListenerCreationError},
     settings_sync::{Received, SettingsSync, SyncEvent, is_same_device},
 };
 use ::device_names::{self, Names};
 use futures::StreamExt;
 use lan_mouse_ipc::{
-    AsyncFrontendListener, ClientConfig, ClientHandle, FilesPeer, FrontendEvent, FrontendRequest,
+    AsyncFrontendListener, ClientConfig, ClientHandle, FrontendEvent, FrontendRequest, HelperPeer,
     IncomingSettings, IpcError, IpcListenerCreationError, LastSync, Position, Status, SyncResult,
 };
 use local_channel::mpsc::{Receiver, channel};
@@ -294,6 +295,7 @@ impl Service {
         let ctrl_c = signal::ctrl_c();
         tokio::pin!(ctrl_c);
         let files = self.settings_sync.files().clone();
+        let media = self.settings_sync.media().clone();
         #[cfg(windows)]
         let close_requested = crate::close_request::listen()?;
         // other systems send signals
@@ -311,6 +313,7 @@ impl Service {
                 }
                 Some(event) = self.sync_events.recv() => self.handle_sync_event(event),
                 _ = files.changed() => self.notify_files_peers(),
+                _ = media.changed() => self.notify_media_peers(),
                 _ = self.clipboard.status_changed() => self.notify_clipboard(),
                 Some(()) = until(self.remember_at) => self.remember(),
                 reload = self.config.changed() => match reload {
@@ -453,6 +456,13 @@ impl Service {
                 self.settings_sync.files().set_helper(port);
                 self.emulation
                     .file_helper(FileHelper::Ready(port.is_some()));
+            }
+            FrontendRequest::MediaReady(port) => {
+                log::info!(
+                    "the helper for sound is {}",
+                    if port.is_some() { "ready" } else { "gone" }
+                );
+                self.settings_sync.media().set_helper(port);
             }
             FrontendRequest::TakeDrag { drag } => self.capture.take_drag(drag),
             FrontendRequest::LeaveDrag { drag } => self.capture.leave_drag(drag),
@@ -690,7 +700,7 @@ impl Service {
             .write()
             .unwrap()
             .clone_from(&authorized_keys);
-        self.settings_sync.files().check();
+        self.settings_sync.helpers().iter().for_each(|h| h.check());
         let names = self.settings_sync.names();
         names.set_own(self.config.name());
         names.set_given(self.config.device_names());
@@ -883,6 +893,7 @@ impl Service {
         self.notify_frontend(FrontendEvent::PortChanged(self.port, None));
         self.notify_last_sync();
         self.notify_files_peers();
+        self.notify_media_peers();
         if let Some(problem) = self.config.problem() {
             self.notify_frontend(FrontendEvent::Error(problem.to_owned()));
         }
@@ -951,16 +962,24 @@ impl Service {
     }
 
     fn notify_files_peers(&mut self) {
+        let peers = self.helper_peers(self.settings_sync.files());
+        self.notify_frontend(FrontendEvent::FilesPeers(peers));
+    }
+
+    fn notify_media_peers(&mut self) {
+        let peers = self.helper_peers(self.settings_sync.media());
+        self.notify_frontend(FrontendEvent::MediaPeers(peers));
+    }
+
+    fn helper_peers(&self, helpers: &Helpers) -> Vec<HelperPeer> {
         let names = self.names();
-        let peers = self.settings_sync.files().reported();
-        let peers = peers.into_iter().map(|peer| FilesPeer {
+        let peers = helpers.reported().into_iter().map(|peer| HelperPeer {
             name: names.of(&peer.fingerprint),
             fingerprint: peer.fingerprint,
             addr: peer.addr,
             port: peer.port,
         });
-        let peers = peers.collect();
-        self.notify_frontend(FrontendEvent::FilesPeers(peers));
+        peers.collect()
     }
 
     fn notify_names(&mut self) {
@@ -971,6 +990,9 @@ impl Service {
         self.notify_frontend(event);
         if !self.settings_sync.files().reported().is_empty() {
             self.notify_files_peers();
+        }
+        if !self.settings_sync.media().reported().is_empty() {
+            self.notify_media_peers();
         }
     }
 
@@ -996,14 +1018,14 @@ impl Service {
 
     fn add_authorized_key(&mut self, desc: String, fp: String) {
         self.authorized_keys.write().expect("lock").insert(fp, desc);
-        self.settings_sync.files().check();
+        self.settings_sync.helpers().iter().for_each(|h| h.check());
         let keys = self.authorized_keys.read().expect("lock").clone();
         self.notify_frontend(FrontendEvent::AuthorizedUpdated(keys));
     }
 
     fn remove_authorized_key(&mut self, fp: String) {
         self.authorized_keys.write().expect("lock").remove(&fp);
-        self.settings_sync.files().check();
+        self.settings_sync.helpers().iter().for_each(|h| h.check());
         // should it ask again, it is a stranger
         self.settings_sync.names().forget(&fp);
         self.notify_names();

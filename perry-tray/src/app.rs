@@ -3,6 +3,7 @@
 //! Nothing here may block on the daemon, or Quit would stop responding.
 
 use std::{
+    collections::BTreeSet,
     io,
     path::{Path, PathBuf},
     thread,
@@ -13,7 +14,7 @@ use lan_mouse_ipc::{FrontendEvent, FrontendRequest};
 #[cfg(windows)]
 use perry_tray::uac_helper;
 use perry_tray::{
-    control::{FILES_AVAILABLE, Page, ToApp},
+    control::{FILES_AVAILABLE, Page, SOUND_ARRIVES, SOUND_LEAVES, SoundSwitches, ToApp},
     icon::{IconState, Settle, icon_state},
     menu::{Action, menu_model},
     paths,
@@ -39,6 +40,7 @@ use crate::{
     autostart, child, files,
     files_host::{self, FilesHost},
     instance, ipc, logging,
+    media_host::{self, MediaHost},
     platform::{self, Decision},
     supervisor::{self, Supervisor},
     tray::Tray,
@@ -64,6 +66,7 @@ enum UserEvent {
     Window(u64, window_host::Event),
     /// from the helper for files with this number
     Files(u64, files_host::Event),
+    Media(u64, media_host::Event),
     /// ask the daemon about its connections
     Poll,
     /// the answer to a dialog opened during `session`
@@ -150,8 +153,9 @@ pub fn run() {
     }
 
     let settings_file = paths::settings_file(cfg!(windows), env);
-    let (window_proxy, files_proxy) = (proxy.clone(), proxy.clone());
+    let (window_proxy, files_proxy, media_proxy) = (proxy.clone(), proxy.clone(), proxy.clone());
     let app_log = log_dir.join(logging::TRAY_LOG);
+    let media_log = app_log.clone();
     let mut app = App {
         settings: load_settings(settings_file.as_deref()),
         settings_file,
@@ -162,6 +166,12 @@ pub fn run() {
             move || child::command(files_host::FILES_ARG, &app_log),
             move |id, event| {
                 let _ = files_proxy.send_event(UserEvent::Files(id, event));
+            },
+        ),
+        media: MediaHost::new(
+            move || child::command(media_host::MEDIA_ARG, &media_log),
+            move |id, event| {
+                let _ = media_proxy.send_event(UserEvent::Media(id, event));
             },
         ),
         proxy,
@@ -211,6 +221,14 @@ pub fn run() {
 }
 
 /// a missing or broken file means the defaults
+/// put the device into the set, or take it out
+fn switch(devices: &mut BTreeSet<String>, device: String, on: bool) {
+    match on {
+        true => devices.insert(device),
+        false => devices.remove(&device),
+    };
+}
+
 fn load_settings(file: Option<&Path>) -> Settings {
     let Some(file) = file else {
         return Settings::default();
@@ -236,6 +254,7 @@ struct App {
     settings_file: Option<PathBuf>,
     window: WindowHost,
     files: FilesHost,
+    media: MediaHost,
     log_dir: PathBuf,
     state: State,
     tray: Option<Tray>,
@@ -278,7 +297,7 @@ impl App {
                 let options = supervisor::Options {
                     binary: paths::daemon_binary(&exe, |key| std::env::var(key).ok()),
                     log_file: Some(self.log_dir.join(logging::DAEMON_LOG)),
-                    settings: self.settings,
+                    settings: self.settings.clone(),
                     record: daemon_record(),
                     is_running: lan_mouse_ipc::is_service_running,
                     server_pid: process::server_pid,
@@ -295,6 +314,7 @@ impl App {
         }
         self.files
             .set_enabled(FILES_AVAILABLE && self.settings.drag_files);
+        self.media.set_switches(self.settings.sound.available());
         #[cfg(target_os = "macos")]
         self.watch_permissions();
         self.watch_login_item();
@@ -379,11 +399,12 @@ impl App {
         }
     }
 
-    /// end the window, the helper for files and the daemon we spawned, and remove the icon; safe to call twice
+    /// end the window, the helpers and the daemon we spawned, and remove the icon; safe to call twice
     fn shutdown(&mut self) {
-        // both end while the daemon is being stopped
+        // all end while the daemon is being stopped
         self.window.begin_close();
         self.files.begin_close();
+        self.media.begin_close();
         // drop the session first: queued requests are discarded, not sent
         // while the daemon is being stopped
         if self.writer.take().is_some() {
@@ -398,6 +419,7 @@ impl App {
         }
         self.window.finish();
         self.files.finish();
+        self.media.finish();
         self.tray = None;
     }
 
@@ -441,7 +463,8 @@ impl App {
         self.state.window_status(
             self.settled(),
             &self.settings,
-            FILES_AVAILABLE.then(|| self.files.status().clone()),
+            FILES_AVAILABLE.then(|| self.files.status()),
+            (SOUND_LEAVES || SOUND_ARRIVES).then(|| self.media.status()),
             &self.log_dir.join(logging::DAEMON_LOG),
             &self.log_dir.join(logging::TRAY_LOG),
         )
@@ -479,6 +502,18 @@ impl App {
     fn window_request(&mut self, message: ToApp) -> bool {
         match &message {
             ToApp::IgnoreDevice(fp) => log::info!("window: ignore {}", device_names::short(fp)),
+            ToApp::PlaySoundOn { device, on } => {
+                log::info!(
+                    "window: play sound on {}: {on}",
+                    device_names::short(device)
+                );
+            }
+            ToApp::PlaySoundFrom { device, on } => {
+                log::info!(
+                    "window: play sound from {}: {on}",
+                    device_names::short(device)
+                );
+            }
             other => {
                 log::info!("window: {other:?}");
                 self.state.clear_error();
@@ -491,6 +526,12 @@ impl App {
             ToApp::SetDetailedLogs(enabled) => self.set_detailed_logs(enabled),
             ToApp::SetDragFiles(enabled) => self.set_drag_files(enabled && FILES_AVAILABLE),
             ToApp::CancelTransfer(id) => self.files.cancel(id),
+            ToApp::PlaySoundOn { device, on } => {
+                self.set_sound(|sound| switch(&mut sound.on, device, on));
+            }
+            ToApp::PlaySoundFrom { device, on } => {
+                self.set_sound(|sound| switch(&mut sound.from, device, on));
+            }
             ToApp::SetLaunchAtLogin(enabled) => self.set_launch_at_login(enabled),
             ToApp::OpenLoginItems => autostart::open_approval_settings(),
             ToApp::InstallUacHelper => self.change_uac_helper(Command::Install),
@@ -570,8 +611,13 @@ impl App {
         self.files.set_enabled(enabled);
     }
 
+    fn set_sound(&mut self, change: impl FnOnce(&mut SoundSwitches)) {
+        self.change_settings(|settings| change(&mut settings.sound));
+        self.media.set_switches(self.settings.sound.available());
+    }
+
     fn change_settings(&mut self, change: impl FnOnce(&mut Settings)) {
-        let before = self.settings;
+        let before = self.settings.clone();
         change(&mut self.settings);
         let Some(file) = self
             .settings_file
@@ -618,6 +664,7 @@ impl App {
                         reconnect.soon();
                     }
                     self.files.connect();
+                    self.media.connect();
                 }
                 self.state.set_process(process);
             }
@@ -638,6 +685,7 @@ impl App {
             } => self.decide(session, fingerprint, decision),
             UserEvent::Error(error) => self.report_error(error),
             UserEvent::Files(id, event) => self.files.event(id, event),
+            UserEvent::Media(id, event) => self.media.event(id, event),
             UserEvent::MenuRetry => self.retrying_menu = false,
             UserEvent::Poll => {
                 if self.writer.is_some() {

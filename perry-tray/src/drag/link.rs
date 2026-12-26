@@ -3,23 +3,19 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
+    net::SocketAddr,
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use file_transfer::{IncomingOffer, Session};
-use lan_mouse_ipc::FilesPeer;
+use lan_mouse_ipc::HelperPeer;
 use peer_link::{Config, Connection, Endpoint, Error, Fingerprint, Identity, Traffic};
-use perry_tray::backoff::Backoff;
-use tokio::{task::JoinHandle, time::sleep};
+use tokio::time::sleep;
 
 use super::Events;
+use crate::helper::Connector;
 
-/// the pauses before a device is dialled again
-const PAUSE: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(30));
-/// a connection that lasted this long was no failed attempt
-const STABLE: Duration = Duration::from_secs(30);
 /// see [`Links::connected`]
 const NOTICE: Duration = Duration::from_secs(2);
 
@@ -34,17 +30,10 @@ pub enum Event {
 }
 
 pub struct Links {
-    endpoint: Arc<Endpoint>,
+    connector: Connector,
     events: Events,
     /// with the number of the connection
     sessions: HashMap<Fingerprint, (usize, Arc<Session>)>,
-    dialling: HashMap<Fingerprint, Dialling>,
-    accepting: JoinHandle<()>,
-}
-
-struct Dialling {
-    to: SocketAddr,
-    task: JoinHandle<()>,
 }
 
 impl Links {
@@ -55,78 +44,44 @@ impl Links {
         allowed: HashSet<Fingerprint>,
         events: Events,
     ) -> Result<Self, Error> {
-        let endpoint = Arc::new(Endpoint::new(Config {
+        let config = Config {
             listen,
             identity,
             allowed,
             traffic: Traffic::Background,
-        })?);
-        let accepting = tokio::spawn({
-            let (endpoint, events) = (endpoint.clone(), events.clone());
-            async move {
-                while let Some(connection) = endpoint.accept().await {
-                    events.link(Event::Connected(connection));
-                }
-            }
-        });
+        };
+        let connected = events.clone();
+        let connector = Connector::start(config, "files", move |connection| {
+            connected.link(Event::Connected(connection));
+        })?;
         Ok(Self {
-            endpoint,
+            connector,
             events,
             sessions: HashMap::new(),
-            dialling: HashMap::new(),
-            accepting,
         })
     }
 
     pub fn fingerprint(&self) -> Fingerprint {
-        self.endpoint.fingerprint()
+        self.connector.fingerprint()
     }
 
     /// where it listens
     pub fn port(&self) -> u16 {
-        self.endpoint.local_addr().map_or(0, |addr| addr.port())
+        self.connector.port()
     }
 
     /// Connections to others end at once.
     pub fn set_allowed(&mut self, allowed: HashSet<Fingerprint>) {
-        self.endpoint.set_allowed(allowed);
+        self.connector.set_allowed(allowed);
     }
 
     /// Connect to these devices and stay connected. Connections to others remain while they
     /// last: something may still be copied.
-    pub fn set_peers(&mut self, peers: &[FilesPeer]) {
-        let mut wanted: HashMap<_, _> = peers
-            .iter()
-            // the others connect by themselves
-            .filter(|peer| peer.port != 0)
-            .filter_map(|peer| {
-                let device: Fingerprint = peer.fingerprint.parse().ok()?;
-                Some((device, SocketAddr::new(peer.addr.to_canonical(), peer.port)))
-            })
-            .collect();
-        wanted.remove(&self.endpoint.fingerprint());
-        self.dialling.retain(|device, dialling| {
-            let same = wanted.get(device) == Some(&dialling.to);
-            if !same {
-                dialling.task.abort();
-                // Another port: the helper it was connected to is gone.
-                if wanted
-                    .get(device)
-                    .is_some_and(|to| to.port() != dialling.to.port())
-                {
-                    if let Some((_, session)) = self.sessions.remove(device) {
-                        session.connection().close();
-                    }
-                }
+    pub fn set_peers(&mut self, peers: &[HelperPeer]) {
+        for device in self.connector.set_peers(peers) {
+            if let Some((_, session)) = self.sessions.remove(&device) {
+                session.connection().close();
             }
-            same
-        });
-        for (device, to) in wanted {
-            self.dialling.entry(device).or_insert_with(|| {
-                let (endpoint, events) = (self.endpoint.clone(), self.events.clone());
-                let task = tokio::spawn(stay_connected(endpoint, events, device, to));
-                Dialling { to, task }
-            });
         }
     }
 
@@ -174,52 +129,14 @@ impl Links {
     }
 
     pub fn endpoint(&self) -> Arc<Endpoint> {
-        self.endpoint.clone()
+        self.connector.endpoint()
     }
 }
 
 impl Drop for Links {
     fn drop(&mut self) {
-        self.accepting.abort();
-        self.dialling.values().for_each(|d| d.task.abort());
         for (_, session) in self.sessions.values() {
             session.connection().close();
         }
-    }
-}
-
-/// Any port, over IPv6 and IPv4, or only the latter if there is no IPv6 here.
-pub fn any_address() -> SocketAddr {
-    let any = |ip: IpAddr| SocketAddr::new(ip, 0);
-    let both = any(Ipv6Addr::UNSPECIFIED.into());
-    match UdpSocket::bind(both) {
-        Ok(_) => both,
-        Err(_) => any(Ipv4Addr::UNSPECIFIED.into()),
-    }
-}
-
-async fn stay_connected(
-    endpoint: Arc<Endpoint>,
-    events: Events,
-    device: Fingerprint,
-    to: SocketAddr,
-) {
-    let mut backoff = Backoff::new(PAUSE.0, PAUSE.1);
-    // not again and again for a device that is asleep
-    let mut complained = false;
-    loop {
-        let started = Instant::now();
-        match endpoint.dial(to, device).await {
-            Ok(connection) => {
-                complained = false;
-                events.link(Event::Connected(connection.clone()));
-                connection.closed().await;
-            }
-            Err(e) if !std::mem::replace(&mut complained, true) => {
-                log::warn!("cannot exchange files with {}: {e}", device.short());
-            }
-            Err(e) => log::debug!("cannot exchange files with {}: {e}", device.short()),
-        }
-        sleep(backoff.delay_after_run(started.elapsed(), STABLE)).await;
     }
 }

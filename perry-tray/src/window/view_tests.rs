@@ -13,7 +13,8 @@ use lan_mouse_ipc::{
 };
 use perry_tray::{
     control::{
-        Files, LaunchAtLogin, Page, Service, ToApp, Transfer, TransferState, Trouble, UacHelper,
+        Files, LaunchAtLogin, Page, Service, Sound, SoundLink, ToApp, Transfer, TransferState,
+        Trouble, UacHelper,
     },
     permissions::Permissions,
     state::two_lines,
@@ -130,6 +131,11 @@ fn service(request: FrontendRequest) -> Effect {
 
 fn shows(window: &Window, label: &str) -> bool {
     window.query_all_by_label(label).next().is_some()
+}
+
+/// part of a label
+fn contains(window: &Window, text: &str) -> bool {
+    window.query_all_by_label_contains(text).next().is_some()
 }
 
 fn wants_to_close(window: &Window) -> bool {
@@ -1074,6 +1080,64 @@ fn dragging_files_is_switched_on_where_it_is_possible() {
     assert!(shows(&window, "It stopped unexpectedly."));
     click(&mut window, title);
     assert_eq!(sent(&mut window), [Effect::App(ToApp::SetDragFiles(false))]);
+}
+
+#[test]
+fn sound_is_switched_on_for_each_device() {
+    let with_sound = |os, sound: Sound| {
+        let mut model = ready(os);
+        model.app(with_status(os, |status| status.sound = Some(sound)));
+        model.page = Page::General;
+        open(model)
+    };
+    let heard = "Play the sound of Office PC here";
+    let sound = Sound {
+        arrives: true,
+        ..Default::default()
+    };
+    let mut window = with_sound(Os::Mac, sound.clone());
+    assert!(shows(&window, "Play the sound of Living room here"));
+    assert!(!shows(&window, "Play this Mac’s sound on Office PC"));
+    click(&mut window, heard);
+    let device = FP_PC.to_owned();
+    let request = ToApp::PlaySoundFrom { device, on: true };
+    assert_eq!(sent(&mut window), [Effect::App(request)]);
+
+    let mut sound = sound;
+    sound.switches.from.insert(FP_PC.to_owned());
+    let window = with_sound(Os::Mac, sound.clone());
+    assert!(contains(&window, "Office PC is not connected"));
+    let mut link = SoundLink {
+        device: FP_PC.to_owned(),
+        ..Default::default()
+    };
+    for (sends, heard_here, expected) in [
+        (false, false, "Turn it on on Office PC as well"),
+        (true, false, "Ready."),
+        (true, true, "Playing."),
+    ] {
+        (link.sends, link.heard_here) = (sends, heard_here);
+        sound.links = vec![link.clone()];
+        let window = with_sound(Os::Mac, sound.clone());
+        assert!(contains(&window, expected), "{expected}");
+    }
+    sound.problem = Some("The sound cannot be played: no.".to_owned());
+    let mut window = with_sound(Os::Mac, sound);
+    assert!(contains(&window, "The sound cannot be played: no."));
+    click(&mut window, heard);
+    let device = FP_PC.to_owned();
+    let request = ToApp::PlaySoundFrom { device, on: false };
+    assert_eq!(sent(&mut window), [Effect::App(request)]);
+
+    let sound = Sound {
+        leaves: true,
+        ..Default::default()
+    };
+    let mut window = with_sound(Os::Windows, sound);
+    click(&mut window, "Play this PC’s sound on Office PC");
+    let device = FP_PC.to_owned();
+    let request = ToApp::PlaySoundOn { device, on: true };
+    assert_eq!(sent(&mut window), [Effect::App(request)]);
 }
 
 #[test]
