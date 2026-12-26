@@ -29,7 +29,7 @@ use windows::Win32::{
 use windows_core::{GUID, PWSTR};
 
 use super::{
-    BUFFER, Com, Event, SAMPLES_16, capture,
+    Com, Event, SAMPLES_16, capture,
     devices::{self, Virtual},
     failed, play,
 };
@@ -47,6 +47,9 @@ const STEAM_RATE: u32 = 44_100;
 /// It takes one part per tick of its own clock, which is about 15 ms. With shorter parts it
 /// is too slow, and everything has gaps. In units of 100 ns.
 const STEAM_PART: i64 = 200_000;
+/// How much may wait to be read. It is read as soon as something is there, so this costs no
+/// time, but with 20 ms the system loses pieces of Steam's microphone. In units of 100 ns.
+const UNREAD: i64 = 1_000_000;
 /// samples as `i32`; the crate has it in a feature of its own
 const KSDATAFORMAT_SUBTYPE_PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
 
@@ -78,7 +81,7 @@ pub fn listen(heard: &mut Heard, control: &Control) -> Result<(), String> {
             client.Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
                 flags,
-                BUFFER,
+                UNREAD,
                 0,
                 &SAMPLES_16,
                 None,
@@ -429,7 +432,7 @@ mod tests {
                     | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
                 let shared = AUDCLNT_SHAREMODE_SHARED;
                 client
-                    .Initialize(shared, flags, BUFFER, 0, &SAMPLES_16, None)
+                    .Initialize(shared, flags, UNREAD, 0, &SAMPLES_16, None)
                     .unwrap();
                 client
             };
@@ -448,8 +451,7 @@ mod tests {
         let level = (power * 2. / end.len() as f64).sqrt();
         let rises = end.windows(2).filter(|w| w[0][0] < 0 && w[1][0] >= 0);
         let hertz = rises.count() as f64 / 2.;
-        // Much steeper than the tone. Steam's driver leaves out or repeats a sample now and
-        // then, whoever plays.
+        // much steeper than the tone; once in a while there is one, whoever plays
         let jumps: Vec<_> = (end.windows(2).enumerate())
             .map(|(i, w)| (i, w[0][0].abs_diff(w[1][0])))
             .filter(|(_, step)| *step > 700)
