@@ -408,6 +408,11 @@ async fn cancelling_keeps_only_what_was_complete() {
         let mut session = Some(a);
         let breaking = async {
             sleep(Duration::from_millis(700)).await;
+            // it shares the rate with the others, so it can take longer
+            let small = target.path().join("small");
+            while fs::read(&small).unwrap_or_default() != b"small" {
+                sleep(Duration::from_millis(10)).await;
+            }
             assert!(target.path().join("folder").is_dir());
             match how {
                 How::Sender => outgoing.cancel(),
@@ -432,7 +437,7 @@ async fn cancelling_keeps_only_what_was_complete() {
         } else {
             let (saved, ()) = soon(async { tokio::join!(saving, breaking) }).await;
             let saved = saved.unwrap();
-            assert!(saved[0].result.is_ok(), "{how:?}");
+            assert!(saved[0].result.is_ok(), "{how:?}: {:?}", saved[0].result);
             let end = match &saved[1].result {
                 Err(Error::Ended(end)) => end.clone(),
                 other => panic!("{how:?}: {other:?}"),
@@ -624,10 +629,15 @@ async fn messages_arrive_whole_or_not_at_all() {
         sent.unwrap();
         assert!(received.unwrap().bytes == message, "{size}");
     }
-    // one that is given up, while the other side is still reading
+    // some that are given up, while the other side is still reading
     let large = vec![7; 100_000_000];
-    let given_up = timeout(Duration::from_millis(5), a.send(&large)).await;
-    assert!(given_up.is_err());
+    for time in [1, 5, 10, 20, 40] {
+        let given_up = timeout(Duration::from_millis(time), a.send(&large)).await;
+        assert!(given_up.is_err());
+        let next = timeout(Duration::from_millis(200), b.next_message()).await;
+        let arrived = next.map(|message| message.unwrap().bytes.len());
+        assert!(arrived.is_err(), "{time} ms: {arrived:?} bytes");
+    }
     soon(b.send(b"other way")).await.unwrap();
     assert_eq!(soon(a.next_message()).await.unwrap().bytes, b"other way");
     soon(a.send(b"next")).await.unwrap();

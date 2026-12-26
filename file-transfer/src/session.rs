@@ -134,7 +134,9 @@ impl Session {
         }
         let sending = async {
             let opened = self.shared.connection.quic().open_bi().await;
-            let (mut send, _recv) = opened.map_err(End::from)?;
+            let (send, _recv) = opened.map_err(End::from)?;
+            let mut stream = Unfinished(send);
+            let send = &mut stream.0;
             send.write_all(&[wire::MESSAGE]).await.map_err(End::from)?;
             send.write_all(message).await.map_err(End::from)?;
             send.finish().map_err(|_| lost())?;
@@ -152,6 +154,16 @@ impl Session {
     /// The next message of the peer. `None` once the connection has ended.
     pub async fn next_message(&self) -> Option<Message> {
         self.messages.lock().await.recv().await
+    }
+}
+
+/// A message on its way. A stream that is just dropped counts as finished, and the peer would
+/// take the part that it has got for all of it. If all of it is there, this changes nothing.
+struct Unfinished(SendStream);
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        let _ = self.0.reset(varint(wire::code::CANCELLED));
     }
 }
 

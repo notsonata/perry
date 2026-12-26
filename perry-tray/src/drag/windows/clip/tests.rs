@@ -1,6 +1,7 @@
 use std::{sync::mpsc, time::SystemTime};
 
 use file_transfer::Entry;
+use windows::Win32::Foundation::DV_E_CLIPFORMAT;
 use windows::Win32::System::{
     Com::IStream,
     Ole::OleGetClipboard,
@@ -87,10 +88,9 @@ fn check_later(data: &IDataObject) {
         for own in Pasted::formats() {
             assert_eq!(data.QueryGetData(&own), S_OK);
         }
-        assert_eq!(
-            data.QueryGetData(&format(CF_HDROP.0, -1, TYMED_HGLOBAL)),
-            DV_E_FORMATETC
-        );
+        // the clipboard says it in its own way
+        let absent = data.QueryGetData(&format(CF_HDROP.0, -1, TYMED_HGLOBAL));
+        assert!([DV_E_FORMATETC, DV_E_CLIPFORMAT].contains(&absent));
         let names = bytes(data.GetData(&names()).unwrap());
         assert!(names.starts_with(&later().listing.descriptors()));
         for mark in marks() {
