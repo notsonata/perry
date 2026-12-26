@@ -46,7 +46,7 @@ impl Default for Look {
         Self {
             theme: Theme::Light,
             scale: 1.,
-            size: [1100., 760.],
+            size: [1200., 760.],
         }
     }
 }
@@ -85,7 +85,7 @@ fn open_as(model: Model, look: &Look) -> Window {
 
 fn open(model: Model) -> Window {
     // all of a page is in sight
-    let size = [1100., 1200.];
+    let size = [1200., 1200.];
     open_as(
         model,
         &Look {
@@ -1083,7 +1083,6 @@ fn the_output_of_the_sound_is_chosen_for_each_device() {
         let mut model = ready(os);
         let sound = sound.clone();
         model.app(with_status(os, |status| status.sound = Some(sound)));
-        model.page = Page::General;
         open(model)
     };
     let own = "Play this Mac’s sound on";
@@ -1103,15 +1102,13 @@ fn the_output_of_the_sound_is_chosen_for_each_device() {
         ..Default::default()
     }];
     let mut window = with_sound(Os::Mac, &sound);
-    click(&mut window, own);
-    click(&mut window, "Office PC");
+    click(&mut window, "Play this Mac’s sound on Office PC");
     let only = Output::Only(FP_PC.to_owned());
     let request = ToApp::PlaySoundOn(only.clone());
     assert_eq!(sent(&mut window), [Effect::App(request)]);
 
     let mut window = with_sound(Os::Mac, &sound);
-    click(&mut window, "Play the sound of Office PC on");
-    click(&mut window, "This Mac");
+    click(&mut window, "Play Office PC’s sound on This Mac");
     let request = ToApp::PlaySoundOf {
         device: FP_PC.to_owned(),
         on: Place::Here,
@@ -1350,22 +1347,23 @@ fn sound_shots() {
         problem: None,
     };
     for os in [Os::Mac, Os::Windows] {
-        let mut model = known(os, None, &[(FP_PC, "DESKTOP-4F7K2")]);
-        let sound = sound.clone();
-        model.app(with_status(os, |status| status.sound = Some(sound)));
-        model.page = Page::General;
-        let look = Look {
-            theme: Theme::Dark,
-            ..Default::default()
-        };
-        let mut window = open_as(model, &look);
-        for menu in ["", "-open"] {
-            if !menu.is_empty() {
-                let this = if os == Os::Mac { "Mac" } else { "PC" };
-                click(&mut window, &format!("Play this {this}’s sound on"));
-            }
-            let image = window.render().unwrap();
-            let file = format!("{dir}/sound-{os:?}{menu}.png");
+        let looks = [
+            ("dark", Theme::Dark, Page::Devices, [1200., 760.]),
+            ("light", Theme::Light, Page::General, [1200., 760.]),
+            ("small", Theme::Light, Page::Input, [1000., 600.]),
+        ];
+        for (name, theme, page, size) in looks {
+            let mut model = known(os, None, &[(FP_PC, "DESKTOP-4F7K2")]);
+            let sound = sound.clone();
+            model.app(with_status(os, |status| status.sound = Some(sound)));
+            model.page = page;
+            let look = Look {
+                theme,
+                size,
+                ..Default::default()
+            };
+            let image = open_as(model, &look).render().unwrap();
+            let file = format!("{dir}/sound-{os:?}-{name}.png");
             image.save(file).unwrap();
         }
     }
@@ -1434,12 +1432,12 @@ fn window_shots() {
                 &dark(1.),
             );
             let tall = Look {
-                size: [1100., 1000.],
+                size: [1200., 1000.],
                 ..dark(2.)
             };
             shoot(&format!("{system}-{name}-tall"), devices(os), page, &tall);
             let narrow = Look {
-                size: [900., 600.],
+                size: [1000., 600.],
                 scale: 2.,
                 ..Default::default()
             };
@@ -1460,7 +1458,7 @@ fn window_shots() {
             };
             let name = |what: &str| format!("{system}-names-{what}-{suffix}");
             let page = Page::Devices;
-            let tall = sized([1100., 900.]);
+            let tall = sized([1200., 900.]);
             let waiting = |mut model: Model| {
                 model.app(with_status(os, |s| s.pending = vec![FP_NEW.into()]));
                 model
@@ -1478,7 +1476,7 @@ fn window_shots() {
             let narrow = sized([700., 1000.]);
             shoot(&name("long-narrow"), waiting(long()), page, &narrow);
             for (what, own) in [("rename", None), ("rename-back", Some(own))] {
-                let look = sized([1100., 760.]);
+                let look = sized([1200., 760.]);
                 let mut window = open_as(known(os, own, &[(FP_PC, "Studio")]), &look);
                 control(&window, "Rename…").click_accesskit();
                 window.run();
@@ -1486,7 +1484,7 @@ fn window_shots() {
             }
             let mut model = long();
             model.page = Page::Input;
-            let mut window = open_as(model, &sized([1100., 760.]));
+            let mut window = open_as(model, &sized([1200., 760.]));
             event(
                 &mut window,
                 last_sync(false, &[wide], &[own], Duration::from_secs(60)),
@@ -1510,9 +1508,9 @@ fn window_shots() {
         let copied = transfer(true, 3, TransferState::Copied { at, missing: 0 });
         let problem = Some("It stopped unexpectedly.");
         for (what, transfers, problem, size) in [
-            ("copying", vec![copying.clone()], None, [1100., 800.]),
-            ("copied", vec![copied], None, [1100., 760.]),
-            ("failed", vec![failed.clone()], problem, [1100., 760.]),
+            ("copying", vec![copying.clone()], None, [1200., 800.]),
+            ("copied", vec![copied], None, [1200., 760.]),
+            ("failed", vec![failed.clone()], problem, [1200., 760.]),
             (
                 "several",
                 vec![failed, copying.clone(), copying.clone(), copying],
@@ -1562,7 +1560,7 @@ fn window_shots() {
         });
     });
     let tall = Look {
-        size: [1100., 900.],
+        size: [1200., 900.],
         ..dark(2.)
     };
     shoot("state-permission", missing, Page::General, &tall);
@@ -1618,7 +1616,7 @@ fn window_shots() {
     }
     let mut model = ready(Os::Windows);
     model.page = Page::Input;
-    let size = [1100., 900.];
+    let size = [1200., 900.];
     let look = Look {
         size,
         scale: 2.,

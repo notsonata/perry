@@ -376,6 +376,48 @@ pub fn check_row(
     response
 }
 
+/// A line of a group for one of several choices. All of it can be clicked, if it is
+/// `enabled`. `label` also says what is chosen, for screen readers.
+pub fn radio_row(
+    ui: &mut Ui,
+    (enabled, selected): (bool, bool),
+    text: &str,
+    label: &str,
+) -> Response {
+    const CIRCLE: f32 = 16.;
+    let p = palette(ui);
+    let left = ROW_PADDING.x + CIRCLE + 10.;
+    let width = ui.available_width() - left - ROW_PADDING.x;
+    let font = TextStyle::Body.resolve(ui.style());
+    let galley = layout(ui, text, font, width);
+    let size = vec2(ui.available_width(), galley.size().y.max(CIRCLE) + 16.);
+    let show = |ui: &mut Ui| {
+        let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+        response.widget_info(|| {
+            WidgetInfo::selected(WidgetType::RadioButton, enabled, selected, label)
+        });
+        let centre = pos2(rect.left() + ROW_PADDING.x + CIRCLE / 2., rect.center().y);
+        let (fill, line) = match (selected, response.hovered()) {
+            (true, false) => (p.accent, p.accent),
+            (true, true) => (p.accent_hover, p.accent_hover),
+            (false, false) => (p.control, p.control_line),
+            (false, true) => (p.control_hover, p.control_line),
+        };
+        let radius = CIRCLE / 2.;
+        let painter = ui.painter();
+        painter.circle(centre, radius - 0.5, fill, Stroke::new(1., line));
+        if selected {
+            painter.circle_filled(centre, 3., Color32::WHITE);
+        }
+        let at = pos2(rect.left() + left, rect.center().y - galley.size().y / 2.);
+        painter.galley(at, galley, p.text);
+        let circle = Rect::from_center_size(centre, Vec2::splat(CIRCLE));
+        focus_ring(ui, &response, circle, radius);
+        response
+    };
+    ui.add_enabled_ui(enabled, show).inner
+}
+
 pub const TOGGLE: Vec2 = vec2(38., 22.);
 
 /// Shows `on`; the caller changes it when it is clicked.

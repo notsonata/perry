@@ -139,8 +139,8 @@ fn options() -> NativeOptions {
     NativeOptions {
         viewport: ViewportBuilder::default()
             .with_title("Perry")
-            .with_inner_size([1100., 760.])
-            .with_min_inner_size([900., 600.])
+            .with_inner_size([1200., 760.])
+            .with_min_inner_size([1000., 600.])
             .with_icon(Arc::new(icon)),
         renderer: Renderer::Wgpu,
         wgpu_options: WgpuConfiguration {

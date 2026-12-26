@@ -1,5 +1,6 @@
 //! Draws the [`Model`] and turns clicks into [`Effect`]s.
 
+mod audio;
 mod devices;
 mod general;
 mod input;
@@ -27,6 +28,7 @@ use super::{
 use devices::Dialog;
 
 const SIDEBAR: f32 = 196.;
+const AUDIO: f32 = 288.;
 /// wider than this, the settings are too far from their names
 const CONTENT: f32 = 640.;
 
@@ -92,6 +94,16 @@ impl View {
             .show_separator_line(true)
             .frame(Frame::new().fill(p.sidebar).inner_margin(10))
             .show(ui, |ui| self.sidebar(ui));
+        let sound = self.model.status.as_ref().and_then(|s| s.sound.clone());
+        if let Some(sound) = sound {
+            let margin = Margin::symmetric(16, 16);
+            Panel::right("audio")
+                .exact_size(AUDIO)
+                .resizable(false)
+                .show_separator_line(true)
+                .frame(Frame::new().fill(p.sidebar).inner_margin(margin))
+                .show(ui, |ui| self.audio(ui, &sound));
+        }
         CentralPanel::no_frame()
             .frame(Frame::new().fill(p.window))
             .show(ui, |ui| self.page(ui));

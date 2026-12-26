@@ -180,7 +180,7 @@ To check on the machines, in this order:
 
 Known: with swapped mouse buttons on Windows the press reaches the card as a right click (`input-emulation` injects the physical left button); two Windows machines cannot exchange files; paths over 259 characters within a drag are left out.
 
-Sound: [ADR 0010](decisions/0010-sound.md). Built on 2026-12-26 for both systems and all directions: "Share sound" under General on each machine, off by default, and an output for the sound of each one in Perry's menu and settings. To check on the machines:
+Sound: [ADR 0010](decisions/0010-sound.md). Built on 2026-12-26 for both systems and all directions: "Share sound" in the Audio panel on the right of the settings window on each machine, off by default, and an output for the sound of each one there and in Perry's menu. To check on the machines:
 - **Share sound, on both:** the Mac asks for System Audio Recording, and the question names Perry. After it was allowed, no "Problem" in the menu.
 - **PC → Mac and Mac → PC,** only there and everywhere: music and a video are heard evenly for several minutes, and the picture fits the sound. "Only there" is silent where it comes from; the PC's speaker icon shows it as muted.
 - **Chosen on the other machine:** the same, and both menus show it.
