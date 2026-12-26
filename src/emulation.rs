@@ -1057,15 +1057,23 @@ pub(crate) mod tests {
             clipboard: Clipboard,
             settings: SettingsSync,
         ) -> Self {
-            // the listener does not reveal which port it got, so find a free one
-            let port = {
-                let socket = UdpSocket::bind("127.0.0.1:0").expect("bind");
-                socket.local_addr().expect("addr").port()
-            };
             let files = settings.files().clone();
-            let listener = LanMouseListener::new(port, cert, keys.clone(), clipboard, settings)
-                .await
-                .expect("listen");
+            // The listener does not reveal which port it got, so find a free one. Another test
+            // may take it before the listener does.
+            let mut attempts = 0;
+            let (port, listener) = loop {
+                let port = {
+                    let socket = UdpSocket::bind("127.0.0.1:0").expect("bind");
+                    socket.local_addr().expect("addr").port()
+                };
+                let (cert, keys) = (cert.clone(), keys.clone());
+                let (clipboard, settings) = (clipboard.clone(), settings.clone());
+                match LanMouseListener::new(port, cert, keys, clipboard, settings).await {
+                    Ok(listener) => break (port, listener),
+                    Err(e) => assert!(attempts < 20, "listen: {e}"),
+                }
+                attempts += 1;
+            };
             let (proxy_tx, emulated) = channel();
             let (proxy_events, proxy_event_rx) = channel();
             let (requests, request_rx) = channel();
