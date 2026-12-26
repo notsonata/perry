@@ -1,6 +1,6 @@
 # ADR 0009: Finding a device whose address has changed
 
-- **Status:** Accepted (2026-12-26). Not yet tried on the real machines.
+- **Status:** Accepted (2026-12-26). On the real network, the PC answered 20 of 20 broadcast questions from the Mac in 9 to 23 ms. Not yet tried: the other direction, and a whole connection to a device with another address.
 - **Context:** A client is reached at the addresses the user typed. Routers hand out other ones from time to time, and then the devices lost each other until somebody corrected the address. ADR 0006 made the certificate fingerprint the identity of a device, so it can be recognized wherever it is.
 
 ## Decision
