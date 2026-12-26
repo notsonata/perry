@@ -14,7 +14,7 @@ use std::{
 
 use eframe::egui::{
     self, Align, CentralPanel, Context, Frame, Key, Label, Layout, Margin, Modifiers, Painter,
-    Panel, Popup, Rect, RichText, ScrollArea, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
+    Panel, Popup, Rect, RichText, ScrollArea, Shape, Stroke, StrokeKind, Ui, UiBuilder, Vec2,
     ViewportCommand, pos2, vec2,
 };
 use lan_mouse_ipc::LastSync;
@@ -28,7 +28,6 @@ use super::{
 use devices::Dialog;
 
 const SIDEBAR: f32 = 196.;
-const AUDIO: f32 = 288.;
 /// wider than this, the settings are too far from their names
 const CONTENT: f32 = 640.;
 
@@ -94,16 +93,6 @@ impl View {
             .show_separator_line(true)
             .frame(Frame::new().fill(p.sidebar).inner_margin(10))
             .show(ui, |ui| self.sidebar(ui));
-        let sound = self.model.status.as_ref().and_then(|s| s.sound.clone());
-        if let Some(sound) = sound {
-            let margin = Margin::symmetric(16, 16);
-            Panel::right("audio")
-                .exact_size(AUDIO)
-                .resizable(false)
-                .show_separator_line(true)
-                .frame(Frame::new().fill(p.sidebar).inner_margin(margin))
-                .show(ui, |ui| self.audio(ui, &sound));
-        }
         CentralPanel::no_frame()
             .frame(Frame::new().fill(p.window))
             .show(ui, |ui| self.page(ui));
@@ -142,14 +131,20 @@ impl View {
                 }
             });
         ui.spacing_mut().item_spacing.y = 2.;
-        let pages: [(Page, theme::Icon, &str); 4] = [
+        let pages: [(Page, theme::Icon, &str); 5] = [
             (Page::Devices, devices_icon, "Devices"),
             (Page::Input, input_icon, "Mouse & keyboard"),
+            (Page::Audio, audio_icon, "Audio"),
             (Page::General, general_icon, "General"),
             (Page::Logs, logs_icon, "Logs"),
         ];
         ui.add_space(4.);
+        let status = self.model.status.as_ref();
+        let no_sound = status.is_none_or(|status| status.sound.is_none());
         for (page, icon, text) in pages {
+            if page == Page::Audio && no_sound {
+                continue;
+            }
             let selected = self.model.page == page;
             if theme::sidebar_item(ui, selected, icon, text).clicked() {
                 self.model.page = page;
@@ -331,6 +326,7 @@ impl View {
                 ui.scope_builder(builder, |ui| match page {
                     Page::Devices => self.devices_page(ui),
                     Page::Input => self.input_page(ui),
+                    Page::Audio => self.audio_page(ui),
                     Page::General | Page::Logs => self.general_page(ui),
                 });
                 ui.add_space(16.);
@@ -522,6 +518,25 @@ fn input_icon(painter: &Painter, rect: Rect, stroke: Stroke) {
     painter.rect_stroke(mouse, 5., stroke, StrokeKind::Middle);
     let x = rect.center().x;
     painter.vline(x, mouse.top() + 3.5..=mouse.top() + 6.5, stroke);
+}
+
+/// a loudspeaker with two waves
+fn audio_icon(painter: &Painter, rect: Rect, stroke: Stroke) {
+    let points = [
+        (1., 5.75),
+        (3.75, 5.75),
+        (7.75, 2.25),
+        (7.75, 13.75),
+        (3.75, 10.25),
+        (1., 10.25),
+    ];
+    let points = points.map(|(x, y)| rect.min + vec2(x, y)).to_vec();
+    painter.add(Shape::closed_line(points, stroke));
+    let middle = rect.min + vec2(7.75, 8.);
+    for radius in [3.25, 6.5] {
+        let wave = (-4..=4).map(|i| middle + radius * Vec2::angled(i as f32 * 0.2));
+        painter.line(wave.collect(), stroke);
+    }
 }
 
 fn general_icon(painter: &Painter, rect: Rect, stroke: Stroke) {

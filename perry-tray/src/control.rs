@@ -20,6 +20,7 @@ pub enum Page {
     #[default]
     Devices,
     Input,
+    Audio,
     General,
     Logs,
 }

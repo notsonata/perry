@@ -1,6 +1,6 @@
-//! Audio, on the right of every page: where the sound of each device is played.
+//! Audio: where the sound of each device is played.
 
-use eframe::egui::{ScrollArea, Ui};
+use eframe::egui::Ui;
 use perry_tray::control::{Output, Place, Sound, SoundLink, ToApp};
 
 use super::{View, title};
@@ -17,29 +17,29 @@ struct Choice<T> {
 }
 
 impl View {
-    pub fn audio(&mut self, ui: &mut Ui, sound: &Sound) {
-        ScrollArea::vertical()
-            .id_salt("audio")
-            .auto_shrink(false)
-            .show(ui, |ui| {
-                title(ui, "Audio");
-                self.share_sound(ui, sound);
-                if !sound.settings.shared {
-                    return;
-                }
-                if let Some(problem) = &sound.problem {
-                    ui.add_space(10.);
-                    theme::group(ui, |ui| {
-                        Row::new("Something is wrong with the sound")
-                            .coloured_note(problem, Some(palette(ui).warn))
-                            .show(ui, |_| {});
-                    });
-                }
-                self.own_sound(ui, sound);
-                for link in &sound.links {
-                    self.sound_of(ui, link);
-                }
+    pub fn audio_page(&mut self, ui: &mut Ui) {
+        title(ui, "Audio");
+        let status = self.model.status.as_ref();
+        let Some(sound) = status.and_then(|status| status.sound.clone()) else {
+            return;
+        };
+        self.share_sound(ui, &sound);
+        if !sound.settings.shared {
+            return;
+        }
+        if let Some(problem) = &sound.problem {
+            ui.add_space(10.);
+            theme::group(ui, |ui| {
+                Row::new("Something is wrong with the sound")
+                    .coloured_note(problem, Some(palette(ui).warn))
+                    .show(ui, |_| {});
             });
+        }
+        self.own_sound(ui, &sound);
+        for link in &sound.links {
+            self.sound_of(ui, link);
+        }
+        theme::note(ui, "You can also choose this in Perry’s menu.");
     }
 
     fn share_sound(&mut self, ui: &mut Ui, sound: &Sound) {

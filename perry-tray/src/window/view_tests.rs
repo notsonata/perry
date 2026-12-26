@@ -46,7 +46,7 @@ impl Default for Look {
         Self {
             theme: Theme::Light,
             scale: 1.,
-            size: [1200., 760.],
+            size: [1100., 760.],
         }
     }
 }
@@ -85,7 +85,7 @@ fn open_as(model: Model, look: &Look) -> Window {
 
 fn open(model: Model) -> Window {
     // all of a page is in sight
-    let size = [1200., 1200.];
+    let size = [1100., 1200.];
     open_as(
         model,
         &Look {
@@ -146,7 +146,13 @@ fn wants_to_close(window: &Window) -> bool {
 
 #[test]
 fn the_service_is_controlled_from_every_page() {
-    for page in [Page::Devices, Page::Input, Page::General, Page::Logs] {
+    for page in [
+        Page::Devices,
+        Page::Input,
+        Page::Audio,
+        Page::General,
+        Page::Logs,
+    ] {
         let mut window = on_page(Os::Mac, page);
         assert!(shows(&window, "Perry is running"));
         click(&mut window, "Stop");
@@ -1083,6 +1089,7 @@ fn the_output_of_the_sound_is_chosen_for_each_device() {
         let mut model = ready(os);
         let sound = sound.clone();
         model.app(with_status(os, |status| status.sound = Some(sound)));
+        model.page = Page::Audio;
         open(model)
     };
     let own = "Play this Mac’s sound on";
@@ -1320,7 +1327,13 @@ fn escape_closes_what_is_in_front() {
 
 #[test]
 fn an_idle_window_does_not_draw() {
-    for page in [Page::Devices, Page::Input, Page::General, Page::Logs] {
+    for page in [
+        Page::Devices,
+        Page::Input,
+        Page::Audio,
+        Page::General,
+        Page::Logs,
+    ] {
         let mut window = on_page(Os::Mac, page);
         // `run` ends only when no further frame is wanted
         assert!(window.run() <= 2, "{page:?}");
@@ -1348,9 +1361,9 @@ fn sound_shots() {
     };
     for os in [Os::Mac, Os::Windows] {
         let looks = [
-            ("dark", Theme::Dark, Page::Devices, [1200., 760.]),
-            ("light", Theme::Light, Page::General, [1200., 760.]),
-            ("small", Theme::Light, Page::Input, [1000., 600.]),
+            ("dark", Theme::Dark, Page::Audio, [1100., 760.]),
+            ("light", Theme::Light, Page::Audio, [1100., 760.]),
+            ("small", Theme::Light, Page::Audio, [900., 600.]),
         ];
         for (name, theme, page, size) in looks {
             let mut model = known(os, None, &[(FP_PC, "DESKTOP-4F7K2")]);
@@ -1432,12 +1445,12 @@ fn window_shots() {
                 &dark(1.),
             );
             let tall = Look {
-                size: [1200., 1000.],
+                size: [1100., 1000.],
                 ..dark(2.)
             };
             shoot(&format!("{system}-{name}-tall"), devices(os), page, &tall);
             let narrow = Look {
-                size: [1000., 600.],
+                size: [900., 600.],
                 scale: 2.,
                 ..Default::default()
             };
@@ -1458,7 +1471,7 @@ fn window_shots() {
             };
             let name = |what: &str| format!("{system}-names-{what}-{suffix}");
             let page = Page::Devices;
-            let tall = sized([1200., 900.]);
+            let tall = sized([1100., 900.]);
             let waiting = |mut model: Model| {
                 model.app(with_status(os, |s| s.pending = vec![FP_NEW.into()]));
                 model
@@ -1476,7 +1489,7 @@ fn window_shots() {
             let narrow = sized([700., 1000.]);
             shoot(&name("long-narrow"), waiting(long()), page, &narrow);
             for (what, own) in [("rename", None), ("rename-back", Some(own))] {
-                let look = sized([1200., 760.]);
+                let look = sized([1100., 760.]);
                 let mut window = open_as(known(os, own, &[(FP_PC, "Studio")]), &look);
                 control(&window, "Rename…").click_accesskit();
                 window.run();
@@ -1484,7 +1497,7 @@ fn window_shots() {
             }
             let mut model = long();
             model.page = Page::Input;
-            let mut window = open_as(model, &sized([1200., 760.]));
+            let mut window = open_as(model, &sized([1100., 760.]));
             event(
                 &mut window,
                 last_sync(false, &[wide], &[own], Duration::from_secs(60)),
@@ -1508,9 +1521,9 @@ fn window_shots() {
         let copied = transfer(true, 3, TransferState::Copied { at, missing: 0 });
         let problem = Some("It stopped unexpectedly.");
         for (what, transfers, problem, size) in [
-            ("copying", vec![copying.clone()], None, [1200., 800.]),
-            ("copied", vec![copied], None, [1200., 760.]),
-            ("failed", vec![failed.clone()], problem, [1200., 760.]),
+            ("copying", vec![copying.clone()], None, [1100., 800.]),
+            ("copied", vec![copied], None, [1100., 760.]),
+            ("failed", vec![failed.clone()], problem, [1100., 760.]),
             (
                 "several",
                 vec![failed, copying.clone(), copying.clone(), copying],
@@ -1560,7 +1573,7 @@ fn window_shots() {
         });
     });
     let tall = Look {
-        size: [1200., 900.],
+        size: [1100., 900.],
         ..dark(2.)
     };
     shoot("state-permission", missing, Page::General, &tall);
@@ -1616,7 +1629,7 @@ fn window_shots() {
     }
     let mut model = ready(Os::Windows);
     model.page = Page::Input;
-    let size = [1200., 900.];
+    let size = [1100., 900.];
     let look = Look {
         size,
         scale: 2.,
