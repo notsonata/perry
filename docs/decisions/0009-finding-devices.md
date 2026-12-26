@@ -6,7 +6,7 @@
 ## Decision
 
 1. **Search only when needed.** If a known device does not answer at its addresses within 300 ms, it is searched for while these are still being tried. Nothing is announced or searched for in the background.
-2. **Ask by broadcast, at the port the device listens on** (UDP 4242). It is open already on both sides, so no firewall has to be changed. mDNS would need port 5353, announce the device to everyone, and need a new permission or firewall rule. Trying every address of the network looks like an attack.
+2. **Ask by broadcast, at the port the device listens on** (UDP 4242). It is the port that has to be open anyway, so there is no other one to allow. mDNS would need port 5353, announce the device to everyone, and need a new permission or firewall rule. Trying every address of the network looks like an attack.
 3. **The question does not say who is looked for**, except to those who know the fingerprint, and only that device answers. The answer is shorter than the question. The format is in `src/search.rs`.
 4. **An answer proves nothing.** Who is at the address has to show exactly the wanted certificate. Another one is refused, also if it is approved, and is not shown to the user for approval.
 5. **An approved device that connects from a new address** is remembered there. That also works across networks, where broadcasts do not get.
@@ -15,6 +15,7 @@
 
 ## Consequences
 
+- A firewall rule for that port must allow the local network and not just one address, or a device with a new address is kept out (`-RemoteAddress LocalSubnet` on Windows).
 - Both devices need this version to find each other by searching. An older one does not answer, and nothing else changes.
 - The search does not leave the local network, and networks that keep their devices apart (guest Wi-Fi) block it. Decision 5 and typed addresses still work there.
 - A device that was never connected has no known fingerprint, so its address has to be right the first time.
