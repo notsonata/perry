@@ -23,7 +23,7 @@ Perry is a fork of [Lan Mouse](https://github.com/feschber/lan-mouse), the open-
 | Input over Wi-Fi that survives packet loss, and touchpad scrolling on Windows 11 24H2 or later | Being tested |
 | Input on Windows UAC prompts (optional helper) | Works |
 | Mac trackpad gestures as Windows shortcuts: back/forward, Task View, switching desktops, zoom | Planned, after a feasibility spike |
-| Text clipboard sync in both directions | Works |
+| Shared clipboard in both directions: text, formatted text, images and files | Text works, the rest is being tested |
 
 Settings are made in Perry's window and live in a `config.toml` on each machine. Mappings are configured on the machine that receives the input, per sending peer, so each direction can behave differently.
 

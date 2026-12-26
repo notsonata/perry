@@ -57,7 +57,7 @@ const PAUSE: Duration = Duration::from_millis(10);
 /// What others may put in; the shell needs about ten.
 const STORED: usize = 64;
 /// `URLZONE_INTERNET`: the files are marked as those of a download, as on macOS.
-const ZONE: u32 = 3;
+pub(super) const ZONE: u32 = 3;
 /// the user has cancelled in the shell's window
 const COPYENGINE_E_USER_CANCELLED: HRESULT = HRESULT(0x8027_0000_u32 as i32);
 
@@ -169,23 +169,23 @@ pub fn format(format: u16, index: i32, medium: TYMED) -> FORMATETC {
     }
 }
 
-fn names() -> FORMATETC {
+pub(super) fn names() -> FORMATETC {
     format(registered(CFSTR_FILEDESCRIPTORW), -1, TYMED_HGLOBAL)
 }
 
-fn contents() -> FORMATETC {
+pub(super) fn contents() -> FORMATETC {
     format(registered(CFSTR_FILECONTENTS), -1, TYMED_ISTREAM)
 }
 
-fn effect() -> FORMATETC {
+pub(super) fn effect() -> FORMATETC {
     format(registered(CFSTR_PREFERREDDROPEFFECT), -1, TYMED_HGLOBAL)
 }
 
-fn zone() -> FORMATETC {
+pub(super) fn zone() -> FORMATETC {
     format(registered(CFSTR_ZONEIDENTIFIER), -1, TYMED_HGLOBAL)
 }
 
-fn files() -> FORMATETC {
+pub(super) fn files() -> FORMATETC {
     format(CF_HDROP.0, -1, TYMED_HGLOBAL)
 }
 
@@ -195,11 +195,11 @@ pub fn is_over_explorer() -> bool {
     input::pointer().is_some_and(|at| input::is_explorer(input::window_at(at)))
 }
 
-fn is_same(own: &FORMATETC, wanted: &FORMATETC) -> bool {
+pub(super) fn is_same(own: &FORMATETC, wanted: &FORMATETC) -> bool {
     own.cfFormat == wanted.cfFormat && own.tymed & wanted.tymed != 0
 }
 
-fn memory(bytes: &[u8]) -> Result<STGMEDIUM> {
+pub(super) fn memory(bytes: &[u8]) -> Result<STGMEDIUM> {
     // SAFETY: the block is as long as what is copied, and belongs to whoever gets it
     let block = unsafe {
         let block = GlobalAlloc(GMEM_MOVEABLE, bytes.len())?;

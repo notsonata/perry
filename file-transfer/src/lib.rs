@@ -31,6 +31,12 @@
 //! entry       flags u8 (1: folder, 2: executable), parent u32, size u64, modified u64,
 //!             length u16, name (UTF-8)
 //!
+//! offer stream of files that were copied and not dragged
+//!   ->  4 u8, id u64, age u64             (in milliseconds; the rest as above)
+//!
+//! message stream, for the program that uses this crate
+//!   ->  3 u8, anything up to 128 MiB, and the end of the stream
+//!
 //! pull stream, opened by the other side
 //!   ->  2 u8, id of the offer u64, index of the entry u32
 //!   <-  the contents, and the end of the stream
@@ -47,7 +53,7 @@
 //! dropped or, later, if nothing is pulled any more.
 //!
 //! A pull is answered only for a file of that offer, by index, after it was dropped, and
-//! only once unless the first attempt failed. The contents are exactly as long as
+//! only once unless the first attempt failed or the files were copied. The contents are exactly as long as
 //! announced. If the file was changed meanwhile or cannot be read, the stream is reset
 //! instead of ended, so a file is only complete if the end of the stream arrives. The codes
 //! are in `wire.rs`.
@@ -78,7 +84,7 @@ pub use offer::{End, Error};
 pub use pace::{Amount, Progress, ProgressWatch, RateLimit};
 pub use receiver::{BlockingReader, EntryReader, IncomingOffer, Saved, SavedItem};
 pub use sender::{OfferOptions, OutgoingOffer};
-pub use session::Session;
+pub use session::{MAX_MESSAGE, Message, Session};
 pub use source::{LeftOut, Reason};
 pub use staging::clean_up;
 pub use system::free_space;

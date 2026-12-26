@@ -116,22 +116,32 @@ define_class!(
 
 impl Promise {
     fn locate(&self, may_wait: Duration) -> Option<Retained<NSString>> {
-        let (told, tell) = mpsc::channel();
         let Promised { drag, item, .. } = *self.ivars();
-        self.ivars().events.system(Event::Locate(Locate {
-            drag,
-            item,
-            done: Box::new(move |path| {
-                let _ = told.send(path);
-            }),
-        }));
-        let path = tell.recv_timeout(may_wait).unwrap_or_else(|e| {
-            log::warn!("an app does not get the files: {e}");
-            None
-        });
-        let path = NSString::from_str(path?.to_str()?);
-        NSURL::fileURLWithPath(&path).absoluteString()
+        locate(drag, item, &self.ivars().events, may_wait)
     }
+}
+
+/// The address of an item on the disk, once it is there.
+pub fn locate(
+    drag: Drag,
+    item: u32,
+    events: &Events,
+    may_wait: Duration,
+) -> Option<Retained<NSString>> {
+    let (told, tell) = mpsc::channel();
+    events.system(Event::Locate(Locate {
+        drag,
+        item,
+        done: Box::new(move |path| {
+            let _ = told.send(path);
+        }),
+    }));
+    let path = tell.recv_timeout(may_wait).unwrap_or_else(|e| {
+        log::warn!("an app does not get the files: {e}");
+        None
+    });
+    let path = NSString::from_str(path?.to_str()?);
+    NSURL::fileURLWithPath(&path).absoluteString()
 }
 
 struct Completion(RcBlock<dyn Fn(*mut NSError)>);

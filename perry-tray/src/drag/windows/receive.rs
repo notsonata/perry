@@ -36,7 +36,7 @@ use windows_core::{HSTRING, Interface, Result};
 use super::data::{Medium, format, registered};
 use crate::drag::{
     contents::{MAX_LISTED, dropped_paths},
-    early::Folder,
+    early::{Folder, KEEP},
     engine::MAX_ITEMS,
     received::{self, Described, described},
 };
@@ -136,7 +136,7 @@ pub fn files(paths: Vec<PathBuf>, base: Option<&Path>) -> io::Result<Received> {
     let Some(base) = base.filter(|_| paths.iter().any(is_temporary)) else {
         return Ok((paths, None));
     };
-    let folder = Folder::new(base)?;
+    let folder = Folder::new(base, KEEP)?;
     match received::keep(paths.clone(), folder.path()) {
         Ok(kept) => Ok((kept, Some(folder))),
         Err(e) => {
@@ -154,7 +154,7 @@ pub fn contents(
     base: Option<&Path>,
     until: Instant,
 ) -> io::Result<Received> {
-    let folder = Folder::new(base.ok_or(ErrorKind::NotFound)?)?;
+    let folder = Folder::new(base.ok_or(ErrorKind::NotFound)?, KEEP)?;
     let write = |index: usize, path: &Path| {
         in_time(until)?;
         let get = |index| {

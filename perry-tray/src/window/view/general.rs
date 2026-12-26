@@ -61,13 +61,14 @@ impl View {
         theme::caption(ui, "Clipboard");
         theme::group(ui, |ui| {
             let on = status.is_some_and(|s| s != ClipboardStatus::Disabled);
-            let mut note = "Text you copy on one device can be pasted on the other. It is sent \
-                            encrypted, only to devices you allowed, and is never saved."
+            let mut note = "What you copy on one device can be pasted on the other: text, images \
+                            and files. It is sent encrypted, and only to devices you allowed. Files \
+                            that arrive are deleted after a day unless you paste them."
                 .to_owned();
             if status.is_none() {
                 note.push_str("\nThis can be changed while Perry is running.");
             }
-            let title = "Share clipboard text";
+            let title = "Share clipboard";
             let row = Row::new(title).note(&note).width(TOGGLE.x);
             row.show(ui, |ui| {
                 ui.add_enabled_ui(status.is_some(), |ui| {
@@ -79,7 +80,7 @@ impl View {
             });
             if status == Some(ClipboardStatus::AccessDenied) {
                 theme::line(ui);
-                let note = "Text from other devices still arrives. To share what you copy here, \
+                let note = "What comes from other devices still arrives. To share what you copy here, \
                             choose “Always Allow” for Perry in System Settings.";
                 self.action(
                     ui,
@@ -87,6 +88,14 @@ impl View {
                     "Open Settings…",
                     ToApp::GrantClipboard,
                 );
+            }
+            let files = self.model.status.as_ref().and_then(|s| s.files.as_ref());
+            let problem = files.and_then(|files| files.problem.as_ref());
+            if let Some(problem) = problem.filter(|_| on) {
+                theme::line(ui);
+                Row::new("Only short texts can be pasted right now")
+                    .note(problem)
+                    .show(ui, |_| {});
             }
         });
     }

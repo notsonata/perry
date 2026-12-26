@@ -5,6 +5,10 @@ use peer_link::quinn::{self, RecvStream, VarInt};
 /// the first byte of a stream
 pub(crate) const OFFER: u8 = 1;
 pub(crate) const PULL: u8 = 2;
+/// see [`Session::send`](crate::Session::send)
+pub(crate) const MESSAGE: u8 = 3;
+/// like [`OFFER`], of files that were copied
+pub(crate) const COPIED: u8 = 4;
 
 /// from the sender of the files, after [`OFFER`]
 pub(crate) const ENTRIES: u8 = 1;

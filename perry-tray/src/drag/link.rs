@@ -8,10 +8,10 @@ use std::{
     time::Duration,
 };
 
-use file_transfer::{IncomingOffer, Session};
+use file_transfer::{IncomingOffer, Message, Session};
 use lan_mouse_ipc::HelperPeer;
 use peer_link::{Config, Connection, Endpoint, Error, Fingerprint, Identity, Traffic};
-use tokio::time::sleep;
+use tokio::{sync::watch, time::sleep};
 
 use super::Events;
 use crate::helper::Connector;
@@ -27,6 +27,12 @@ pub enum Event {
         id: usize,
     },
     Offer(IncomingOffer),
+    Message {
+        device: Fingerprint,
+        /// of the connection
+        id: usize,
+        message: Message,
+    },
 }
 
 pub struct Links {
@@ -34,6 +40,8 @@ pub struct Links {
     events: Events,
     /// with the number of the connection
     sessions: HashMap<Fingerprint, (usize, Arc<Session>)>,
+    /// the first message for every device, and again when it changes
+    hello: watch::Sender<Vec<u8>>,
 }
 
 impl Links {
@@ -42,6 +50,7 @@ impl Links {
         identity: Identity,
         listen: SocketAddr,
         allowed: HashSet<Fingerprint>,
+        hello: Vec<u8>,
         events: Events,
     ) -> Result<Self, Error> {
         let config = Config {
@@ -58,6 +67,7 @@ impl Links {
             connector,
             events,
             sessions: HashMap::new(),
+            hello: watch::Sender::new(hello),
         })
     }
 
@@ -68,6 +78,14 @@ impl Links {
     /// where it listens
     pub fn port(&self) -> u16 {
         self.connector.port()
+    }
+
+    pub fn set_hello(&self, hello: Vec<u8>) {
+        self.hello.send_if_modified(|old| {
+            let changed = *old != hello;
+            *old = hello;
+            changed
+        });
     }
 
     /// Connections to others end at once.
@@ -95,12 +113,17 @@ impl Links {
         log::info!("files can be exchanged with {}", device.short());
         let session = Arc::new(Session::new(connection.clone()));
         self.sessions.insert(device, (id, session.clone()));
+        tokio::spawn(greet(session.clone(), self.hello.subscribe()));
         let events = self.events.clone();
         tokio::spawn(async move {
             loop {
                 tokio::select! {
                     offer = session.next_offer() => match offer {
                         Some(offer) => events.link(Event::Offer(offer)),
+                        None => break,
+                    },
+                    message = session.next_message() => match message {
+                        Some(message) => events.link(Event::Message { device, id, message }),
                         None => break,
                     },
                     _ = connection.closed() => break,
@@ -128,8 +151,33 @@ impl Links {
         (!session.connection().is_closed()).then(|| session.clone())
     }
 
+    /// all that are connected, with the number of the connection
+    pub fn sessions(&self) -> impl Iterator<Item = (Fingerprint, usize, &Arc<Session>)> {
+        let sessions = self.sessions.iter();
+        let sessions = sessions.map(|(device, (id, session))| (*device, *id, session));
+        sessions.filter(|(_, _, session)| !session.connection().is_closed())
+    }
+
     pub fn endpoint(&self) -> Arc<Endpoint> {
         self.connector.endpoint()
+    }
+}
+
+/// Tells the other side what is welcome here, one after the other, so that the last one counts.
+async fn greet(session: Arc<Session>, mut hello: watch::Receiver<Vec<u8>>) {
+    let connection = session.connection().clone();
+    let greeting = async {
+        loop {
+            let message = hello.borrow_and_update().clone();
+            // an earlier version knows no messages, and needs none
+            if session.send(&message).await.is_err() || hello.changed().await.is_err() {
+                return;
+            }
+        }
+    };
+    tokio::select! {
+        () = greeting => {}
+        _ = connection.closed() => {}
     }
 }
 

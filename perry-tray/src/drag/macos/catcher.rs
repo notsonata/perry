@@ -23,7 +23,7 @@ use objc2_foundation::{
 use super::{Main, input, on_main, on_main_after, panel, with_main};
 use crate::drag::{
     catch::{Act, Catch, RECEIVE, TICK},
-    early::Folder,
+    early::{Folder, KEEP},
     engine::MAX_ITEMS,
     flow::Drag,
     system::Event,
@@ -335,7 +335,8 @@ impl Main {
         paths: Vec<PathBuf>,
         promised: &[Retained<NSFilePromiseReceiver>],
     ) {
-        let folder = self.dropped_files.as_deref().map(Folder::new);
+        let base = self.dropped_files.as_deref();
+        let folder = base.map(|base| Folder::new(base, KEEP));
         let folder = match folder {
             Some(Ok(folder)) => folder,
             other => {

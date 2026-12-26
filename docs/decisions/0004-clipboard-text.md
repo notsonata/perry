@@ -1,6 +1,6 @@
 # ADR 0004: Clipboard text over the existing connection
 
-- **Status:** Accepted (2026-12-15). Works on the real machines in both directions.
+- **Status:** Accepted (2026-12-15). Works on the real machines in both directions. Text only; [ADR 0012](0012-clipboard-everything.md) adds the rest.
 - **Context:** Text copied on one machine should be pasteable on the other, in both directions. Upstream has no merged clipboard support; its open PR #555 uses a second TLS/TCP connection. The PC's firewall only admits the Mac on UDP 4242.
 
 ## Decision

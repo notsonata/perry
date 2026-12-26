@@ -153,7 +153,10 @@ pub const FILES_AVAILABLE: bool = cfg!(any(target_os = "macos", windows));
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ToFiles {
-    /// First, and whenever the service was started: connect to it without a long wait.
+    /// First, and after every change: whether files may be dragged. The clipboard has a switch
+    /// of its own, which the helper knows from the service.
+    Drag(bool),
+    /// At the start, and whenever the service was started: connect to it without a long wait.
     Connect,
     /// the [`Transfer::id`]
     Cancel(u64),

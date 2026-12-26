@@ -28,7 +28,7 @@ pub enum ReadText {
     Text(String),
     /// no content at all, or an empty text
     Empty,
-    /// something else than text, like an image or files
+    /// something else than text, like an image or files, or from Perry's helper for files
     Other,
     /// marked as not for others
     Private,
@@ -72,3 +72,8 @@ pub fn system() -> Option<impl SystemClipboard> {
 /// the space they need on the way.
 #[cfg(any(target_os = "macos", windows))]
 const MAX_UNITS: usize = 2 * crate::MAX_TEXT_SIZE;
+
+/// Marks what Perry's helper for files has put into the clipboard: more than a text, and from
+/// another device. It is not sent from here.
+#[cfg(any(target_os = "macos", windows))]
+const FROM_HELPER: &str = "io.github.notsonata.perry.clip";

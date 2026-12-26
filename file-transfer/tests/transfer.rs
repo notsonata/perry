@@ -577,3 +577,56 @@ async fn an_offer_can_have_an_id_that_both_sides_know() {
     incoming.fail();
     assert_eq!(soon(outgoing.ended()).await, End::PeerFailed);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_that_were_copied_can_be_pasted_again() {
+    let source = temp();
+    let path = source.path().join("file");
+    fs::write(&path, contents(300_000, 1)).unwrap();
+    let (_devices, sender, receiver) = sessions().await;
+    let copied = SystemTime::now() - Duration::from_secs(60);
+    let options = OfferOptions {
+        copied: Some(copied),
+        ..Default::default()
+    };
+    let (_outgoing, incoming) = offer((&sender, &receiver), &[path], options).await;
+    let told = incoming.copied().unwrap();
+    let apart = told.duration_since(copied).unwrap_or_else(|e| e.duration());
+    assert!(apart < Duration::from_secs(5), "{apart:?}");
+    incoming.dropped();
+    for _ in 0..3 {
+        let mut reader = soon(incoming.open(0)).await.unwrap();
+        let mut read: Vec<u8> = Vec::new();
+        let mut buffer = vec![0; 65536];
+        loop {
+            match soon(reader.read(&mut buffer)).await.unwrap() {
+                0 => break,
+                count => read.extend(&buffer[..count]),
+            }
+        }
+        assert_eq!(read, contents(300_000, 1));
+        // the confirmation is on its way
+        sleep(Duration::from_millis(100)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn messages_arrive_whole_or_not_at_all() {
+    let (_devices, a, b) = sessions().await;
+    for size in [0, 1, 5_000_000] {
+        let message = contents(size, 3);
+        let (sent, received) = tokio::join!(soon(a.send(&message)), soon(b.next_message()));
+        sent.unwrap();
+        assert!(received.unwrap().bytes == message, "{size}");
+    }
+    // one that is given up, while the other side is still reading
+    let large = vec![7; 100_000_000];
+    let given_up = timeout(Duration::from_millis(5), a.send(&large)).await;
+    assert!(given_up.is_err());
+    soon(b.send(b"other way")).await.unwrap();
+    assert_eq!(soon(a.next_message()).await.unwrap().bytes, b"other way");
+    soon(a.send(b"next")).await.unwrap();
+    assert_eq!(soon(b.next_message()).await.unwrap().bytes, b"next");
+    let too_large = vec![0; file_transfer::MAX_MESSAGE + 1];
+    assert!(soon(a.send(&too_large)).await.is_err());
+}

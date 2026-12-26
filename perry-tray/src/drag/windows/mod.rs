@@ -5,6 +5,7 @@
 //! - [`card`] goes on with a drag from another device: a card and a native drag, on a thread
 //!   of its own for each drag, so that a program that hangs only holds up this one.
 //!   [`picture`] is what it looks like.
+//! - [`clip`] is the clipboard, on another thread.
 //! - [`data`] is what is in that drag, and [`stream`] the contents of its files.
 //!
 //! All of these threads are apartments of OLE that run a message loop and never wait for the
@@ -13,6 +14,7 @@
 
 mod card;
 mod catcher;
+pub mod clip;
 mod data;
 mod input;
 mod picture;

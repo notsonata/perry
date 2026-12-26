@@ -1,11 +1,13 @@
 //! The helper for files, `perry --files`: dragging files from one device to the other (ADR
-//! 0008). A process of its own, started by the app while that is switched on.
+//! 0008), and copying them and everything else that the service does not share (ADR 0012). A
+//! process of its own, started by the app while one of the two is switched on.
 //!
 //! - [`flow`] decides what happens to a drag, on both sides.
 //! - [`engine`] carries it out: it connects the flow with the service, the
 //!   other devices ([`link`]), the system ([`system`]) and the app (stdin and stdout).
 //! - [`catch`] decides how a drag is taken over, for the system's part, and [`contents`] reads
 //!   files for a system that asks for them.
+//! - [`clip`] is what is copied, and the clipboard.
 //! - [`early`] has the copies for apps that want them before the drop, and the folders for
 //!   files that an app here only promises. [`received`] writes those that are only described.
 //!
@@ -15,6 +17,7 @@
 //! Names and paths of files are never logged.
 
 mod catch;
+mod clip;
 // only Windows reads the contents by itself
 #[cfg_attr(not(windows), allow(dead_code))]
 mod contents;
@@ -41,14 +44,15 @@ use perry_tray::{control::ToFiles, paths};
 use tokio::sync::mpsc::UnboundedSender;
 
 #[cfg(target_os = "macos")]
-use self::macos::Mac as ThisSystem;
+use self::macos::{Mac as ThisSystem, clip::General as Clipboard};
 #[cfg(windows)]
-use self::windows::Windows as ThisSystem;
+use self::windows::{Windows as ThisSystem, clip::General as Clipboard};
 
 use crate::{
     child,
     helper::{self, service},
 };
+use clip::Watcher;
 use engine::{Engine, Options};
 
 /// After the app has closed the input, how long the helper may take to end in order. The app
@@ -134,6 +138,14 @@ fn start() -> io::Result<()> {
         // the socket is marked as background traffic, which makes way for input
         limit: RateLimit::default(),
         dropped_files: dropped_files.clone(),
+        copied_files: paths::copied_files(cfg!(windows), |key| std::env::var(key).ok()),
+        watch: Box::new({
+            let events = events.clone();
+            move |report| {
+                let events = events.clone();
+                Watcher::spawn(move || Clipboard::new(events), report)
+            }
+        }),
         connect: Box::new(|events| service::connect(move |event| events.service(event))),
     };
     let system = Arc::new(ThisSystem::new(events.clone(), dropped_files));

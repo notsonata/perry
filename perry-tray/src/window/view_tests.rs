@@ -1005,7 +1005,7 @@ fn syncing_ends_with_the_connection_to_the_service() {
 #[test]
 fn general_settings() {
     let mut window = on_page(Os::Mac, Page::General);
-    click(&mut window, "Share clipboard text");
+    click(&mut window, "Share clipboard");
     click(&mut window, "Open Perry at login");
     click(&mut window, "Open config file");
     click(&mut window, "Relaunch Perry");
@@ -1044,6 +1044,18 @@ fn general_settings() {
         ToApp::GrantInputMonitoring,
     ];
     assert_eq!(sent(&mut window), expected.map(Effect::App));
+}
+
+#[test]
+fn what_is_wrong_with_the_clipboard() {
+    let mut model = with_files(vec![], Some("No certificate."));
+    model.page = Page::General;
+    let mut window = open(model);
+    assert!(shows(&window, "Only short texts can be pasted right now"));
+    let off = ClipboardStatus::Disabled;
+    event(&mut window, FrontendEvent::ClipboardStatus(off));
+    window.run();
+    assert!(!shows(&window, "Only short texts can be pasted right now"));
 }
 
 fn with_files(transfers: Vec<Transfer>, problem: Option<&str>) -> Model {

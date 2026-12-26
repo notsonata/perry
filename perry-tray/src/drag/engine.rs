@@ -1,4 +1,6 @@
-//! Carries out what [`Flow`] decides, and copies the files.
+//! Carries out what [`Flow`] decides, and copies the files. [`clip`] does so for the clipboard.
+
+pub mod clip;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -30,7 +32,7 @@ use tokio::{
 use super::{
     Event as Any, Events,
     contents::{Listing, MAX_LISTED},
-    early::{self, Copies, Folder},
+    early::{self, Copies, Folder, Store},
     flow::{Drag, Flow, Input, Output},
     link::{self, Links},
     system::{
@@ -68,11 +70,15 @@ pub struct Options {
     pub limit: RateLimit,
     /// where copies go for apps that want them before the drop
     pub dropped_files: Option<PathBuf>,
+    /// and copies of what was copied on another device, for pasting it
+    pub copied_files: Option<PathBuf>,
+    pub watch: clip::Watch,
     pub connect: Box<dyn Fn(Events) -> io::Result<ipc::Reconnect> + Send>,
 }
 
 /// what tasks of the engine report
 pub enum Event {
+    Clip(clip::Event),
     /// our offer was made, or not
     Offered {
         drag: Drag,
@@ -240,6 +246,10 @@ pub struct Engine {
     /// the last ones that were dropped into an app, which may still ask for them otherwise
     kept: Option<(Drag, Copied)>,
     transfers: Transfers,
+
+    /// whether files may be dragged
+    drags: bool,
+    clips: clip::Clips,
 }
 
 impl Engine {
@@ -267,6 +277,8 @@ impl Engine {
             incoming: HashMap::new(),
             kept: None,
             transfers: Transfers::default(),
+            drags: true,
+            clips: clip::Clips::default(),
         }
     }
 
@@ -302,6 +314,7 @@ impl Engine {
         self.flow(Input::ServiceLost);
         self.request(FrontendRequest::FilesReady(None));
         self.outgoing.clear();
+        self.end_clips();
         for incoming in self.incoming.values() {
             incoming.offer.cancel();
         }
@@ -328,6 +341,10 @@ impl Engine {
                     Err(e) => self.set_problem(Some(format!("It cannot work: {e}."))),
                 },
             },
+            Any::App(ToFiles::Drag(drags)) => {
+                self.drags = drags;
+                self.welcome();
+            }
             Any::App(ToFiles::Cancel(id)) => self.cancel(id),
             // see `step`
             Any::AppGone => {}
@@ -461,7 +478,8 @@ impl Engine {
                 drag,
                 fingerprint: device,
             } => {
-                let reachable = self.session(&device).is_some();
+                let reachable =
+                    self.drags && self.session(&device).is_some() && self.takes_drags(&device);
                 self.flow(Input::AtEdge {
                     drag,
                     device,
@@ -473,6 +491,7 @@ impl Engine {
                 fingerprint: device,
             } => self.flow(Input::Arrived { drag, device }),
             FrontendEvent::DragCancelled { drag } => self.flow(Input::Cancelled { drag }),
+            FrontendEvent::ClipboardStatus(status) => self.clipboard(status),
             _ => {}
         }
     }
@@ -520,6 +539,7 @@ impl Engine {
                 identity,
                 self.options.listen,
                 self.allowed(),
+                self.hello(),
                 self.events.clone(),
             )
             .map_err(|e| e.to_string())
@@ -557,8 +577,17 @@ impl Engine {
                 if let Some(links) = &mut self.links {
                     links.lost(device, id);
                 }
+                self.parted(device, id);
             }
-            link::Event::Offer(offer) => self.offered(offer),
+            link::Event::Offer(offer) => match offer.copied() {
+                Some(copied) => self.clip_offered(offer, copied),
+                None => self.offered(offer),
+            },
+            link::Event::Message {
+                device,
+                id,
+                message,
+            } => self.message(device, id, message),
         }
     }
 
@@ -622,6 +651,9 @@ impl Engine {
 
     fn offered(&mut self, offer: IncomingOffer) {
         let (drag, device) = (offer.id(), offer.fingerprint().to_string());
+        if !self.drags {
+            return offer.refuse();
+        }
         if offer.summary().items as usize > MAX_ITEMS || self.incoming.contains_key(&drag) {
             log::warn!("refusing an offer of {}", device_names::short(&device));
             return offer.refuse();
@@ -750,6 +782,9 @@ impl Engine {
     // --- files that an app wants before the drop ---
 
     fn locate(&mut self, locate: Locate) {
+        if self.is_clip(locate.drag) {
+            return self.locate_clip(locate);
+        }
         let Locate { drag, item, done } = locate;
         let Some(early) = self.begin_early(drag) else {
             return done(None);
@@ -797,11 +832,16 @@ impl Engine {
             log::info!("an app wants files that are on the disk");
             let (tell_places, placed) = watch::channel(Vec::new());
             let (tell, copied) = watch::channel(None);
-            let (offer, base) = (incoming.offer.clone(), base.clone());
+            let offer = incoming.offer.clone();
+            let store = Store {
+                path: base.clone(),
+                keep: early::KEEP,
+                limit: early::LIMIT,
+            };
             let name = self.names.of(&incoming.device);
             let events = self.events.clone();
             tokio::spawn(async move {
-                let copies = Copies::make(offer, base, &name, |places| {
+                let copies = Copies::make(offer, store, &name, |places| {
                     tell_places.send_replace(places);
                 })
                 .await;
@@ -959,6 +999,9 @@ impl Engine {
 
     /// the target wants to read a file
     fn open(&mut self, open: Open) {
+        if self.is_clip(open.drag) {
+            return self.open_clip(open);
+        }
         if let Some(copied) = self.early(open.drag) {
             return self.open_early(open, copied);
         }
@@ -1176,6 +1219,7 @@ impl Engine {
 
     fn transfer(&mut self, event: Event) {
         match event {
+            Event::Clip(event) => self.clip(event),
             Event::Offered {
                 drag,
                 result: Ok(offer),
@@ -1292,6 +1336,7 @@ impl Engine {
 
     /// wanted by the user, in the window
     fn cancel(&mut self, drag: Drag) {
+        self.cancel_clip(drag);
         if self.outgoing.get(&drag).is_some_and(|o| o.dropped) {
             // not shown as running any more at once; the offer ends as it is dropped
             self.outgoing.remove(&drag);
@@ -1352,16 +1397,21 @@ impl Incoming {
 
     /// how many files and folders were chosen
     fn chosen(&self) -> (u32, u32) {
-        let items = self.offer.entries(0..self.offer.summary().items);
-        let folders = items.iter().filter(|item| item.folder).count() as u32;
-        (items.len() as u32 - folders, folders)
+        chosen(&self.offer)
     }
+}
+
+fn chosen(offer: &IncomingOffer) -> (u32, u32) {
+    let items = offer.entries(0..offer.summary().items);
+    let folders = items.iter().filter(|item| item.folder).count() as u32;
+    (items.len() as u32 - folders, folders)
 }
 
 /// Tells how the reading of a file has ended, once, and at the latest when it is dropped.
 struct Report {
     drag: Drag,
     entry: u32,
+    /// `None`: nobody wants to know, or it was told
     events: Option<Events>,
 }
 

@@ -19,7 +19,7 @@ impl SystemClipboard for Unsupported {
         match *self {}
     }
 
-    fn write_text(&mut self, _: &str) -> Result<(), WriteError> {
+    fn write_text(&mut self, _: &str) -> Result<i64, WriteError> {
         match *self {}
     }
 

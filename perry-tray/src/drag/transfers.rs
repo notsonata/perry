@@ -25,6 +25,8 @@ impl Transfers {
         receiving: bool,
         (files, folders): (u32, u32),
     ) {
+        // files from the clipboard may be tried again
+        self.0.retain(|transfer| transfer.id != id);
         self.0.push(Transfer {
             id,
             device,

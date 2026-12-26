@@ -2,6 +2,7 @@
 //!
 //! - [`catcher`] takes over a drag of the user: a nearly invisible window, and a release.
 //! - [`card`] goes on with a drag from another device: a card and a native drag.
+//! - [`clip`] is the clipboard.
 //! - [`promise`] is what is in that drag, and [`progress`] what Finder shows while it fills.
 //!
 //! AppKit is only used on the main thread. Everything there is in [`Main`], which is never
@@ -9,12 +10,13 @@
 
 mod card;
 mod catcher;
+pub mod clip;
 mod input;
 mod progress;
 mod promise;
 
 use std::{
-    cell::{Cell, OnceCell},
+    cell::{Cell, OnceCell, RefCell},
     path::{Path, PathBuf},
     ptr::NonNull,
     time::Duration,
@@ -49,6 +51,8 @@ struct Main {
     dropped_files: Option<PathBuf>,
     catcher: catcher::Catcher,
     cards: card::Cards,
+    /// what an app is told that pastes files which are not here yet
+    pasted: RefCell<Vec<Retained<clip::Provider>>>,
     /// The change count of the drag pasteboard when the button was last pressed. If it is
     /// still the same, what is on it is from an earlier drag.
     pressed: Cell<Option<isize>>,
@@ -115,6 +119,7 @@ impl Mac {
                 dropped_files,
                 catcher: catcher::Catcher::new(mtm),
                 cards: card::Cards::default(),
+                pasted: RefCell::default(),
                 pressed: Cell::new(None),
                 _monitor: monitor,
                 _activity: activity,

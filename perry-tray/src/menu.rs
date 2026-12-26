@@ -186,7 +186,7 @@ fn remedies(state: &State, health: &Health) -> Vec<Entry> {
     if disabled && !matches!(health, Health::Needs(_)) && *state.process() == Process::Adopted {
         entries.push(item("Try again", Action::TryAgain));
     }
-    // texts from the other machine still arrive
+    // what comes from the other machine still arrives
     if state.clipboard() == Some(ClipboardStatus::AccessDenied) {
         entries.push(item("Allow reading the clipboard…", Action::GrantClipboard));
     }
@@ -201,7 +201,7 @@ fn clipboard_entry(status: ClipboardStatus) -> Option<Entry> {
         ClipboardStatus::Enabled | ClipboardStatus::AccessDenied => true,
     };
     Some(Entry::Check {
-        label: "Share clipboard text".to_owned(),
+        label: "Share clipboard".to_owned(),
         checked: on,
         enabled: true,
         action: Action::ShareClipboard(!on),
@@ -459,7 +459,7 @@ mod tests {
             "No device connected",
             "-",
             "windows-pc (right)",
-            "Share clipboard text",
+            "Share clipboard",
             "-",
             "Stop",
             "Restart",
@@ -744,7 +744,7 @@ mod tests {
         };
         let check = |checked| {
             Some(Entry::Check {
-                label: "Share clipboard text".to_owned(),
+                label: "Share clipboard".to_owned(),
                 checked,
                 enabled: true,
                 action: Action::ShareClipboard(!checked),

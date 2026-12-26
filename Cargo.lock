@@ -4694,6 +4694,7 @@ dependencies = [
  "egui_kittest",
  "env_logger",
  "file-transfer",
+ "image",
  "input-event",
  "lan-mouse-ipc",
  "libc",

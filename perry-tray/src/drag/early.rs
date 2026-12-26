@@ -24,10 +24,14 @@ use super::{system::Unsaved, transfers};
 
 /// More than this is not copied before the drop: the user or the app has to wait for it.
 pub const LIMIT: u64 = 300_000_000;
+const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 /// how long copies stay that were dropped into an app
-const KEEP: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+pub const KEEP: Duration = DAY.saturating_mul(30);
+/// The same for files that were copied on another device: they can be pasted for so long. An app
+/// that takes files from the clipboard makes its own copies.
+pub const KEEP_COPIED: Duration = DAY;
 /// how old something unfinished has to be to come from a crash
-const LEFT: Duration = Duration::from_secs(24 * 60 * 60);
+const LEFT: Duration = DAY;
 /// Is written when everything is there. What was changed later than that is the user's work.
 const COMPLETE: &str = ".perry-complete";
 /// how exact the times of a file system may be
@@ -44,6 +48,16 @@ pub struct Copies {
     pub missing: u32,
 }
 
+/// Where copies are made, and for how long.
+#[derive(Clone, Debug)]
+pub struct Store {
+    pub path: PathBuf,
+    /// after that, they are removed when something new comes
+    pub keep: Duration,
+    /// more than this is not copied, in bytes
+    pub limit: u64,
+}
+
 /// A folder of Perry's own, which is removed with this, unless it is kept. Also for files that
 /// another program writes for a drag to the other device.
 pub struct Folder {
@@ -55,16 +69,17 @@ impl Copies {
     /// `placed` is told where they will be as soon as that is known.
     pub async fn make(
         offer: Arc<IncomingOffer>,
-        base: PathBuf,
+        store: Store,
         device: &str,
         placed: impl FnOnce(Vec<PathBuf>),
     ) -> Result<Self, Unsaved> {
         let failed = |e| transfers::failed(&e, device);
         let summary = offer.complete().await.map_err(failed)?;
-        if summary.bytes > LIMIT {
+        if summary.bytes > store.limit {
             return Err(Unsaved::Failed("they are too large for that".to_owned()));
         }
-        let folder = blocking(move || Folder::new(&base)).await.map_err(failed)?;
+        let folder = blocking(move || Folder::new(&store.path, store.keep));
+        let folder = folder.await.map_err(failed)?;
         let mut saving = JoinSet::new();
         let entries = offer.entries(0..summary.items).into_iter();
         let places: Vec<_> = entries.map(|entry| folder.path.join(entry.name)).collect();
@@ -126,9 +141,10 @@ impl Copies {
 }
 
 impl Folder {
-    pub fn new(base: &Path) -> io::Result<Self> {
+    /// `keep`: how long others there are kept
+    pub fn new(base: &Path, keep: Duration) -> io::Result<Self> {
         fs::create_dir_all(base)?;
-        sweep(base, SystemTime::now());
+        sweep(base, keep, SystemTime::now());
         let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
         let path = base.join(now.unwrap_or_default().as_nanos().to_string());
         fs::create_dir(&path)?;
@@ -183,7 +199,7 @@ fn remove(path: &Path) {
 
 /// Removes old copies, but nothing that was changed or added by the user, and nothing that is
 /// not from here.
-fn sweep(base: &Path, now: SystemTime) {
+pub fn sweep(base: &Path, keep: Duration, now: SystemTime) {
     let Ok(entries) = fs::read_dir(base) else {
         return;
     };
@@ -193,18 +209,18 @@ fn sweep(base: &Path, now: SystemTime) {
             .to_str()
             .is_some_and(|name| name.bytes().all(|b| b.is_ascii_digit()));
         let is_folder = entry.file_type().is_ok_and(|kind| kind.is_dir());
-        if is_ours && is_folder && is_old(&path, now).unwrap_or(false) {
+        if is_ours && is_folder && is_old(&path, keep, now).unwrap_or(false) {
             remove(&path);
         }
     }
 }
 
-fn is_old(folder: &Path, now: SystemTime) -> io::Result<bool> {
+fn is_old(folder: &Path, keep: Duration, now: SystemTime) -> io::Result<bool> {
     let age = |time: SystemTime| now.duration_since(time).unwrap_or_default();
     match folder.join(COMPLETE).symlink_metadata() {
         Ok(complete) => {
             let complete = complete.modified()?;
-            Ok(age(complete) > KEEP && !is_changed(folder, complete + EXACT)?)
+            Ok(age(complete) > keep && !is_changed(folder, complete + EXACT)?)
         }
         Err(e) if e.kind() == ErrorKind::NotFound => {
             Ok(age(folder.symlink_metadata()?.modified()?) > LEFT)
@@ -265,7 +281,7 @@ mod tests {
             set_modified(&folder, now - day * complete.unwrap_or(changed));
         }
         fs::write(base.path().join("6"), "a file").unwrap();
-        sweep(base.path(), now);
+        sweep(base.path(), KEEP, now);
         let left = fs::read_dir(base.path()).unwrap();
         let mut left: Vec<_> = left.map(|entry| entry.unwrap().file_name()).collect();
         left.sort();

@@ -1,6 +1,11 @@
-use super::{Access, MAX_UNITS, ReadText, SystemClipboard, WriteError};
+use super::{Access, FROM_HELPER, MAX_UNITS, ReadText, SystemClipboard, WriteError};
 use crate::text::{normalize, with_crlf};
-use clipboard_win::{Clipboard, formats::CF_UNICODETEXT, options::NoClear, raw};
+use clipboard_win::{
+    Clipboard,
+    formats::{CF_HDROP, CF_UNICODETEXT},
+    options::NoClear,
+    raw,
+};
 
 /// attempts to open the clipboard, 5 ms apart; the caller tries again later
 const ATTEMPTS: usize = 5;
@@ -39,7 +44,11 @@ impl SystemClipboard for General {
         if raw::count_formats().is_none_or(|count| count == 0) {
             return ReadText::Empty;
         }
-        if !raw::is_format_avail(CF_UNICODETEXT) {
+        // files, and all that comes from the helper for them, are its business
+        let is_for_helper = raw::is_format_avail(CF_HDROP)
+            || raw::register_format(FROM_HELPER)
+                .is_some_and(|format| raw::is_format_avail(format.get()));
+        if is_for_helper || !raw::is_format_avail(CF_UNICODETEXT) {
             return ReadText::Other;
         }
         match raw::size(CF_UNICODETEXT) {

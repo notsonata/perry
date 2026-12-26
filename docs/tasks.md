@@ -240,6 +240,16 @@ Also fixed, to be tested on the PC: a drag could leave the PC's screen, and what
 - **Files**: input-stream/, input-emulation/, input-capture/
 - **Status**: Active
 
+### [P1] Everything in the clipboard, in both directions
+
+Asked for 2026-12-26: "make everything in clipboard transferrable. files, images, etc." Design: [ADR 0012](decisions/0012-clipboard-everything.md).
+
+To check on the machines, in both directions: an image from a browser and a screenshot; formatted text into a word processor, and the same copy into a plain text field; a text of more than 1 MB; one file, several files and a folder; files of more than 300 MB, which are only fetched when they are pasted; copying something else while files are on their way; copying on one device right after the other; what is received is not listed under Win+V; the switch off at either end; dragging off and the clipboard on, and the other way round. On the Mac see whether something asks for large files right after they are copied, without anybody pasting them (the log says "the files are pasted, so they are copied now").
+
+- **Files**: file-transfer/, clipboard-sync/, perry-tray/src/drag/{clip,engine,macos,windows}/, perry-tray/src/{files_host,app}.rs
+- **Context**: Only plain text of up to 1 MB was shared so far.
+- **Status**: Active (built and unit-tested 2026-12-26)
+
 ### [P1] Clipboard text in both directions
 
 Asked for 2026-12-15. Design: [ADR 0004](decisions/0004-clipboard-text.md).

@@ -21,7 +21,7 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 use tokio::{
     runtime::Handle,
@@ -44,6 +44,8 @@ type Pulled = (u32, Result<(), Error>);
 struct Incoming {
     shared: Arc<Shared>,
     id: u64,
+    /// see [`IncomingOffer::copied`]
+    age: Option<(Duration, SystemTime)>,
     state: State,
     manifest: Mutex<Manifest>,
     summary: watch::Sender<Summary>,
@@ -80,7 +82,7 @@ pub struct SavedItem {
 /// Runs an offer from after its greeting to its end.
 pub(crate) async fn run(
     shared: Arc<Shared>,
-    id: u64,
+    (id, age): (u64, Option<(Duration, SystemTime)>),
     offers: mpsc::Sender<IncomingOffer>,
     mut send: SendStream,
     mut recv: RecvStream,
@@ -89,6 +91,7 @@ pub(crate) async fn run(
         state: State::new(&shared.token),
         shared,
         id,
+        age,
         manifest: Mutex::default(),
         summary: watch::Sender::new(Summary::default()),
         dropped: watch::Sender::new(false),
@@ -382,6 +385,15 @@ impl IncomingOffer {
     /// as chosen by the sender, see [`Session::offer_as`](crate::Session::offer_as)
     pub fn id(&self) -> u64 {
         self.0.id
+    }
+
+    /// When the files were copied, for an offer with [`OfferOptions::copied`], by the clock of
+    /// this device.
+    ///
+    /// [`OfferOptions::copied`]: crate::OfferOptions::copied
+    pub fn copied(&self) -> Option<SystemTime> {
+        let (age, begun) = self.0.age?;
+        Some(begun.checked_sub(age).unwrap_or(SystemTime::UNIX_EPOCH))
     }
 
     /// How much it is. The number of items is final, and the rest if it is complete.

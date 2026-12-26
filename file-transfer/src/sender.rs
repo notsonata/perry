@@ -14,7 +14,7 @@ use std::{
     io::{self, Read},
     path::PathBuf,
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use tokio::{
     runtime::Handle,
@@ -38,6 +38,9 @@ pub struct OfferOptions {
     /// something in between.
     pub idle: Duration,
     pub limit: RateLimit,
+    /// The files were copied at this time, and not dragged. The peer is told so, and may pull
+    /// them any number of times, as they can be pasted again.
+    pub copied: Option<SystemTime>,
 }
 
 impl Default for OfferOptions {
@@ -46,6 +49,7 @@ impl Default for OfferOptions {
             expires: Duration::from_secs(2 * 60),
             idle: Duration::from_secs(10 * 60),
             limit: RateLimit::default(),
+            copied: None,
         }
     }
 }
@@ -281,8 +285,14 @@ impl Outgoing {
 
     /// Returns only if something goes wrong.
     async fn announce(self: &Arc<Self>, send: &mut SendStream, first: Vec<u8>) -> End {
-        let mut message = vec![wire::OFFER];
+        let mut message = Vec::with_capacity(first.len() + 32);
+        message.push(self.options.copied.map_or(wire::OFFER, |_| wire::COPIED));
         message.extend(self.id.to_be_bytes());
+        if let Some(copied) = self.options.copied {
+            let age = SystemTime::now().duration_since(copied).unwrap_or_default();
+            let age = u64::try_from(age.as_millis()).unwrap_or(u64::MAX);
+            message.extend(age.to_be_bytes());
+        }
         message.extend(first);
         message.push(wire::ITEMS_LISTED);
         if let Err(e) = send.write_all(&message).await {
@@ -395,8 +405,15 @@ impl Outgoing {
             source.cloned().zip(location).ok_or(code::NO_SUCH_FILE)?
         };
         match lock(&self.pulls).entry(entry) {
+            hash_map::Entry::Occupied(mut last)
+                if self.options.copied.is_some() && *last.get() == Pull::Finished =>
+            {
+                last.insert(Pull::Running);
+            }
             hash_map::Entry::Occupied(_) => return Err(code::ALREADY_SENT),
-            hash_map::Entry::Vacant(vacant) => vacant.insert(Pull::Running),
+            hash_map::Entry::Vacant(vacant) => {
+                vacant.insert(Pull::Running);
+            }
         };
         self.running.send_modify(|running| *running += 1);
         let mut running = Running {

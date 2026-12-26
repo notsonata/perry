@@ -13,7 +13,7 @@ use std::{
 };
 
 use file_transfer::RateLimit;
-use lan_mouse_ipc::{FrontendEvent, FrontendRequest, HelperPeer};
+use lan_mouse_ipc::{ClipboardStatus, FrontendEvent, FrontendRequest, HelperPeer};
 use peer_link::Identity;
 use perry_tray::control::{FromFiles, ToFiles, Transfer, TransferState};
 use tempfile::TempDir;
@@ -28,8 +28,12 @@ use tokio::{
 
 use super::{
     Event, Events,
+    clip::{
+        Content, Kind, Watcher,
+        tests::{FakeBoard, html},
+    },
     contents::Listing,
-    early::Folder,
+    early::{Folder, KEEP},
     engine::{Engine, Options},
     flow::Drag,
     system::{
@@ -86,6 +90,9 @@ struct Device {
     folder: TempDir,
     /// for apps that want the files before the drop
     copies: TempDir,
+    clipboard: FakeBoard,
+    /// for what was copied on another device
+    copied: TempDir,
     engine: JoinHandle<()>,
 }
 
@@ -112,12 +119,22 @@ impl Device {
             progress: progress.clone(),
         };
         let copies = tempfile::tempdir().unwrap();
+        let copied = tempfile::tempdir().unwrap();
+        let clipboard = FakeBoard::default();
         let options = Options {
             certificate: Box::new(identity),
             listen: SocketAddr::from(([127, 0, 0, 1], 0)),
             announce: true,
             limit: RateLimit::new(Some(RATE)),
             dropped_files: Some(copies.path().to_owned()),
+            copied_files: Some(copied.path().to_owned()),
+            watch: Box::new({
+                let clipboard = clipboard.clone();
+                move |report| {
+                    let clipboard = clipboard.clone();
+                    Watcher::spawn(move || Ok(clipboard), report)
+                }
+            }),
             connect: Box::new(|_| Err(io::ErrorKind::Unsupported.into())),
         };
         let app_side = Box::new(move |message| {
@@ -136,6 +153,8 @@ impl Device {
             port: 0,
             folder: tempfile::tempdir().unwrap(),
             copies,
+            clipboard,
+            copied,
             engine,
         }
     }
@@ -464,7 +483,7 @@ async fn files_and_folders_are_dragged_to_the_other_device() {
 async fn files_that_were_only_written_for_the_drag_go_with_it() {
     for dropped in [true, false] {
         let (mut source, mut target) = pair().await;
-        let folder = Folder::new(source.copies.path()).unwrap();
+        let folder = Folder::new(source.copies.path(), KEEP).unwrap();
         let picture = folder.path().join("picture.png");
         fs::write(&picture, "pixels").unwrap();
         let paths = vec![picture.clone()];
@@ -493,7 +512,7 @@ async fn files_that_were_written_too_late_are_removed() {
     source.system(system::Event::NotCaught { drag: DRAG });
     let leave = FrontendRequest::LeaveDrag { drag: DRAG };
     assert_eq!(source.request().await, leave);
-    let folder = Folder::new(source.copies.path()).unwrap();
+    let folder = Folder::new(source.copies.path(), KEEP).unwrap();
     let paths = vec![folder.path().join("picture.png")];
     source.system(system::Event::Caught {
         drag: DRAG,
@@ -1110,4 +1129,208 @@ async fn files_that_take_too_long_are_only_copied_after_the_drop() {
     target.transfer(|transfer| transfer.is_running()).await;
     drop(source);
     assert!(soon(saved).await.unwrap().is_err());
+}
+
+// --- the clipboard ---
+
+/// until the clipboard is like this
+async fn until(device: &Device, wanted: impl Fn(&FakeBoard) -> bool) {
+    soon(async {
+        while !wanted(&device.clipboard) {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+}
+
+fn has(content: Content) -> impl Fn(&FakeBoard) -> bool {
+    move |board| board.received().as_ref() == Some(&content)
+}
+
+fn has_files(board: &FakeBoard) -> bool {
+    board.kind() == Kind::Own && !board.lock().files.is_empty()
+}
+
+/// Two devices that share the clipboard.
+async fn sharing() -> (Device, Device) {
+    let (a, b) = pair().await;
+    for device in [&a, &b] {
+        device.service(FrontendEvent::ClipboardStatus(ClipboardStatus::Enabled));
+    }
+    // it has begun; what is there before that is not shared
+    sleep(Duration::from_millis(300)).await;
+    (a, b)
+}
+
+/// The number of folders with copies of what was copied elsewhere.
+fn folders(device: &Device) -> usize {
+    fs::read_dir(device.copied.path()).unwrap().count()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_copied_can_be_pasted_on_the_other_device() {
+    let (a, b) = sharing().await;
+    a.clipboard.copy(html("one"));
+    until(&b, has(html("one"))).await;
+    let image = Content {
+        png: Some(vec![7; 3_000_000]),
+        ..Default::default()
+    };
+    b.clipboard.copy(image.clone());
+    until(&a, has(image)).await;
+    // it does not come back
+    sleep(Duration::from_millis(800)).await;
+    assert_eq!(b.clipboard.kind(), Kind::Copied);
+
+    b.clipboard.mark(Kind::Empty);
+    until(&a, |board| board.received().is_none()).await;
+    assert_eq!(a.clipboard.kind(), Kind::Own);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_that_are_copied_are_on_the_other_device_soon() {
+    let (a, b) = sharing().await;
+    let (file, folder) = (a.path("ä.txt"), a.path("folder"));
+    fs::write(&file, "text").unwrap();
+    fs::create_dir_all(folder.join("deep")).unwrap();
+    fs::write(folder.join("deep/file"), vec![b'x'; 300_000]).unwrap();
+    b.clipboard.copy(html("before"));
+    sleep(Duration::from_millis(600)).await;
+    a.clipboard.copy_files(vec![file, folder]);
+    until(&b, has_files).await;
+    let paths = b.clipboard.lock().files.clone();
+    assert_eq!(paths.len(), 2);
+    assert!(paths[0].starts_with(b.copied.path()));
+    assert_eq!(fs::read(&paths[0]).unwrap(), b"text");
+    assert_eq!(fs::read(paths[1].join("deep/file")).unwrap().len(), 300_000);
+
+    // the next ones; those from before may still be used by the app they were pasted into
+    a.clipboard.copy_files(vec![a.path("ä.txt")]);
+    until(&b, |board| board.lock().files.len() == 1).await;
+    sleep(Duration::from_millis(100)).await;
+    assert_eq!(folders(&b), 2);
+    assert!(paths[0].exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn something_that_is_copied_later_replaces_files_on_their_way() {
+    let (mut a, mut b) = sharing().await;
+    // on the device that they come to
+    a.clipboard.copy_files(vec![a.large("large", 20 * RATE)]);
+    let running = b.transfer(Transfer::is_running).await;
+    assert!(running.receiving);
+    assert_eq!((running.device.as_str(), running.files), ("Mac", 1));
+    // what was there is not pasted instead
+    assert_eq!(b.clipboard.kind(), Kind::Own);
+    b.clipboard.copy(html("mine"));
+    let over = b.over().await;
+    assert!(matches!(over.state, TransferState::Cancelled { .. }));
+    until(&a, has(html("mine"))).await;
+    assert_eq!(b.clipboard.kind(), Kind::Copied);
+
+    // and on the one that they come from
+    a.clipboard.copy_files(vec![a.path("large")]);
+    b.transfer(Transfer::is_running).await;
+    a.clipboard.copy(html("other"));
+    until(&b, has(html("other"))).await;
+    b.over().await;
+    soon(async {
+        while folders(&b) > 0 {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    assert!(a.app.try_recv().is_ok(), "only that there is no problem");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn large_files_are_copied_when_they_are_pasted() {
+    let (a, mut b) = sharing().await;
+    let large = a.large("large", 400_000_000);
+    fs::write(a.path("small"), "text").unwrap();
+    a.clipboard.copy_files(vec![large, a.path("small")]);
+    until(&b, |board| board.lock().later.is_some()).await;
+    let later = b.clipboard.lock().later.clone().unwrap();
+    assert_eq!(later.items.len(), 2);
+    assert_eq!(later.listing.bytes(), 400_000_004);
+
+    // by a system that reads them itself, any number of times
+    for _ in 0..2 {
+        let (told, tell) = oneshot::channel();
+        b.system(system::Event::Open(Open {
+            drag: later.id,
+            entry: 1,
+            done: Box::new(move |contents| {
+                let _ = told.send(contents);
+            }),
+        }));
+        let contents = soon(tell).await.unwrap();
+        let (bytes, result) = read(contents.ok().unwrap()).await;
+        assert_eq!((&bytes[..], result), (&b"text"[..], Ok(())));
+    }
+
+    // by one that wants to have them on the disk, where the user gives up
+    let (told, tell) = oneshot::channel();
+    b.system(system::Event::Locate(Locate {
+        drag: later.id,
+        item: 0,
+        done: Box::new(move |path| {
+            let _ = told.send(path);
+        }),
+    }));
+    let running = b.transfer(Transfer::is_running).await;
+    assert_eq!(running.id, later.id);
+    let _ = b.events.0.send(Event::App(ToFiles::Cancel(running.id)));
+    assert_eq!(soon(tell).await.unwrap(), None);
+    let over = b.over().await;
+    assert!(matches!(over.state, TransferState::Cancelled { .. }));
+    until(&b, |board| board.lock().later.is_none()).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn what_was_copied_while_nobody_was_there_comes_later() {
+    let (mut a, mut b) = (Device::start("Mac"), Device::start("Studio"));
+    a.connect(&[&b]).await;
+    b.connect(&[&a]).await;
+    let enabled = FrontendEvent::ClipboardStatus(ClipboardStatus::Enabled);
+    a.service(enabled.clone());
+    b.service(enabled);
+    sleep(Duration::from_millis(300)).await;
+    fs::write(a.path("file"), "text").unwrap();
+    a.clipboard.copy_files(vec![a.path("file")]);
+    sleep(Duration::from_millis(600)).await;
+    a.service(FrontendEvent::FilesPeers(vec![b.peer(0)]));
+    b.service(FrontendEvent::FilesPeers(vec![a.peer(a.port)]));
+    until(&b, has_files).await;
+    // after the connection was lost, nothing comes twice
+    a.allow(&[]);
+    sleep(Duration::from_millis(300)).await;
+    a.allow(&[&b]);
+    sleep(Duration::from_millis(1500)).await;
+    assert!(has_files(&b.clipboard));
+    assert_eq!(folders(&b), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_switch_only_counts_for_what_it_says() {
+    let (mut a, mut b) = sharing().await;
+    fs::write(a.path("file"), "text").unwrap();
+    // no dragging; the clipboard goes on
+    let _ = b.events.0.send(Event::App(ToFiles::Drag(false)));
+    sleep(Duration::from_millis(300)).await;
+    assert!(!a.at_edge(&b).await, "it is not welcome there");
+    assert!(!b.at_edge(&a).await);
+    a.clipboard.copy(html("one"));
+    until(&b, has(html("one"))).await;
+
+    // no clipboard; dragging goes on
+    let _ = b.events.0.send(Event::App(ToFiles::Drag(true)));
+    b.service(FrontendEvent::ClipboardStatus(ClipboardStatus::Disabled));
+    sleep(Duration::from_millis(300)).await;
+    a.clipboard.copy(html("two"));
+    b.clipboard.copy(html("three"));
+    sleep(Duration::from_millis(1200)).await;
+    assert_eq!(a.clipboard.kind(), Kind::Copied);
+    assert!(b.clipboard.kind() == Kind::Copied);
+    assert!(a.at_edge(&b).await);
 }

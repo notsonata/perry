@@ -85,10 +85,6 @@ impl<P: Pending, M: DeserializeOwned + Send + 'static> HelperHost<P, M> {
         self.backoff = Backoff::new(first, longest);
     }
 
-    pub fn is_enabled(&self) -> bool {
-        self.enabled
-    }
-
     #[cfg(all(test, unix))]
     pub fn is_running(&self) -> bool {
         self.helper.is_some()

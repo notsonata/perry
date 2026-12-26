@@ -305,7 +305,7 @@ impl App {
             Err(e) => self.report_error(format!("cannot locate the service: {e}")),
         }
         self.files
-            .set_enabled(FILES_AVAILABLE && self.settings.drag_files);
+            .set_drag(FILES_AVAILABLE && self.settings.drag_files);
         self.media.set(self.settings.sound.clone());
         #[cfg(target_os = "macos")]
         self.watch_permissions();
@@ -601,7 +601,7 @@ impl App {
 
     fn set_drag_files(&mut self, enabled: bool) {
         self.change_settings(|settings| settings.drag_files = enabled);
-        self.files.set_enabled(enabled);
+        self.files.set_drag(enabled);
     }
 
     fn set_sound(&mut self, change: impl FnOnce(&mut SoundSettings)) {
@@ -734,6 +734,12 @@ impl App {
             ipc::Message::Event { session, event } if self.state.is_current(session) => {
                 log_event(&event);
                 self.state.apply(*event);
+                // while there is no service, it stays as it was
+                if let Some(status) = self.state.clipboard().filter(|_| FILES_AVAILABLE) {
+                    use lan_mouse_ipc::ClipboardStatus::{AccessDenied, Enabled};
+                    let shared = matches!(status, Enabled | AccessDenied);
+                    self.files.set_clipboard(shared);
+                }
             }
             ipc::Message::Disconnected { session } if self.state.is_current(session) => {
                 self.disconnected();

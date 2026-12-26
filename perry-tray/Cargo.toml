@@ -34,6 +34,8 @@ eframe = { version = "0.35", default-features = false, features = [
 ] }
 env_logger = "0.11"
 file-transfer = { path = "../file-transfer", version = "0.1.0" }
+# images in the clipboard: PNG between the devices, bitmaps on Windows
+image = { version = "0.25", default-features = false, features = ["bmp", "png"] }
 peer-link = { path = "../peer-link", version = "0.1.0" }
 rtrb = "0.4.1"
 sound-stream = { path = "../sound-stream", version = "0.1.0" }
@@ -165,6 +167,10 @@ rfd = { version = "0.18", default-features = false }
 signal-hook = "0.4"
 # the version eframe uses, for the option it has only on macOS
 winit = { version = "0.30", default-features = false }
+
+[target.'cfg(windows)'.dev-dependencies]
+# a clipboard of its own for a test
+windows = { version = "0.62.2", features = ["Win32_System_StationsAndDesktops"] }
 
 [target.'cfg(windows)'.dependencies]
 # OLE for dragging files, which windows-sys has no interfaces for; the version tao uses
