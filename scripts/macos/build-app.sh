@@ -14,7 +14,7 @@
 # "Perry Local Code Signing" identity made by create-signing-identity.sh, so
 # the designated requirement (and with it the macOS privacy grants) stays the
 # same across rebuilds. Contents/Resources/AppIcon.icns is made from
-# design/icons/platypus/app-icon-1024.png with sips and iconutil.
+# design/icons/platypus-menubar-2/app-icon-1024.png with sips and iconutil.
 set -euo pipefail
 
 BUNDLE_ID="io.github.notsonata.perry"
@@ -485,8 +485,9 @@ printf 'APPL????' >"$app/Contents/PkgInfo"
 plutil -lint "$app/Contents/Info.plist" >/dev/null
 
 # Make the app icon of the bundle, AppIcon.icns, from a 1024 px square PNG using
-# only the tools macOS has: the ten sizes of an .iconset are scaled with sips and
-# packed by iconutil. The scratch .iconset lives in $build_dir.
+# only the tools macOS has: the sizes of an .iconset are scaled with sips and
+# packed by iconutil. There are none below 128 px: since macOS 26 the system puts
+# such small pictures in a grey frame, and it scales the larger ones well. The scratch .iconset lives in $build_dir.
 make_icns() {
     local src="$1" out="$2" iconset="$build_dir/AppIcon.iconset"
     local size scale name px width height
@@ -501,7 +502,7 @@ make_icns() {
         exit 1
     fi
     mkdir -p "$iconset" "${out%/*}"
-    for size in 16 32 128 256 512; do
+    for size in 128 256 512; do
         for scale in 1 2; do
             px=$((size * scale))
             name="icon_${size}x${size}"
@@ -521,7 +522,7 @@ make_icns() {
 }
 
 echo "==> app icon"
-make_icns "$repo_root/design/icons/platypus/app-icon-1024.png" \
+make_icns "$repo_root/design/icons/platypus-menubar-2/app-icon-1024.png" \
     "$app/Contents/Resources/AppIcon.icns"
 
 # Inner code first, then the bundle (which seals Contents/MacOS/lan-mouse).

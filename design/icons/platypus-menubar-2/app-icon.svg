@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="plate" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#252A33"/>
+      <stop offset="100%" stop-color="#14171C"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.05"/>
+    </linearGradient>
+  </defs>
+  <path
+    d="M328,100 H696 C800,100 852,100 888,136 C924,172 924,224 924,328 V696 C924,800 924,852 888,888 C852,924 800,924 696,924 H328 C224,924 172,924 136,888 C100,852 100,800 100,696 V328 C100,224 100,172 136,136 C172,100 224,100 328,100 Z"
+    fill="url(#plate)"
+  />
+  <path
+    d="M328,102 H696 C799,102 850.5,102 886.2,137.8 C922,173.5 922,225 922,328 V696 C922,799 922,850.5 886.2,886.2 C850.5,922 799,922 696,922 H328 C225,922 173.5,922 137.8,886.2 C102,850.5 102,799 102,696 V328 C102,225 102,173.5 137.8,137.8 C173.5,102 225,102 328,102 Z"
+    fill="none"
+    stroke="url(#rim)"
+    stroke-width="4"
+  />
+  <g transform="translate(133.1, 132.3) scale(1.4831)">
+    <path d="M357,133 L392,179 H478 A46,46 0 0 1 432,225 H377 L348,256 V351.5 L376,361 L385,379 H323.5 L293.5,316 L260,352 H283.5 L296.5,379 H131.5 L45.9,292.6 A44,44 0 1 1 117.2,243.6 L156,330 V278 L288.5,133 Z" fill="#F4F0E8"/>
+    <circle cx="334.5" cy="180" r="17" fill="#1D2128"/>
+  </g>
+</svg>
