@@ -1,16 +1,14 @@
 use std::{sync::mpsc, time::SystemTime};
 
 use file_transfer::Entry;
-use windows::Win32::{
-    System::{
-        Com::IStream,
-        Ole::OleGetClipboard,
-        StationsAndDesktops::{
-            CreateDesktopW, CreateWindowStationW, DESKTOP_CONTROL_FLAGS, GetProcessWindowStation,
-            HDESK, SetProcessWindowStation, SetThreadDesktop,
-        },
+use windows::Win32::System::{
+    Com::IStream,
+    Ole::OleGetClipboard,
+    StationsAndDesktops::{
+        CreateDesktopW, CreateWindowStationW, DESKTOP_CONTROL_FLAGS, GetProcessWindowStation,
+        GetUserObjectInformationW, HDESK, HWINSTA, SetProcessWindowStation, SetThreadDesktop,
+        UOI_NAME,
     },
-    UI::WindowsAndMessaging::CWF_CREATE_ONLY,
 };
 use windows_core::w;
 
@@ -168,17 +166,37 @@ fn everything_is_written_as_windows_has_it() {
     assert!(parts(&Put::Nothing).ok().unwrap().is_empty());
 }
 
-/// Gives this process a clipboard of its own, with the window station that belongs to it, and
-/// this thread a desktop in there. The clipboard of the user is never touched.
+fn name_of(station: HWINSTA) -> String {
+    let mut name = [0u16; 256];
+    let size = size_of_val(&name) as u32;
+    // SAFETY: it is open, and the size is that of the buffer
+    unsafe {
+        let name = Some(name.as_mut_ptr().cast());
+        GetUserObjectInformationW(HANDLE(station.0), UOI_NAME, name, size, None)
+    }
+    .unwrap();
+    let length = name.iter().position(|unit| *unit == 0).unwrap();
+    String::from_utf16_lossy(&name[..length])
+}
+
+/// Gives this process another clipboard, with the window station that belongs to it, and this
+/// thread a desktop in there. The clipboard of the user is never touched. Only administrators
+/// may choose a name, so it is the station without windows that Windows has for each login,
+/// which may exist already.
 fn own_clipboard() -> usize {
     // SAFETY: plain calls; both stay open until the process ends
     unsafe {
         let before = GetProcessWindowStation().unwrap();
-        let station = CreateWindowStationW(None, CWF_CREATE_ONLY, GENERIC_ALL, None);
-        let station = station.expect("a window station of its own");
-        assert_ne!(station.0, before.0);
+        let station = CreateWindowStationW(None, 0, GENERIC_ALL, None);
+        let station = station.expect("another window station");
+        for of_the_user in ["WinSta0".to_owned(), name_of(before)] {
+            assert!(!name_of(station).eq_ignore_ascii_case(&of_the_user));
+        }
         SetProcessWindowStation(station).unwrap();
-        assert_eq!(GetProcessWindowStation().unwrap().0, station.0);
+        assert_eq!(
+            name_of(GetProcessWindowStation().unwrap()),
+            name_of(station)
+        );
         let flags = DESKTOP_CONTROL_FLAGS(0);
         let desktop = CreateDesktopW(w!("perry-test"), None, None, flags, GENERIC_ALL, None);
         let desktop = desktop.unwrap();
@@ -193,6 +211,11 @@ fn own_clipboard() -> usize {
 #[ignore = "needs a process of its own"]
 fn a_real_clipboard() {
     let desktop = own_clipboard();
+    {
+        let _opened = Opened::new().ok().unwrap();
+        // SAFETY: it is open
+        unsafe { EmptyClipboard() }.unwrap();
+    }
     let (tell, told) = mpsc::channel();
     let events = engine();
     let watcher = Watcher::spawn(

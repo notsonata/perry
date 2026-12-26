@@ -6,7 +6,7 @@ use std::{
     collections::HashSet,
     fs,
     future::Future,
-    io::Read,
+    io::{ErrorKind, Read},
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime},
 };
@@ -80,7 +80,12 @@ fn temp() -> TempDir {
 /// everything below a folder, with contents; folders end with "/"
 fn tree(folder: &Path) -> Vec<(String, Vec<u8>)> {
     fn add(folder: &Path, prefix: &str, tree: &mut Vec<(String, Vec<u8>)>) {
-        for entry in fs::read_dir(folder).unwrap() {
+        let entries = match fs::read_dir(folder) {
+            // removed since it was listed
+            Err(e) if e.kind() == ErrorKind::NotFound && !prefix.is_empty() => return,
+            entries => entries.unwrap(),
+        };
+        for entry in entries {
             let entry = entry.unwrap();
             let name = format!("{prefix}{}", entry.file_name().to_str().unwrap());
             if entry.file_type().unwrap().is_dir() {
