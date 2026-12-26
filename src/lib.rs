@@ -15,5 +15,6 @@ mod files;
 mod listen;
 #[cfg(windows)]
 pub mod logging;
+mod search;
 pub mod service;
 mod settings_sync;

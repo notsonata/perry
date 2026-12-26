@@ -186,6 +186,20 @@ impl ClientManager {
         }
     }
 
+    /// The device was found at an address the user does not know about. It is used until
+    /// another one is found or the user changes the addresses. Returns whether that is news.
+    pub(crate) fn set_found_ip(&self, handle: ClientHandle, ip: IpAddr) -> bool {
+        if self.get_ips(handle).is_none_or(|ips| ips.contains(&ip)) {
+            return false;
+        }
+        // forgets the one before
+        self.update_ips(handle);
+        if let Some((_, s)) = self.clients.borrow_mut().get_mut(handle as usize) {
+            s.ips.insert(ip);
+        }
+        true
+    }
+
     /// update the hostname of the given client
     /// this automatically clears the active ip address and ips from dns
     pub fn set_hostname(&self, handle: ClientHandle, hostname: Option<String>) -> bool {
@@ -351,5 +365,27 @@ impl ClientManager {
             .borrow()
             .get(handle as usize)
             .map(|(_, s)| s.ips.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_last_address_a_device_was_found_at_is_kept() {
+        let manager = ClientManager::default();
+        let handle = manager.add_client();
+        let ip = |last| IpAddr::from([192, 0, 2, last]);
+        manager.set_fix_ips(handle, vec![ip(1)]);
+        manager.set_dns_ips(handle, vec![ip(2)]);
+        assert!(!manager.set_found_ip(handle, ip(1)));
+        assert!(!manager.set_found_ip(handle, ip(2)));
+        assert!(manager.set_found_ip(handle, ip(3)));
+        assert!(!manager.set_found_ip(handle, ip(3)));
+        assert!(manager.set_found_ip(handle, ip(4)));
+        let ips = manager.get_ips(handle).unwrap();
+        assert_eq!(ips, HashSet::from([ip(1), ip(2), ip(4)]));
+        assert!(!manager.set_found_ip(handle + 1, ip(5)));
     }
 }

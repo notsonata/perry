@@ -202,6 +202,13 @@ Asked for 2026-12-16: two-word names instead of addresses and codes, the same on
 - **Files**: src/{config,client,service,connect}.rs, lan-mouse-ipc, perry-tray/
 - **Status**: Active
 
+Finding a device again was built on 2026-12-26 ([ADR 0009](decisions/0009-finding-devices.md)): `src/search.rs`, `connect_any` in `src/connect.rs`, `ClientManager::set_found_ip`.
+
+To check with the user on the real machines:
+- Give one computer another address (or type a wrong one for it in the settings window of the other). Crossing the edge connects within about a second.
+- The same the other way round.
+- With the other computer switched off, crossing the edge behaves as before.
+
 ### [P1] Dragging is rough
 
 Reported 2026-12-16, on the PC with the Mac's trackpad. macOS reports movement only every 16.7 ms while a button is held. Playing it out evenly 25 ms behind felt worse and was taken back. Now "Smoother dragging" (off by default, on the PC under Mouse & keyboard) moves each step in two halves 8 ms apart; the user is to compare. In the other direction, movement was lost and double click and drag did not select words; fixed in `input-emulation/src/pointer_track.rs`, to be tested.

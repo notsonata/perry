@@ -31,4 +31,4 @@ What the service finds out by itself (clients' fingerprints, others' names) is s
 - The previous version ignores the new keys, but drops them when it saves the config; they are found out again, except the machine's own `name`.
 - A name typed on approval in an earlier version wins over the one the device gives itself. It can be changed in `[authorized_fingerprints]`.
 - After a rename, a machine that has not allowed this one yet shows the generated name. The window says so.
-- Finding a device whose address has changed can build on `ClientManager::with_fingerprint`.
+- Finding a device whose address has changed builds on this: ADR 0009, which also changes decision 5.

@@ -373,7 +373,7 @@ impl SettingsSync {
             let waits_for_it = !conns.is_empty() && now - start < 3 * REPEAT;
             if !conns.iter().any(|c| c.is_outgoing())
                 && !waits_for_it
-                && !state.ips.is_empty()
+                && (!state.ips.is_empty() || state.fingerprint.is_some())
                 && is_due(last_connect, CONNECT)
             {
                 last_connect = Some(now);

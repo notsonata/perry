@@ -19,12 +19,12 @@ use webrtc_dtls::{
     config::{ClientAuthType::RequireAnyClientCert, Config, ExtendedMasterSecretType},
     conn::DTLSConn,
     crypto::Certificate,
-    listener::listen,
 };
 use webrtc_util::{Conn, Error, conn::Listener};
 
 use crate::clipboard::{Clipboard, ClipboardConnection};
 use crate::crypto::{self, AuthorizedKeys};
+use crate::search::listen;
 use crate::settings_sync::{self, SettingsConnection, SettingsSync};
 
 #[derive(Error, Debug)]

@@ -765,6 +765,12 @@ impl Service {
                 self.capture.hold(dragging);
             }
             EmulationEvent::Connected { addr, fingerprint } => {
+                if let Some(handle) = self.client_manager.with_fingerprint(&fingerprint) {
+                    if self.client_manager.set_found_ip(handle, addr.ip()) {
+                        log::info!("client {handle} has connected from {}", addr.ip());
+                        self.broadcast_client(handle);
+                    }
+                }
                 self.notify_frontend(FrontendEvent::DeviceConnected { addr, fingerprint });
             }
             EmulationEvent::PeerHello { addr, commit } => {

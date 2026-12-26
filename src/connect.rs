@@ -4,6 +4,7 @@ use crate::config::local_commit;
 use crate::crypto::{self, AuthorizedKeys};
 use crate::files::Files;
 use crate::listen::{LOCAL_IP, decode_event};
+use crate::search;
 use crate::settings_sync::{self, Opened, SettingsConnection, SettingsSync, is_same_device};
 use input_event::Event;
 use input_stream::{Acknowledgement, CAPABILITY, Message, RECEIVE_BUFFER_SIZE};
@@ -16,7 +17,7 @@ use std::{
     io,
     net::SocketAddr,
     rc::Rc,
-    sync::{Arc, OnceLock},
+    sync::{Arc, OnceLock, RwLock},
     time::{Duration, Instant},
 };
 use thiserror::Error;
@@ -59,6 +60,10 @@ const DEFAULT_CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
 /// reports of the same refused certificate (same as for incoming attempts).
 /// Without it, every captured input event would start another handshake.
 const REFUSED_INTERVAL: Duration = Duration::from_secs(2);
+
+/// How long the known addresses of a device have before it is searched for. In a local
+/// network, they need less if it is there.
+const SEARCH_AFTER: Duration = Duration::from_millis(300);
 
 type ArcConn = Arc<dyn Conn + Send + Sync>;
 
@@ -442,24 +447,70 @@ async fn connect(
     }
 }
 
+/// Connect to the device with this fingerprint at an address other than `known`.
+async fn search_and_connect(
+    fingerprint: &str,
+    port: u16,
+    known: &[SocketAddr],
+    cert: Certificate,
+) -> Option<(PeerConn, SocketAddr)> {
+    tokio::time::sleep(SEARCH_AFTER).await;
+    log::info!("searching for the device in the local network ...");
+    let found = search::find(fingerprint, port).await;
+    let ip = found.unwrap_or_else(|e| {
+        log::warn!("cannot search in the local network: {e}");
+        None
+    })?;
+    let addr = SocketAddr::new(ip, port);
+    if known.contains(&addr) {
+        return None;
+    }
+    // Anyone can claim to be it, so nobody else is accepted, or shown to the user.
+    let only = HashMap::from([(fingerprint.to_owned(), String::new())]);
+    match connect(addr, cert, Arc::new(RwLock::new(only))).await {
+        Ok(conn) => Some(conn),
+        Err((_, e)) => {
+            log::warn!("failed to connect to {addr}, where the device seemed to be: `{e}`");
+            None
+        }
+    }
+}
+
+/// `device`: the fingerprint of the device it is for and the port it listens on, if it is
+/// known. It is searched for if it is not at one of the addresses. Another approved device
+/// that has got its address is only taken if it is not found.
 async fn connect_any(
     addrs: &[SocketAddr],
+    device: Option<(String, u16)>,
     cert: Certificate,
     handle: ClientHandle,
     auth: &PeerAuth,
 ) -> Result<(PeerConn, SocketAddr), LanMouseConnectionError> {
     auth.refusals.borrow_mut().remove(&handle);
+    let device = device.filter(|(fingerprint, _)| auth.is_authorized(fingerprint));
+    let search = async {
+        let (fingerprint, port) = device.as_ref()?;
+        search_and_connect(fingerprint, *port, addrs, cert.clone()).await
+    };
+    tokio::pin!(search);
+    let mut searching = device.is_some();
+    let mut other: Option<(PeerConn, SocketAddr)> = None;
     let mut joinset = JoinSet::new();
     for &addr in addrs {
         joinset.spawn_local(connect(addr, cert.clone(), auth.authorized_keys.clone()));
     }
-    loop {
-        match joinset.join_next().await {
-            None => return Err(LanMouseConnectionError::NotConnected),
-            Some(r) => match r.expect("join error") {
+    let connected = loop {
+        tokio::select! {
+            Some(result) = joinset.join_next() => match result.expect("join error") {
                 Ok(conn) => {
-                    auth.refusals.borrow_mut().remove(&handle);
-                    return Ok(conn);
+                    let is_other = |(fp, _): &(String, u16)| *fp != conn.0.fingerprint;
+                    if !searching || !device.as_ref().is_some_and(is_other) {
+                        break conn;
+                    }
+                    log::info!("{} is another device now", conn.1);
+                    if let Some((unused, _)) = other.replace(conn) {
+                        unused.close().await;
+                    }
                 }
                 Err((a, LanMouseConnectionError::Unauthorized(fingerprint))) => {
                     auth.report(a, &fingerprint);
@@ -472,8 +523,20 @@ async fn connect_any(
                     }
                 }
             },
-        };
+            found = &mut search, if searching => {
+                searching = false;
+                if let Some(conn) = found.or_else(|| other.take()) {
+                    break conn;
+                }
+            }
+            else => return Err(LanMouseConnectionError::NotConnected),
+        }
+    };
+    if let Some((unused, _)) = other {
+        unused.close().await;
     }
+    auth.refusals.borrow_mut().remove(&handle);
+    Ok(connected)
 }
 
 /// Opens connections in the background: when there is input to send, and for
@@ -761,7 +824,11 @@ async fn connect_to_handle(
             .map(|a| SocketAddr::new(a, port))
             .collect::<Vec<_>>();
         log::info!("client ({handle}) connecting ... (ips: {addrs:?})");
-        let res = connect_any(&addrs, cert, handle, &auth).await;
+        let fingerprint = client_manager
+            .get_state(handle)
+            .and_then(|(_, s)| s.fingerprint);
+        let known = fingerprint.map(|fingerprint| (fingerprint, port));
+        let res = connect_any(&addrs, known, cert, handle, &auth).await;
         let (peer, addr) = match res {
             Ok(c) => c,
             Err(e) => {
@@ -784,6 +851,9 @@ async fn connect_to_handle(
         }
         log::info!("client ({handle}) connected @ {addr}");
         client_manager.set_active_addr(handle, Some(addr));
+        if client_manager.set_found_ip(handle, addr.ip()) {
+            log::info!("client ({handle}) has another address now");
+        }
         conns.lock().await.insert(addr, peer.clone());
         connecting.lock().await.remove(&handle);
 
@@ -986,6 +1056,7 @@ pub(crate) mod tests {
     use crate::listen::server_config;
     use input_event::KeyboardEvent;
     use std::future::Future;
+    use std::net::{IpAddr, Ipv4Addr};
     use tokio::{task::LocalSet, time::timeout};
     use webrtc_dtls::config::ClientAuthType::RequireAnyClientCert;
     use webrtc_util::conn::Listener;
@@ -1036,7 +1107,17 @@ pub(crate) mod tests {
 
     impl Peer {
         pub(crate) async fn start(config: Config) -> Self {
-            let listener = webrtc_dtls::listener::listen("127.0.0.1:0", config)
+            let own = config.certificates.first();
+            let own = own
+                .filter(|c| !c.certificate.is_empty())
+                .map(crypto::certificate_fingerprint);
+            Self::claiming(config, own.unwrap_or_default()).await
+        }
+
+        /// answers whoever looks for the device with the fingerprint `own`
+        async fn claiming(config: Config, own: String) -> Self {
+            let addr = SocketAddr::new(LOCAL_IP, 0);
+            let listener = search::listen_as(addr, config, own.into())
                 .await
                 .expect("listen");
             let server = listener.addr().await.expect("addr");
@@ -1352,6 +1433,90 @@ pub(crate) mod tests {
     }
 
     /// The handshake takes a while, and the client may be another by the time it is done.
+    /// where no device is
+    const OLD_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
+
+    #[tokio::test]
+    async fn a_device_with_another_address_is_found() {
+        local(async {
+            let (cert, peer_cert) = (certificate(), certificate());
+            let peer = Peer::start(server_config(peer_cert.clone(), keys([&cert]), |_| {})).await;
+            let mut local = Local::new(cert, keys([&peer_cert]), &peer);
+            let manager = local.client_manager.clone();
+            manager.set_fix_ips(local.handle, vec![OLD_IP]);
+
+            // not known which device it is
+            local.attempt().await;
+            assert!(peer.attempts.borrow().is_empty());
+
+            manager.set_fingerprint(local.handle, crypto::certificate_fingerprint(&peer_cert));
+            local.send_until_received(enter(), &peer).await;
+            assert_eq!(manager.active_addr(local.handle), Some(peer.addr));
+            // it is tried at once the next time
+            let ips = manager.get_ips(local.handle).unwrap();
+            assert_eq!(ips, HashSet::from([OLD_IP, peer.addr.ip()]));
+            let (config, _) = manager.get_state(local.handle).unwrap();
+            assert_eq!(config.fix_ips, [OLD_IP]);
+            local.assert_nothing_reported().await;
+        })
+        .await;
+    }
+
+    /// whom a client is connected with if `wanted` is not at its address, but `other` is
+    async fn connected_instead(wanted: (&Certificate, u16), other: &Certificate) -> String {
+        let cert = certificate();
+        let peer = Peer::start(server_config(other.clone(), keys([&cert]), |_| {})).await;
+        let local = Local::new(cert.clone(), keys([wanted.0, other]), &peer);
+        let device = (crypto::certificate_fingerprint(wanted.0), wanted.1);
+        let auth = &local.connection.auth;
+        let conn = connect_any(&[peer.addr], Some(device), cert, local.handle, auth).await;
+        conn.unwrap().0.fingerprint
+    }
+
+    #[tokio::test]
+    async fn another_device_at_the_old_address_is_not_taken_for_the_wanted_one() {
+        local(async {
+            let (wanted, other) = (certificate(), certificate());
+            let peer = Peer::start(accept_all(wanted.clone())).await;
+            let connected = connected_instead((&wanted, peer.addr.port()), &other).await;
+            assert_eq!(connected, crypto::certificate_fingerprint(&wanted));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn another_device_is_taken_if_the_wanted_one_is_gone() {
+        local(async {
+            let (wanted, other) = (certificate(), certificate());
+            let unused = UdpSocket::bind((LOCAL_IP, 0)).await.unwrap();
+            let port = unused.local_addr().unwrap().port();
+            let connected = connected_instead((&wanted, port), &other).await;
+            assert_eq!(connected, crypto::certificate_fingerprint(&other));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_impostor_that_answers_the_search_is_refused() {
+        local(async {
+            let (cert, wanted, impostor) = (certificate(), certificate(), certificate());
+            let own = crypto::certificate_fingerprint(&wanted);
+            let peer = Peer::claiming(accept_all(impostor.clone()), own.clone()).await;
+            // not even another approved device
+            for approved in [keys([&wanted]), keys([&wanted, &impostor])] {
+                let mut local = Local::new(cert.clone(), approved, &peer);
+                local.client_manager.set_fix_ips(local.handle, vec![OLD_IP]);
+                (local.client_manager).set_fingerprint(local.handle, own.clone());
+                local.attempt().await;
+                local.assert_nothing_reported().await;
+                let ips = local.client_manager.get_ips(local.handle).unwrap();
+                assert_eq!(ips, HashSet::from([OLD_IP]));
+            }
+            peer.assert_no_application_data();
+        })
+        .await;
+    }
+
     #[tokio::test]
     async fn a_client_that_is_not_wanted_any_more_is_not_connected() {
         local(async {
