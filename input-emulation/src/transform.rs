@@ -100,6 +100,31 @@ impl Modifier {
     }
 }
 
+/// What a key is, for the log. Not which one if it may be part of what the user types.
+fn kind(key: u32) -> String {
+    if let Some((modifier, _)) = Modifier::of_key(key) {
+        return format!("a {modifier} key");
+    }
+    const SCROLLING: [Linux; 8] = [
+        Linux::KeyUp,
+        Linux::KeyDown,
+        Linux::KeyLeft,
+        Linux::KeyRight,
+        Linux::KeyPageUp,
+        Linux::KeyPageDown,
+        Linux::KeyHome,
+        Linux::KeyEnd,
+    ];
+    if SCROLLING.iter().any(|&k| k as u32 == key) {
+        "an arrow or page key"
+    } else if key == Linux::KeyScrollLock as u32 {
+        "the scroll lock key"
+    } else {
+        "a key"
+    }
+    .to_owned()
+}
+
 impl Display for Modifier {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.name())
@@ -435,8 +460,7 @@ impl PeerTransform {
         let keys = std::mem::take(&mut self.emulated)
             .into_keys()
             .map(|key| {
-                // not which one: it may be part of what the user types
-                log::warn!("releasing a key that was still held");
+                log::warn!("releasing {} that was still held", kind(key));
                 Event::Keyboard(KeyboardEvent::Key {
                     time: 0,
                     key,
@@ -470,6 +494,16 @@ mod tests {
     const RALT: u32 = Linux::KeyRightAlt as u32;
     const LMETA: u32 = Linux::KeyLeftMeta as u32;
     const RMETA: u32 = Linux::KeyRightMeta as u32;
+
+    #[test]
+    fn the_log_does_not_say_what_is_typed() {
+        assert_eq!(kind(RMETA), "a meta key");
+        assert_eq!(kind(Linux::KeyPageDown as u32), "an arrow or page key");
+        assert_eq!(kind(Linux::KeyScrollLock as u32), "the scroll lock key");
+        for typed in [A, Linux::KeySpace as u32, Linux::KeyKp2 as u32] {
+            assert_eq!(kind(typed), "a key");
+        }
+    }
 
     fn key(key: u32, state: u8) -> Event {
         Event::Keyboard(KeyboardEvent::Key {

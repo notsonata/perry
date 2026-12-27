@@ -35,10 +35,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP, RI_MOUSE_MIDDLE_BUTTON_DOWN,
     RI_MOUSE_MIDDLE_BUTTON_UP, RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_UP,
     RI_MOUSE_WHEEL, RegisterClassW, SM_SWAPBUTTON, SetWindowsHookExW, TranslateMessage,
-    WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_STYLE, WM_DISPLAYCHANGE, WM_INPUT, WM_KEYDOWN, WM_KEYUP,
+    WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_STYLE, WM_DISPLAYCHANGE, WM_INPUT, WM_KEYDOWN,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER,
-    WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WNDPROC,
+    WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_USER, WM_XBUTTONDOWN,
+    WM_XBUTTONUP, WNDCLASSW, WNDPROC,
 };
 
 use input_event::{
@@ -50,6 +50,7 @@ use input_event::{
 use super::{CaptureEvent, Position, display_util};
 use crate::coalesce::Sender;
 use crate::hand::{EDGE, Hand};
+use crate::keys::Keys;
 use crate::{Holder, NO_POSITION};
 
 pub(crate) struct EventThread {
@@ -158,6 +159,8 @@ thread_local! {
     static PREV_POS: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
     /// what is held, by the user or for a peer
     static HAND: RefCell<Hand> = RefCell::default();
+    /// which keys are down, here and there
+    static KEYS: RefCell<Keys> = RefCell::default();
     /// the pointer must not cross
     static HOLD: Cell<bool> = const { Cell::new(false) };
     /// displays and generation counter
@@ -607,19 +610,53 @@ unsafe extern "system" fn kybrd_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM)
         return CallNextHookEx(None, ncode, wparam, lparam);
     }
 
+    let vk = key.vkCode;
+    let down = [WM_KEYDOWN, WM_SYSKEYDOWN].contains(&(wparam.0 as u32));
+
     /* get active client if any */
     let Some(client) = ACTIVE_CLIENT.get() else {
+        KEYS.with_borrow_mut(|keys| {
+            if down {
+                keys.pressed_here(vk);
+            } else {
+                keys.released(vk, None);
+            }
+        });
         return CallNextHookEx(None, ncode, wparam, lparam);
     };
 
     /* convert to key event */
-    let Some(key_event) = to_key_event(wparam, lparam) else {
-        return LRESULT(1);
+    let code = to_key(key);
+    let send = |key, state| {
+        let event = KeyboardEvent::Key {
+            time: 0,
+            key,
+            state,
+        };
+        send_event(client, CaptureEvent::Input(Event::Keyboard(event)));
     };
 
-    send_event(client, CaptureEvent::Input(Event::Keyboard(key_event)));
+    if down {
+        if let Some(code) = code {
+            KEYS.with_borrow_mut(|keys| keys.pressed_there(vk, code));
+            send(code, 1);
+        }
+        /* don't pass event to applications */
+        return LRESULT(1);
+    }
 
-    /* don't pass event to applications */
+    let release = KEYS.with_borrow_mut(|keys| keys.released(vk, code));
+    if release.differs {
+        // not which one: it may be part of what the user types
+        log::info!("the release of a key did not look like its press");
+    }
+    for code in release.peer {
+        send(code, 0);
+    }
+    if release.local {
+        /* it went down before the pointer crossed: without this it stays down here */
+        return CallNextHookEx(None, ncode, wparam, lparam);
+    }
     LRESULT(1)
 }
 
@@ -898,11 +935,11 @@ fn pointer() -> Option<(i32, i32)> {
     read.ok().map(|()| (point.x, point.y))
 }
 
-fn to_key_event(wparam: WPARAM, lparam: LPARAM) -> Option<KeyboardEvent> {
-    let kybrdllhookstruct: KBDLLHOOKSTRUCT = unsafe { *(lparam.0 as *const KBDLLHOOKSTRUCT) };
-    let mut scan_code = kybrdllhookstruct.scanCode;
+/// The evdev code of a key, if it has one.
+fn to_key(key: &KBDLLHOOKSTRUCT) -> Option<u32> {
+    let mut scan_code = key.scanCode;
     log::trace!("scan_code: {scan_code}");
-    if kybrdllhookstruct.flags.contains(LLKHF_EXTENDED) {
+    if key.flags.contains(LLKHF_EXTENDED) {
         scan_code |= 0xE000;
     }
     let Ok(win_scan_code) = scancode::Windows::try_from(scan_code) else {
@@ -915,30 +952,7 @@ fn to_key_event(wparam: WPARAM, lparam: LPARAM) -> Option<KeyboardEvent> {
         return None;
     };
     log::trace!("windows_scan: {linux_scan_code:?}");
-    let scan_code = linux_scan_code as u32;
-    match wparam {
-        WPARAM(p) if p == WM_KEYDOWN as usize => Some(KeyboardEvent::Key {
-            time: 0,
-            key: scan_code,
-            state: 1,
-        }),
-        WPARAM(p) if p == WM_KEYUP as usize => Some(KeyboardEvent::Key {
-            time: 0,
-            key: scan_code,
-            state: 0,
-        }),
-        WPARAM(p) if p == WM_SYSKEYDOWN as usize => Some(KeyboardEvent::Key {
-            time: 0,
-            key: scan_code,
-            state: 1,
-        }),
-        WPARAM(p) if p == WM_SYSKEYUP as usize => Some(KeyboardEvent::Key {
-            time: 0,
-            key: scan_code,
-            state: 0,
-        }),
-        _ => None,
-    }
+    Some(linux_scan_code as u32)
 }
 
 fn to_mouse_event(wparam: WPARAM, lparam: LPARAM) -> Option<PointerEvent> {

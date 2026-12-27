@@ -240,6 +240,22 @@ Also fixed, to be tested on the PC: a drag could leave the PC's screen, and what
 - **Files**: input-stream/, input-emulation/, input-capture/
 - **Status**: Active
 
+### [P1] Scrolling that cannot be stopped (PC controls the Mac)
+
+Reported on 2026-12-27, cause not proven. The logs of both machines show that one key was still held on the Mac at the end of both visits, and a held arrow or page key scrolls until then. Windows capture dropped the release of a key if it did not look like its press (another or no scan code). Now the virtual key finds it (`input-capture/src/keys.rs`), and a key that went down before the pointer crossed is released on the PC as well. The log now names the kind of a key that was still held (modifier, arrow or page key, scroll lock), never which letter.
+
+Another possible cause, not fixed: auto-scroll after a middle click on the PC, when the pointer leaves for the Mac while the page scrolls.
+
+- **Files**: input-capture/src/{keys.rs,windows/event_thread.rs}, input-emulation/src/transform.rs
+- **Status**: Being tested
+
+### [P1] A short menu
+
+One status line, the devices by name, and submenus for sound and the microphone. Restart and the logs appear only when something is wrong. A microphone in use stays visible at the top level (ADR 0007).
+
+- **Files**: perry-tray/src/{menu,tray}.rs
+- **Status**: Being tested
+
 ### [P1] Everything in the clipboard, in both directions
 
 Asked for 2026-12-26: "make everything in clipboard transferrable. files, images, etc." Design: [ADR 0012](decisions/0012-clipboard-everything.md).

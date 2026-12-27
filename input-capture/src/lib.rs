@@ -34,6 +34,10 @@ mod coalesce;
 #[cfg(any(windows, target_os = "macos", test))]
 mod hand;
 
+/// which keys are down where (platform neutral like `coalesce`)
+#[cfg(any(windows, test))]
+mod keys;
+
 #[cfg(windows)]
 mod windows;
 
