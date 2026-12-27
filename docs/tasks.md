@@ -251,6 +251,15 @@ Changed on the way: Windows capture finds the release of a key by its virtual ke
 - **Files**: input-capture/src/{keys.rs,windows/event_thread.rs}, input-emulation/src/transform.rs
 - **Status**: Waiting for the user to check the keyboard
 
+### [P1] Install Perry on Windows like other apps
+
+Asked for 2026-12-27: Perry ran from its build folder. `scripts/windows/setup.ps1` installs it for the user (Start menu, Settings > Apps with removal, launch at login, firewall rule for the local network), updates it and removes it, see [BUILD.md](reference/BUILD.md). Installed on the PC the same day.
+
+To check: Perry in the Start menu; it starts at the next login; both directions still work. Removing it was not tried.
+
+- **Files**: scripts/windows/setup.ps1
+- **Status**: Being tested
+
 ### [P1] Caps Lock of the Mac on the PC
 
 Reported 2026-12-27: Caps Lock on the Mac's keyboard did nothing on the PC. Two causes:

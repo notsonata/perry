@@ -158,6 +158,7 @@ function Install-Perry {
         foreach ($path in $moved) {
             if (Test-Path "$path.old") { Move-Item "$path.old" $path -Force }
         }
+        if (Test-Path $Exe) { Start-Process explorer.exe -ArgumentList "`"$Exe`"" }
         throw
     }
     # Perry was stopped, so it has to start again whatever happens to the rest
