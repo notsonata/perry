@@ -32,24 +32,29 @@ struct Camera {
     reader: IMFSourceReader,
 }
 
+fn source_alone() -> Result<IMFMediaSource> {
+    // SAFETY: plain calls with values that outlive them
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+        MFStartup(MF_VERSION, MFSTARTUP_LITE)?;
+        let mut factory: *mut c_void = std::ptr::null_mut();
+        let get = crate::exports::DllGetClassObject;
+        get(&CLASS, &IClassFactory::IID, &mut factory).ok()?;
+        let factory = IClassFactory::from_raw(factory);
+        let activate: IMFActivate = factory.CreateInstance(None)?;
+        // which it takes along
+        activate.SetUINT32(&GUID::from_u128(1), 7)?;
+        assert_eq!(activate.GetUINT32(&GUID::from_u128(1)), Ok(7));
+        activate.ActivateObject()
+    }
+}
+
 impl Camera {
     fn open() -> Result<Self> {
-        // SAFETY: plain calls with values that outlive them
-        unsafe {
-            CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
-            MFStartup(MF_VERSION, MFSTARTUP_LITE)?;
-            let mut factory: *mut c_void = std::ptr::null_mut();
-            let get = crate::exports::DllGetClassObject;
-            get(&CLASS, &IClassFactory::IID, &mut factory).ok()?;
-            let factory = IClassFactory::from_raw(factory);
-            let activate: IMFActivate = factory.CreateInstance(None)?;
-            // which it takes along
-            activate.SetUINT32(&GUID::from_u128(1), 7)?;
-            assert_eq!(activate.GetUINT32(&GUID::from_u128(1)), Ok(7));
-            let source: IMFMediaSource = activate.ActivateObject()?;
-            let reader = MFCreateSourceReaderFromMediaSource(&source, None)?;
-            Ok(Self { source, reader })
-        }
+        let source = source_alone()?;
+        // SAFETY: a plain call
+        let reader = unsafe { MFCreateSourceReaderFromMediaSource(&source, None) }?;
+        Ok(Self { source, reader })
     }
 
     fn choose(&self, size: Size) -> Result<()> {
@@ -222,30 +227,62 @@ fn something_else_on_the_pipe_is_not_shown() -> Result<()> {
     Ok(())
 }
 
+/// the next event of this kind
+fn event(of: &IMFMediaEventGenerator, wanted: MF_EVENT_TYPE) -> Result<IMFMediaEvent> {
+    loop {
+        // SAFETY: plain calls
+        unsafe {
+            let event = of.GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0))?;
+            event.GetStatus()?.ok()?;
+            if event.GetType()? == wanted.0 as u32 {
+                return Ok(event);
+            }
+        }
+    }
+}
+
+/// without the reader, which does not expect it
 #[test]
 fn it_can_be_stopped_and_started_and_closed_at_any_time() -> Result<()> {
     let _one = ONE.lock();
-    let camera = Camera::open()?;
-    let mut description = None;
-    for size in [Size::ALL[0], Size::ALL[1], Size::ALL[0]] {
-        camera.picture()?;
-        // SAFETY: plain calls
-        unsafe {
-            camera.reader.Flush(0)?;
-            camera.source.Stop()?;
-            description = Some(camera.source.CreatePresentationDescriptor()?);
-        }
-        camera.choose(size)?;
-    }
-    camera.picture()?;
+    let source = Camera::open()?.source.clone();
+    // that one was closed with its reader
     // SAFETY: plain calls
+    let closed = unsafe { source.CreatePresentationDescriptor() };
+    assert_eq!(closed.unwrap_err().code(), MF_E_SHUTDOWN);
+
+    let source = source_alone()?;
+    // SAFETY: plain calls with values that outlive them
     unsafe {
-        camera.source.Shutdown()?;
-        let stopped = camera.source.CreatePresentationDescriptor();
-        assert_eq!(stopped.unwrap_err().code(), MF_E_SHUTDOWN);
-        let again = camera
-            .source
-            .Start(description.as_ref(), &GUID::zeroed(), &Default::default());
+        let description = source.CreatePresentationDescriptor()?;
+        let (mut selected, mut stream) = (Default::default(), None);
+        description.GetStreamDescriptorByIndex(0, &mut selected, &mut stream)?;
+        assert!(selected.as_bool());
+        let kinds = stream.unwrap().GetMediaTypeHandler()?;
+        for (i, new) in [(0, true), (1, false), (0, false)] {
+            kinds.SetCurrentMediaType(&kinds.GetMediaTypeByIndex(i)?)?;
+            source.Start(&description, &GUID::zeroed(), &Default::default())?;
+            let which = if new { MENewStream } else { MEUpdatedStream };
+            let stream = event(&source.cast()?, which)?.GetValue()?;
+            let stream = windows_core::IUnknown::try_from(&stream)?.cast::<IMFMediaStream2>()?;
+            assert_eq!(stream.GetStreamState(), Ok(MF_STREAM_STATE_RUNNING));
+            assert_eq!(stream.GetMediaSource()?, source);
+            // more than it is asked for in between
+            for _ in 0..3 {
+                stream.RequestSample(None)?;
+            }
+            let shown = event(&stream.cast()?, MEMediaSample)?.GetValue()?;
+            let shown = windows_core::IUnknown::try_from(&shown)?.cast::<IMFSample>()?;
+            let expected = Size::ALL[i as usize].nv12_bytes() as u32;
+            assert_eq!(shown.GetTotalLength()?, expected);
+            source.Stop()?;
+            event(&stream.cast()?, MEStreamStopped)?;
+            let stopped = stream.RequestSample(None);
+            assert_eq!(stopped.unwrap_err().code(), MF_E_MEDIA_SOURCE_WRONGSTATE);
+        }
+        source.Start(&description, &GUID::zeroed(), &Default::default())?;
+        source.Shutdown()?;
+        let again = source.Start(&description, &GUID::zeroed(), &Default::default());
         assert_eq!(again.unwrap_err().code(), MF_E_SHUTDOWN);
     }
     Ok(())
