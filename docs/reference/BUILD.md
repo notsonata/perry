@@ -203,6 +203,20 @@ Expected: a standalone `target\release\lan-mouse.exe` that needs no DLLs next to
 capture and emulation crates are pure Rust (`windows` crate). The only C dependency is `ring`, which needs MSVC.
 Please report back the exact output and timings.
 
+### Installing on Windows
+
+```powershell
+cargo build --release -p perry-tray -p perry-input-helper
+cargo build --release --no-default-features
+.\scripts\windows\setup.ps1              # installs or updates; not elevated
+```
+
+- Perry goes to `%LOCALAPPDATA%\Programs\Perry`, with an entry in the Start menu and in Settings > Apps. Settings, pairing and logs stay where they are. Launch at login stays as it was and starts the installed copy.
+- Windows asks for approval once, for the firewall rule `Perry`: UDP 4242 for the installed `lan-mouse.exe`, only from the local network, with any network profile. A rule of an older copy is replaced. If the prompt is declined, nothing changes.
+- An update from another folder: `-From <folder>`. The programs before the update are kept next to the new ones as `*.old`.
+- `-RemoveTestRules` also removes the rules that Windows made for test programs (`lan_mouse-<hash>.exe`). What is removed is listed in `%LOCALAPPDATA%\Perry\firewall-rules-removed-<time>.json`.
+- Remove Perry in Settings > Apps, or with `setup.ps1 -Uninstall`. This also removes the firewall rule and the input helper, and keeps the settings.
+
 ## Runtime facts (from code)
 
 | | macOS | Windows |
