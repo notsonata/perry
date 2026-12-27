@@ -9,7 +9,7 @@ use perry_tray::{
 use tray_icon::{
     Icon, TrayIcon, TrayIconBuilder,
     menu::{
-        CheckMenuItem, IsMenuItem, Menu, MenuId, MenuItem, PredefinedMenuItem,
+        CheckMenuItem, IsMenuItem, Menu, MenuId, MenuItem, PredefinedMenuItem, Submenu,
         accelerator::Accelerator,
     },
 };
@@ -166,6 +166,7 @@ enum Item {
     /// labels and clickable items
     Plain(MenuItem),
     Check(CheckMenuItem),
+    Submenu(Submenu, Vec<Item>),
     Separator(PredefinedMenuItem),
 }
 
@@ -174,6 +175,7 @@ impl Item {
         match self {
             Item::Plain(item) => item,
             Item::Check(item) => item,
+            Item::Submenu(item, _) => item,
             Item::Separator(item) => item,
         }
     }
@@ -234,6 +236,22 @@ fn apply(items: &[Item], old: &[Entry], new: &[Entry], actions: &mut HashMap<Men
                 item.set_checked(*checked);
                 actions.insert(item.id().clone(), action.clone());
             }
+            (
+                Item::Submenu(item, items),
+                Entry::Submenu {
+                    label: old_label,
+                    entries: old,
+                },
+                Entry::Submenu {
+                    label,
+                    entries: new,
+                },
+            ) => {
+                if old_label != label {
+                    item.set_text(text(label));
+                }
+                apply(items, old, new, actions);
+            }
             (Item::Separator(_), Entry::Separator, Entry::Separator) => {}
             _ => log::error!("the menu does not match its model"),
         }
@@ -274,6 +292,16 @@ impl Ids {
                 *checked,
                 None::<Accelerator>,
             )),
+            Entry::Submenu { label, entries } => {
+                let submenu = Submenu::new(text(label), true);
+                let mut items = Vec::with_capacity(entries.len());
+                for entry in entries {
+                    let item = self.item(entry)?;
+                    submenu.append(item.native())?;
+                    items.push(item);
+                }
+                Item::Submenu(submenu, items)
+            }
             Entry::Separator => Item::Separator(PredefinedMenuItem::separator()),
         })
     }

@@ -1,14 +1,17 @@
 //! The dropdown as plain data. The binary turns it into native menu items. It is for
-//! daily use and the same on both systems; what is set once is in the settings window.
+//! daily use, short, and the same on both systems; what is set once is in the settings window.
+
+use std::iter;
 
 use lan_mouse_ipc::{ClientHandle, ClipboardStatus, Status};
 
 use crate::{
-    control::{OtherMicrophone, Output, Page, Place, Sound},
+    control::{OtherMicrophone, Output, Page, Place, Sound, SoundLink},
     state::{Connection, Health, Process, State},
 };
 
-const MAX_ERROR_CHARS: usize = 90;
+/// the longest line sets the width of the menu
+const MAX_ERROR_CHARS: usize = 60;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -56,6 +59,10 @@ pub enum Entry {
         enabled: bool,
         action: Action,
     },
+    Submenu {
+        label: String,
+        entries: Vec<Entry>,
+    },
     Separator,
 }
 
@@ -86,6 +93,9 @@ fn same_structure(a: &[Entry], b: &[Entry]) -> bool {
             (Entry::Label(_), Entry::Label(_)) | (Entry::Separator, Entry::Separator) => true,
             (Entry::Item { action: a, .. }, Entry::Item { action: b, .. })
             | (Entry::Check { action: a, .. }, Entry::Check { action: b, .. }) => same_target(a, b),
+            (Entry::Submenu { entries: a, .. }, Entry::Submenu { entries: b, .. }) => {
+                same_structure(a, b)
+            }
             _ => false,
         })
 }
@@ -124,9 +134,10 @@ fn emulation_unverified(state: &State) -> bool {
 
 fn status_entries(state: &State, health: &Health) -> Vec<Entry> {
     let foreign = *state.process() == Process::Adopted;
+    let connection = state.connection().map(|c| connection_label(state, &c));
     let status = match health {
         Health::Running if foreign => "Perry is running (started elsewhere)".to_owned(),
-        Health::Running => "Perry is running".to_owned(),
+        Health::Running => connection.unwrap_or_else(|| "Perry is running".to_owned()),
         Health::Starting => "Perry is starting…".to_owned(),
         Health::Stopped => "Perry is stopped".to_owned(),
         Health::Needs(permission) => format!("Perry needs {permission}"),
@@ -141,12 +152,18 @@ fn status_entries(state: &State, health: &Health) -> Vec<Entry> {
     entries
 }
 
-fn connection_label(connection: &Connection) -> String {
+fn connection_label(state: &State, connection: &Connection) -> String {
+    let mut peers = state.peers().map(|(_, peer)| state.peer_name(peer));
+    let only = peers.next().filter(|_| peers.next().is_none());
     match connection {
+        // its name is right below
+        Connection::Connected(names) if only.is_some_and(|only| *names == [only]) => {
+            "Connected".to_owned()
+        }
         Connection::Controlling(Some(name)) => format!("Controlling {name}"),
         Connection::Controlling(None) => "Controlling another device".to_owned(),
         Connection::Connected(names) => format!("Connected to {}", names.join(", ")),
-        Connection::Nobody => "No device connected".to_owned(),
+        Connection::Nobody => "Not connected".to_owned(),
     }
 }
 
@@ -233,8 +250,8 @@ fn sound_entries(state: &State, sound: &Sound) -> Vec<Entry> {
             entries.push(Entry::Label(format!("Microphone of {name} is on")));
         }
     }
-    entries.push(Entry::Label(format!("Play {this}’s sound on")));
-    entries.extend(sound.outputs().into_iter().map(|(output, is_there)| {
+    let play_on = || Entry::Label("Play on".to_owned());
+    let outputs = sound.outputs().into_iter().map(|(output, is_there)| {
         let label = match &output {
             Output::Here => HERE.to_owned(),
             Output::Only(device) if is_there => state.name_of(device),
@@ -247,11 +264,14 @@ fn sound_entries(state: &State, sound: &Sound) -> Vec<Entry> {
             enabled: is_there,
             action: Action::PlaySoundOn(output),
         }
-    }));
+    });
+    entries.push(Entry::Submenu {
+        label: format!("Sound of {this}"),
+        entries: iter::once(play_on()).chain(outputs).collect(),
+    });
     for link in &sound.links {
         let name = state.name_of(&link.device);
-        entries.push(Entry::Label(format!("Play the sound of {name} on")));
-        entries.extend(link.outputs().into_iter().map(|place| Entry::Check {
+        let outputs = link.outputs().into_iter().map(|place| Entry::Check {
             label: match place {
                 Place::Itself => name.clone(),
                 Place::Here => HERE.to_owned(),
@@ -261,10 +281,14 @@ fn sound_entries(state: &State, sound: &Sound) -> Vec<Entry> {
             checked: place == link.output,
             enabled: place != Place::Elsewhere,
             action: Action::PlaySoundOf(link.device.clone(), place),
-        }));
+        });
+        entries.push(Entry::Submenu {
+            label: format!("Sound of {name}"),
+            entries: iter::once(play_on()).chain(outputs).collect(),
+        });
     }
-    entries.push(Entry::Label(format!("Use {this}’s microphone on")));
-    entries.extend(sound.listeners().into_iter().map(|(listener, is_there)| {
+    let mut microphone = vec![Entry::Label(format!("Use {this}’s microphone on"))];
+    microphone.extend(sound.listeners().into_iter().map(|(listener, is_there)| {
         let label = match &listener {
             None => "No other device".to_owned(),
             Some(device) if is_there => state.name_of(device),
@@ -278,25 +302,35 @@ fn sound_entries(state: &State, sound: &Sound) -> Vec<Entry> {
             action: Action::OfferMicrophone(listener),
         }
     }));
-    for link in &sound.links {
-        if link.microphone != OtherMicrophone::Private {
-            let name = state.name_of(&link.device);
-            entries.push(item(
-                format!("Stop using {name}’s microphone"),
-                Action::StopMicrophoneOf(link.device.clone()),
-            ));
-        }
+    let offered = |link: &&SoundLink| link.microphone != OtherMicrophone::Private;
+    let mut others = sound.links.iter().filter(offered).peekable();
+    if others.peek().is_some() {
+        microphone.push(Entry::Separator);
     }
+    microphone.extend(others.map(|link| {
+        item(
+            format!("Stop using {}’s microphone", state.name_of(&link.device)),
+            Action::StopMicrophoneOf(link.device.clone()),
+        )
+    }));
+    entries.push(Entry::Submenu {
+        label: "Microphone".to_owned(),
+        entries: microphone,
+    });
     entries
 }
 
-fn service_entries(process: &Process) -> Vec<Entry> {
+/// The window has all of this at any time. Here it is what is needed now.
+fn service_entries(process: &Process, health: &Health) -> Vec<Entry> {
     match process {
-        Process::Stopped => vec![item("Start", Action::Start)],
+        Process::Stopped => vec![item("Start Perry", Action::Start)],
         // a restart would not bring back the permission
-        Process::Suspended => vec![item("Stop", Action::Stop)],
+        Process::Suspended => vec![item("Stop Perry", Action::Stop)],
         Process::Spawned | Process::Exited { .. } | Process::SpawnFailed { .. } => {
-            vec![item("Stop", Action::Stop), item("Restart", Action::Restart)]
+            let restart = matches!(health, Health::Failing(_));
+            let restart = restart.then(|| item("Restart Perry", Action::Restart));
+            let stop = item("Stop Perry", Action::Stop);
+            restart.into_iter().chain([stop]).collect()
         }
         // not ours, or not known yet
         Process::Adopted | Process::Pending => vec![],
@@ -307,11 +341,6 @@ fn service_entries(process: &Process) -> Vec<Entry> {
 pub fn menu_model(state: &State, settled: bool) -> Vec<Entry> {
     let health = state.health(settled);
     let mut first = status_entries(state, &health);
-    first.extend(
-        state
-            .connection()
-            .map(|c| Entry::Label(connection_label(&c))),
-    );
     if let Some(error) = state.error() {
         first.push(Entry::Label(format!("Problem: {}", shortened(error))));
     }
@@ -326,7 +355,7 @@ pub fn menu_model(state: &State, settled: bool) -> Vec<Entry> {
     let mut devices: Vec<Entry> = state
         .peers()
         .map(|(handle, peer)| Entry::Check {
-            label: format!("{} ({})", state.peer_name(peer), peer.config.pos),
+            label: state.peer_name(peer),
             checked: peer.state.active,
             enabled: true,
             action: Action::SetActive(handle, !peer.state.active),
@@ -338,23 +367,18 @@ pub fn menu_model(state: &State, settled: bool) -> Vec<Entry> {
     }
     devices.extend(state.clipboard().and_then(clipboard_entry));
 
-    let last = vec![
-        item("Settings…", Action::OpenWindow(Page::default())),
-        item("Logs…", Action::OpenWindow(Page::Logs)),
-        item("Quit Perry", Action::Quit),
-    ];
+    let mut last = vec![item("Settings…", Action::OpenWindow(Page::default()))];
+    if matches!(health, Health::Failing(_)) || state.error().is_some() {
+        last.push(item("Logs…", Action::OpenWindow(Page::Logs)));
+    }
+    last.extend(service_entries(state.process(), &health));
+    last.push(item("Quit Perry", Action::Quit));
     let sound = sound_entries(state, state.sound());
-    [
-        first,
-        devices,
-        sound,
-        service_entries(state.process()),
-        last,
-    ]
-    .into_iter()
-    .filter(|group| !group.is_empty())
-    .collect::<Vec<_>>()
-    .join(&Entry::Separator)
+    [first, devices, sound, last]
+        .into_iter()
+        .filter(|group| !group.is_empty())
+        .collect::<Vec<_>>()
+        .join(&Entry::Separator)
 }
 
 #[cfg(test)]
@@ -364,12 +388,25 @@ mod tests {
     use lan_mouse_ipc::{ClientConfig, ClientState, FrontendEvent, Position};
 
     use super::*;
-    use crate::control::SoundLink;
     use crate::permissions::Permissions;
+
+    /// all entries, those of a submenu after it
+    fn flat(menu: &[Entry]) -> Vec<&Entry> {
+        menu.iter()
+            .flat_map(|entry| {
+                let inner = match entry {
+                    Entry::Submenu { entries, .. } => flat(entries),
+                    _ => vec![],
+                };
+                iter::once(entry).chain(inner)
+            })
+            .collect()
+    }
 
     /// all actions in the menu that can be clicked
     fn actions(menu: &[Entry]) -> Vec<Action> {
-        menu.iter()
+        flat(menu)
+            .into_iter()
             .filter_map(|entry| match entry {
                 Entry::Item {
                     enabled: true,
@@ -384,14 +421,17 @@ mod tests {
 
     /// all texts, with `-` for separators
     fn labels(menu: &[Entry]) -> Vec<&str> {
-        menu.iter()
-            .map(|entry| match entry {
-                Entry::Label(label) | Entry::Item { label, .. } | Entry::Check { label, .. } => {
-                    label.as_str()
-                }
-                Entry::Separator => "-",
-            })
-            .collect()
+        flat(menu).into_iter().map(label).collect()
+    }
+
+    fn label(entry: &Entry) -> &str {
+        match entry {
+            Entry::Label(label)
+            | Entry::Item { label, .. }
+            | Entry::Check { label, .. }
+            | Entry::Submenu { label, .. } => label,
+            Entry::Separator => "-",
+        }
     }
 
     fn peer(handle: ClientHandle, active: bool) -> FrontendEvent {
@@ -426,44 +466,40 @@ mod tests {
         labels(&menu_model(state, true))[0].to_owned()
     }
 
-    const LAST: [&str; 3] = ["Settings…", "Logs…", "Quit Perry"];
-
     fn assert_menu(state: &State, expected: &[&str]) {
-        let expected: Vec<_> = expected.iter().chain(&LAST).copied().collect();
         assert_eq!(labels(&menu_model(state, true)), expected);
     }
 
     #[test]
     fn initial_menu() {
-        assert_menu(&State::default(), &["Perry is starting…", "-"]);
+        let expected = ["Perry is starting…", "-", "Settings…", "Quit Perry"];
+        assert_menu(&State::default(), &expected);
     }
 
     #[test]
     fn the_menu_of_a_running_service() {
         let mut state = running();
         let without = [
-            "Perry is running",
-            "No device connected",
+            "Not connected",
             "-",
             "Set up a device…",
             "-",
-            "Stop",
-            "Restart",
-            "-",
+            "Settings…",
+            "Stop Perry",
+            "Quit Perry",
         ];
         assert_menu(&state, &without);
         state.apply(peer(3, true));
         state.apply(FrontendEvent::ClipboardStatus(ClipboardStatus::Enabled));
         let with = [
-            "Perry is running",
-            "No device connected",
+            "Not connected",
             "-",
-            "windows-pc (right)",
+            "windows-pc",
             "Share clipboard",
             "-",
-            "Stop",
-            "Restart",
-            "-",
+            "Settings…",
+            "Stop Perry",
+            "Quit Perry",
         ];
         assert_menu(&state, &with);
         state.apply(FrontendEvent::Controlling(true));
@@ -476,7 +512,16 @@ mod tests {
         state.set_permissions(permissions(false, false, false));
         state.set_process(Process::Stopped);
         state.disconnected();
-        assert_menu(&state, &["Perry is stopped", "-", "Start", "-"]);
+        assert_menu(
+            &state,
+            &[
+                "Perry is stopped",
+                "-",
+                "Settings…",
+                "Start Perry",
+                "Quit Perry",
+            ],
+        );
     }
 
     #[test]
@@ -602,7 +647,7 @@ mod tests {
         client.fingerprint = Some(fp.clone());
         state.apply(FrontendEvent::Created(handle, config, client));
         let before = menu_model(&state, true);
-        let unnamed = format!("{} (right)", device_names::unnamed(&fp));
+        let unnamed = device_names::unnamed(&fp).to_string();
         assert!(labels(&before).contains(&unnamed.as_str()));
 
         state.apply(FrontendEvent::DeviceNames {
@@ -612,14 +657,14 @@ mod tests {
         });
         state.apply(FrontendEvent::Controlling(true));
         let menu = menu_model(&state, true);
-        assert!(labels(&menu).contains(&"Studio (right)"));
+        assert!(labels(&menu).contains(&"Studio"));
         assert!(labels(&menu).contains(&"Controlling Studio"));
         // an open menu is not replaced
         assert_eq!(menu_update(Some(&before), &menu), Update::InPlace);
         // typed on this computer
         let keys = [(fp, "Desk".to_owned())].into();
         state.apply(FrontendEvent::AuthorizedUpdated(keys));
-        assert!(labels(&menu_model(&state, true)).contains(&"Desk (right)"));
+        assert!(labels(&menu_model(&state, true)).contains(&"Desk"));
     }
 
     #[test]
@@ -775,7 +820,7 @@ mod tests {
             let mut state = running();
             state.set_sound(sound.clone());
             let menu = menu_model(&state, true);
-            let checked = menu.iter().filter_map(|entry| match entry {
+            let checked = flat(&menu).into_iter().filter_map(|entry| match entry {
                 Entry::Check {
                     checked: true,
                     enabled,
@@ -796,13 +841,16 @@ mod tests {
             output: Place::Itself,
             ..Default::default()
         });
-        assert!(!entries(&sound).0.contains("sound"), "not shared");
+        assert!(!entries(&sound).0.contains("Sound"), "not shared");
         sound.settings.shared = true;
         let pc = "Device ab:cd:ef:01";
         let (labels, checked) = entries(&sound);
-        let own = format!("’s sound on|{HERE}|{pc}|Everywhere|Play the sound of");
+        let own = format!(
+            "Sound of this {}|Play on|{HERE}|{pc}|Everywhere|Sound of",
+            &HERE[5..]
+        );
         assert!(labels.contains(&own), "{labels}");
-        let others = format!("Play the sound of {pc} on|{pc}|{HERE}|Everywhere|Use ");
+        let others = format!("Sound of {pc}|Play on|{pc}|{HERE}|Everywhere|Microphone|Use ");
         assert!(labels.contains(&others), "{labels}");
         let itself = (Action::PlaySoundOf(PC.to_owned(), Place::Itself), true);
         let nobody = (Action::OfferMicrophone(None), true);
@@ -822,15 +870,19 @@ mod tests {
             [(only.clone(), true), itself, nobody.clone()]
         );
         sound.links[0].output = Place::Elsewhere;
-        assert!(entries(&sound).0.contains("Everywhere|Another device|Use "));
+        assert!(
+            entries(&sound)
+                .0
+                .contains("Everywhere|Another device|Microphone|")
+        );
         // it is still what is chosen
         sound.links.clear();
         let (labels, checked) = entries(&sound);
-        assert!(labels.contains(&format!("|{pc} (not connected)|Everywhere|Use ")));
+        assert!(labels.contains(&format!("|{pc} (not connected)|Everywhere|Microphone|")));
         assert_eq!(checked, [(only, false), nobody]);
         sound.settings.output = Output::Here;
         assert!(
-            !entries(&sound).0.contains("sound"),
+            !entries(&sound).0.contains("Sound"),
             "there is nothing to choose"
         );
     }
@@ -852,7 +904,7 @@ mod tests {
         });
         let offer = Action::OfferMicrophone(Some(PC.to_owned()));
         let is_offered = |menu: &[Entry]| {
-            menu.iter().any(|entry| {
+            flat(menu).into_iter().any(|entry| {
                 matches!(entry, Entry::Check { checked: true, action, .. } if *action == offer)
             })
         };
@@ -875,6 +927,11 @@ mod tests {
         ] {
             assert!(labels_of(&both).contains(&text), "{text}");
         }
+        // whoever speaks near it sees that without opening anything
+        let top: Vec<_> = both.iter().map(label).collect();
+        assert!(top.contains(&format!("Microphone on: {pc} is listening").as_str()));
+        assert!(top.len() <= 13, "short: {top:?}");
+        assert_eq!(menu_update(Some(&first), &first.clone()), Update::Keep);
         // it can be taken back while the device is away
         sound.links.clear();
         let away = labels_of(&menu(&sound));

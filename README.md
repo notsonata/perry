@@ -14,7 +14,7 @@ Perry is a fork of [Lan Mouse](https://github.com/feschber/lan-mouse), the open-
 | Feature | Status |
 |---|---|
 | Two-way mouse and keyboard sharing, encrypted with DTLS and approved by certificate fingerprint | Works (from Lan Mouse) |
-| Menu bar app (macOS) and notification-area app (Windows): a short menu with status, devices, start/stop/restart, and a settings window with devices, input settings and logs | Being tested |
+| Menu bar app (macOS) and notification-area app (Windows): a short menu with status, devices, sound and start/stop, and a settings window with devices, input settings and logs | Being tested |
 | macOS app bundle with stable code signing, permission prompts, launch at login | In progress |
 | Windows: launch at login | Being tested |
 | Windows packaging | Planned |
