@@ -160,6 +160,16 @@ function Install-Perry {
         }
         throw
     }
+    # Perry was stopped, so it has to start again whatever happens to the rest
+    try { Register-Perry } finally {
+        # by the Explorer, so that it does not belong to this terminal
+        Start-Process explorer.exe -ArgumentList "`"$Exe`""
+    }
+    Write-Host "Perry is installed in $Target"
+}
+
+# What Windows shows of it: the Start menu, launch at login, Settings > Apps.
+function Register-Perry {
     if ($PSCommandPath -ne $Setup) { Copy-Item $PSCommandPath $Setup -Force }
 
     $link = (New-Object -ComObject WScript.Shell).CreateShortcut($Shortcut)
@@ -173,7 +183,8 @@ function Install-Perry {
     if ($run) { Set-ItemProperty $RunKey -Name Perry -Value "`"$Exe`"" }
 
     $remove = "powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$Setup`" -Uninstall"
-    $size = (Get-ChildItem $Target -Exclude '*.old' -File | Measure-Object Length -Sum).Sum
+    # not -Exclude: without a wildcard in the path, Windows PowerShell 5.1 then returns nothing
+    $size = (Get-ChildItem $Target -File | Where-Object Name -notlike '*.old' | Measure-Object Length -Sum).Sum
     New-Item $AppKey -Force | Out-Null
     $values = @{
         DisplayName = 'Perry'; DisplayVersion = (Get-Item $Exe).VersionInfo.ProductVersion
@@ -184,10 +195,6 @@ function Install-Perry {
     foreach ($name in $values.Keys) { Set-ItemProperty $AppKey -Name $name -Value "$($values[$name])" }
     foreach ($name in 'NoModify', 'NoRepair') { Set-ItemProperty $AppKey -Name $name -Value 1 -Type DWord }
     Set-ItemProperty $AppKey -Name EstimatedSize -Value ([int]($size / 1KB)) -Type DWord
-
-    # by the Explorer, so that it does not belong to this terminal
-    Start-Process explorer.exe -ArgumentList "`"$Exe`""
-    Write-Host "Perry is installed in $Target"
 }
 
 function Uninstall-Perry {
