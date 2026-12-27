@@ -301,7 +301,7 @@ To check on both machines: a button of the taskbar and its preview, a link or a 
 One status line, the devices by name, and submenus for sound and the microphone. Restart and the logs appear only when something is wrong. A microphone in use stays visible at the top level (ADR 0007).
 
 - **Files**: perry-tray/src/{menu,tray}.rs
-- **Status**: Done, confirmed by the user on 2026-12-27
+- **Status**: Being tested
 
 ### [P1] Everything in the clipboard, in both directions
 
