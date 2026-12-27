@@ -200,7 +200,7 @@ Microphones: [ADR 0011](decisions/0011-microphones.md). Built on 2026-12-26 for 
 - **In a call,** with the sound of the PC on the Mac at the same time.
 - Another microphone (headset in and out) while it is on; BlackHole or Steam's speakers chosen as the output: the menu says why it does not work.
 
-Camera, Mac → PC: [ADR 0013](decisions/0013-camera.md). Built on 2026-12-27. It is offered on the Mac, on the page Camera or in the menu, and programs on the PC find it as "Perry Camera". To check on the machines:
+Camera, Mac → PC: [ADR 0013](decisions/0013-camera.md). Built on 2026-12-27 and reviewed twice (one blocking and three high findings in the first round, all fixed; the last one, sound threads that a paired device could pile up, was older). It is offered on the Mac, on the page Camera or in the menu, and programs on the PC find it as "Perry Camera". A test film went through the decoder, the pipe and the installed virtual camera into Chrome with 30 pictures a second at 720p and 29 at 1080p; the real camera was never on. To check on the machines:
 - **Offer it on the Mac:** macOS asks for the camera and names Perry. Nothing is on yet: no green light.
 - **On the PC,** in a browser, Discord and Zoom: "Perry Camera" can be chosen, the picture comes within about two seconds, moves evenly for several minutes and is not mirrored or squeezed. The green light of the Mac comes and goes with the program.
 - **Both show it** while it is on. "Don't use" on the PC and "No other device" on the Mac end it at once.
@@ -294,7 +294,7 @@ On the PC, ordinary programs are told in 25 to 32 ms (`told_that_the_pointer_lef
 To check on both machines: a button of the taskbar and its preview, a link or a button at the edge lose their highlight after crossing; a tooltip closes; nothing lights up on the Mac during fast movements on the PC; clicks right after coming back reach the app; dragging files still works in both directions.
 
 - **Files**: perry-tray/src/{cover/,app.rs}, input-capture/src/macos.rs
-- **Status**: Being tested
+- **Status**: Done, confirmed by the user on 2026-12-27
 
 ### [P1] A short menu
 
