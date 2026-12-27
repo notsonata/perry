@@ -13,7 +13,7 @@ use camera_stream::Size;
 use peer_link::Fingerprint;
 use perry_tray::control::{CameraLink, FromMedia, Offer, VirtualCamera};
 
-use super::{Any, Engine, Event, Link, Part, RESTORE, trouble};
+use super::{Any, Engine, Event, Link, Part, RESTORE, is_over, trouble};
 use crate::media::{
     film::Film,
     pictures::{Route, Target},
@@ -127,11 +127,6 @@ pub enum Told {
     Unwanted,
 }
 
-/// once
-fn is_over(ending: &mut Option<Ending>) -> bool {
-    ending.take_if(|ending| ending.is_over()).is_some()
-}
-
 impl Engine {
     pub(super) fn offer_camera(&mut self, to: Option<String>) {
         self.cameras.virtual_camera = self.system.virtual_camera();
@@ -234,14 +229,12 @@ impl Engine {
 
     /// Whether the virtual camera was kept for long enough, and whether what had to end before
     /// something else can begin is over.
-    pub(super) fn look_at_cameras(&mut self) {
+    pub(super) fn look_at_cameras(&mut self) -> bool {
         let until = self.cameras.screen.as_ref().and_then(|screen| screen.until);
         let is_late = until.is_some_and(|until| until <= Instant::now());
         let was_filmed = is_over(&mut self.cameras.filmed);
         let was_shown = is_over(&mut self.cameras.shown);
-        if is_late || was_filmed || was_shown {
-            self.update();
-        }
+        is_late || was_filmed || was_shown
     }
 
     pub(super) fn update_cameras(&mut self) {

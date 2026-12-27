@@ -68,7 +68,7 @@ use super::{
     incoming::{self, Incoming},
     outgoing::Outgoing,
     pictures,
-    system::{Running, System, Trouble, Watched},
+    system::{Ending, Running, System, Trouble, Watched},
 };
 use crate::{
     helper::{
@@ -212,12 +212,16 @@ pub struct Engine {
     links: HashMap<Fingerprint, Link>,
     outgoing: Outgoing,
     recording: Option<Running>,
+    /// The one before. It has to be over first, as others decide how often it begins.
+    recorded: Option<Ending>,
     /// it is not to be heard here meanwhile
     quiet: Arc<AtomicBool>,
 
     /// what is sent of the microphone, and to whom
     speech: Outgoing,
     listening: Option<Running>,
+    /// like `recorded`
+    listened: Option<Ending>,
     /// This computer was locked since somebody listened. The microphone stays off until nobody
     /// listens any more, also when the other device was gone meanwhile.
     microphone_locked: bool,
@@ -258,9 +262,11 @@ impl Engine {
             links: HashMap::new(),
             outgoing: Outgoing::new(Source::Sound),
             recording: None,
+            recorded: None,
             quiet: Arc::default(),
             speech: Outgoing::new(Source::Microphone),
             listening: None,
+            listened: None,
             microphone_locked: false,
             watching: None,
             watched: Watched::default(),
@@ -285,7 +291,7 @@ impl Engine {
                 () = sleep(LOOK), if self.has_to_look() => {}
             }
             self.look_at_lock();
-            self.look_at_cameras();
+            self.look_at_what_ended();
             self.tell_app();
         }
         self.listening = None;
@@ -743,7 +749,17 @@ impl Engine {
     /// whether something can change that nobody tells
     fn has_to_look(&self) -> bool {
         let is_offered = self.settings.shared && self.settings.microphone.is_some();
-        !self.links.is_empty() || is_offered || self.has_to_look_at_cameras()
+        let has_to_end = self.recorded.is_some() || self.listened.is_some();
+        !self.links.is_empty() || is_offered || has_to_end || self.has_to_look_at_cameras()
+    }
+
+    /// whether what had to end before something else can begin is over
+    fn look_at_what_ended(&mut self) {
+        let recorded = is_over(&mut self.recorded);
+        let listened = is_over(&mut self.listened);
+        if self.look_at_cameras() || recorded || listened {
+            self.update();
+        }
     }
 
     fn update_microphones(&mut self) {
@@ -779,14 +795,17 @@ impl Engine {
         }
         let listen = !targets.is_empty();
         self.speech.set_targets(targets);
-        if listen && self.listening.is_none() {
+        if listen && self.listening.is_none() && self.listened.is_none() {
             log::info!("the microphone is on, for another device");
             let trouble = trouble(self.events.clone(), Part::Microphone);
             let heard = Box::new(self.speech.sender());
             self.listening = Some(self.system.listen(heard, trouble));
-        } else if !listen && self.listening.take().is_some() {
-            log::info!("the microphone is off");
-            self.set_problem(Part::Microphone, None);
+        } else if !listen {
+            if let Some(listening) = self.listening.take() {
+                log::info!("the microphone is off");
+                self.listened = Some(listening.stop());
+                self.set_problem(Part::Microphone, None);
+            }
         }
         if !self.watched.used {
             self.set_problem(Part::VirtualMicrophone, None);
@@ -832,20 +851,28 @@ impl Engine {
         let quiet = only_there && !(plays && self.system.quiet_is_for_all());
         self.quiet.store(quiet, Relaxed);
         self.outgoing.set_targets(targets);
-        if record && self.recording.is_none() {
+        if record && self.recording.is_none() && self.recorded.is_none() {
             log::info!("the sound of this computer is played on another device");
             let heard = Box::new(self.outgoing.sender());
             let trouble = trouble(self.events.clone(), Part::Recording);
             let recording = self.system.record(heard, self.quiet.clone(), trouble);
             self.recording = Some(recording);
-        } else if !record && self.recording.take().is_some() {
-            log::info!("the sound of this computer is not played elsewhere any more");
-            self.set_problem(Part::Recording, None);
+        } else if !record {
+            if let Some(recording) = self.recording.take() {
+                log::info!("the sound of this computer is not played elsewhere any more");
+                self.recorded = Some(recording.stop());
+                self.set_problem(Part::Recording, None);
+            }
         }
         if !plays {
             self.set_problem(Part::Playing, None);
         }
     }
+}
+
+/// once
+fn is_over(ending: &mut Option<Ending>) -> bool {
+    ending.take_if(|ending| ending.is_over()).is_some()
 }
 
 fn trouble(events: Events, part: Part) -> Trouble {

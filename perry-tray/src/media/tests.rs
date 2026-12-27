@@ -7,7 +7,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
+        atomic::{AtomicBool, Ordering::Relaxed},
     },
     time::{Duration, Instant},
 };
@@ -56,8 +56,8 @@ struct Fake {
     spoken: Mutex<Vec<f32>>,
     locked: AtomicBool,
     asked: AtomicBool,
-    films_now: AtomicU32,
-    most_films: AtomicU32,
+    /// one began before the one before it had ended
+    crowded: AtomicBool,
     /// the camera is on
     filming: AtomicBool,
     /// it is installed, there, and what a program wants of it
@@ -74,7 +74,10 @@ struct Set(Arc<Fake>, fn(&Fake) -> &AtomicBool);
 
 impl Set {
     fn new(fake: &Arc<Fake>, which: fn(&Fake) -> &AtomicBool) -> Self {
-        assert!(!which(fake).swap(true, Relaxed), "only one at a time");
+        if which(fake).swap(true, Relaxed) {
+            fake.crowded.store(true, Relaxed);
+            panic!("only one at a time");
+        }
         Self(fake.clone(), which)
     }
 }
@@ -137,8 +140,6 @@ impl System for FakeSystem {
     fn film(&self, film: Arc<Film>, trouble: Trouble) -> Running {
         let fake = self.0.clone();
         run("filming", trouble, move |control| {
-            let now = fake.films_now.fetch_add(1, Relaxed) + 1;
-            fake.most_films.fetch_max(now, Relaxed);
             let _set = Set::new(&fake, |fake| &fake.filming);
             control.works();
             while !control.stopped_within(TEN) {
@@ -152,7 +153,6 @@ impl System for FakeSystem {
             }
             // a camera takes a while to end
             std::thread::sleep(TEN * 5);
-            fake.films_now.fetch_sub(1, Relaxed);
             Ok(())
         })
     }
@@ -219,6 +219,8 @@ impl FakeSystem {
                 fake.quiet.store(quiet.load(Relaxed), Relaxed);
             }
             fake.quiet.store(false, Relaxed);
+            // and so does a microphone
+            std::thread::sleep(TEN * 5);
             Ok(())
         })
     }
@@ -927,18 +929,29 @@ async fn a_lock_is_remembered_when_the_connection_is_lost() {
 
 /// However often the other device changes its mind, one after the other is started.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn there_is_one_film_at_a_time() {
+async fn there_is_one_of_each_at_a_time() {
     let (pc, mac) = with_camera().await;
-    let filming = || mac.system.is(|s| &s.filming);
-    for _ in 0..20 {
-        pc.view(Some(Size::ALL[0]));
-        sleep(Duration::from_millis(15)).await;
-        pc.view(None);
-        sleep(Duration::from_millis(15)).await;
+    for (device, other) in [(&pc, &mac), (&mac, &pc)] {
+        let sound = SoundSettings {
+            shared: true,
+            microphone: Some(other.fingerprint.clone()),
+            ..Default::default()
+        };
+        device.events.send(Event::App(ToMedia::Sound(sound)));
     }
-    pc.view(Some(Size::ALL[0]));
-    until("on in the end", filming).await;
-    assert_eq!(mac.system.0.most_films.load(Relaxed), 1);
+    let is_on = |which: fn(&Fake) -> &AtomicBool| mac.system.is(which);
+    for i in 0..=40 {
+        let wanted = i % 2 == 0;
+        pc.view(wanted.then_some(Size::ALL[0]));
+        pc.system.0.program.store(wanted, Relaxed);
+        let place = if wanted { Place::Here } else { Place::Itself };
+        pc.choose(&mac, place);
+        sleep(Duration::from_millis(20)).await;
+    }
+    until("the camera is on", || is_on(|s| &s.filming)).await;
+    until("the microphone is on", || is_on(|s| &s.listening)).await;
+    until("the sound is recorded", || is_on(|s| &s.recording)).await;
+    assert!(!is_on(|s| &s.crowded));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

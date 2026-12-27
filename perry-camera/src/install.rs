@@ -103,7 +103,9 @@ fn remove(file: &Path) -> Result<()> {
     for number in 0..100 {
         let old = file.with_extension(format!("old{number}"));
         if !old.exists() && fs::rename(file, &old).is_ok() {
-            return remove_later(&old);
+            // one that stays does no harm
+            let _ = remove_later(&old);
+            return Ok(());
         }
     }
     Err(Error::from(io::Error::from(io::ErrorKind::ResourceBusy)))
