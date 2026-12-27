@@ -73,6 +73,55 @@ impl Bounds {
 /// 30 ms, so that none of them hears of it when it moves on.
 const REST_AFTER: Duration = Duration::from_millis(100);
 
+/// A cursor that is moved to another place is no movement of the mouse, but the system usually
+/// adds the way to the next movement. Sent on, or taken for a push against the edge, it would
+/// make the pointer jump back and forth between the computers.
+#[derive(Debug, Default)]
+struct Jump {
+    way: (f64, f64),
+    /// how many more movements may have it; some that are older can come first
+    left: u8,
+}
+
+impl Jump {
+    /// Shorter ones are what it takes to keep the cursor in place.
+    const MIN: f64 = 50.;
+
+    fn add(&mut self, x: f64, y: f64) {
+        if x.hypot(y) >= Self::MIN {
+            // the one before may still be on its way
+            let (before_x, before_y) = if self.left > 0 { self.way } else { (0., 0.) };
+            self.way = (before_x + x, before_y + y);
+            self.left = 8;
+        }
+    }
+
+    /// the movement of the mouse, if `moved` has the jump in it
+    fn without(&mut self, moved: (f64, f64)) -> Option<(f64, f64)> {
+        self.left = self.left.checked_sub(1)?;
+        let mouse = (moved.0 - self.way.0, moved.1 - self.way.1);
+        let is_in_it = mouse.0.hypot(mouse.1) < self.way.0.hypot(self.way.1) / 2.;
+        if is_in_it {
+            self.left = 0;
+        }
+        is_in_it.then_some(mouse)
+    }
+
+    /// Take the jump out of a movement of the mouse or trackpad here.
+    fn take_out(&mut self, ev: &CGEvent) {
+        let (x, y) = (
+            EventField::MOUSE_EVENT_DELTA_X,
+            EventField::MOUSE_EVENT_DELTA_Y,
+        );
+        let moved = (ev.get_double_value_field(x), ev.get_double_value_field(y));
+        if let Some(mouse) = self.without(moved) {
+            log::debug!("the cursor was moved: {moved:?} is {mouse:?} of the mouse");
+            ev.set_double_value_field(x, mouse.0);
+            ev.set_double_value_field(y, mouse.1);
+        }
+    }
+}
+
 /// the middle of the display with `at` on it
 fn middle_of(mut displays: impl Iterator<Item = CGRect>, at: CGPoint) -> Option<CGPoint> {
     displays.find(|d| d.contains(&at)).map(|d| {
@@ -97,6 +146,10 @@ struct InputCaptureState {
     /// around the notch, and ask where it is instead of waiting for events. They would stay
     /// open.
     rest: Option<CGPoint>,
+    /// where it was put last during this capture
+    placed: Option<CGPoint>,
+    /// how far the cursor was moved there or back
+    jump: Jump,
     /// bounds of the input capture area
     bounds: Bounds,
     /// current state of modifier keys
@@ -129,6 +182,8 @@ impl InputCaptureState {
             enter_position: None,
             entered_at: None,
             rest: None,
+            placed: None,
+            jump: Jump::default(),
             bounds: Bounds::default(),
             modifier_state: Default::default(),
             hand: Default::default(),
@@ -207,6 +262,7 @@ impl InputCaptureState {
         };
         self.enter_position = Some(location);
         self.rest = None;
+        self.placed = None;
         self.reset_cursor()
     }
 
@@ -239,6 +295,9 @@ impl InputCaptureState {
         let rest = self.rest.filter(|_| !self.hand.holds_any());
         let pos = rest.or(self.enter_position).expect("capture active");
         log::trace!("Resetting cursor position to: {}, {}", pos.x, pos.y);
+        if let Some(from) = self.placed.replace(pos) {
+            self.jump.add(pos.x - from.x, pos.y - from.y);
+        }
         CGDisplay::warp_mouse_cursor_position(pos).map_err(CaptureError::WarpCursor)
     }
 
@@ -761,6 +820,18 @@ fn create_event_tap<'a>(
             }
         }
 
+        // what is emulated says itself how far it moves
+        if matches!(
+            event_type,
+            CGEventType::MouseMoved
+                | CGEventType::LeftMouseDragged
+                | CGEventType::RightMouseDragged
+                | CGEventType::OtherMouseDragged
+        ) && !is_emulated(cg_ev)
+        {
+            state.jump.take_out(cg_ev);
+        }
+
         // Are we in a client?
         if let Some(current_pos) = state.current_pos {
             capture_position = Some(current_pos);
@@ -1197,6 +1268,70 @@ mod tests {
     use core_graphics::display::CGSize;
 
     const MS: u64 = 1_000_000;
+
+    #[test]
+    fn a_jump_of_the_cursor_is_no_movement_of_the_mouse() {
+        let mut jump = Jump::default();
+        assert_eq!(jump.without((3., 4.)), None);
+        // to the middle of the screen, as measured; an older movement comes first
+        jump.add(340., 555.);
+        assert_eq!(jump.without((-4., -20.)), None);
+        assert_eq!(jump.without((335., 553.)), Some((-5., -2.)));
+        assert_eq!(jump.without((335., 553.)), None, "only once");
+        // back to the edge: would be a push against it
+        jump.add(-340., -555.);
+        assert_eq!(jump.without((-338., -550.)), Some((2., 5.)));
+    }
+
+    #[test]
+    fn a_jump_is_taken_out_of_the_event() {
+        let source = CGEventSource::new(CGEventSourceStateID::Private).unwrap();
+        // it is only read, and never posted
+        let ev = CGEvent::new(source).unwrap();
+        ev.set_type(CGEventType::MouseMoved);
+        ev.set_double_value_field(EventField::MOUSE_EVENT_DELTA_X, -345.);
+        ev.set_double_value_field(EventField::MOUSE_EVENT_DELTA_Y, -552.);
+        let mut state = XMods::empty();
+        let mut jump = Jump::default();
+        jump.add(-340., -555.);
+        jump.take_out(&ev);
+        let mut events = vec![];
+        let moved = CGEventType::MouseMoved;
+        get_events(
+            &moved,
+            &ev,
+            &mut events,
+            &mut state,
+            &mut CapsLock::default(),
+        )
+        .unwrap();
+        let [CaptureEvent::Input(Event::Pointer(PointerEvent::Motion { dx, dy, .. }))] = events[..]
+        else {
+            panic!("{events:?}");
+        };
+        assert_eq!((dx, dy), (-5., 3.));
+    }
+
+    #[test]
+    fn a_jump_that_the_system_does_not_add_is_forgotten() {
+        let mut jump = Jump::default();
+        jump.add(340., 555.);
+        for _ in 0..8 {
+            assert_eq!(jump.without((20., 30.)), None);
+        }
+        assert_eq!(jump.without((340., 555.)), None);
+        // nor are the small steps that keep it in place
+        jump.add(-20., -30.);
+        assert_eq!(jump.without((-20., -30.)), None);
+    }
+
+    #[test]
+    fn there_and_back_without_a_movement_is_no_jump() {
+        let mut jump = Jump::default();
+        jump.add(340., 555.);
+        jump.add(-340., -555.);
+        assert_eq!(jump.without((3., 4.)), None);
+    }
 
     #[test]
     fn the_cursor_rests_in_the_middle_of_the_display_it_left() {
