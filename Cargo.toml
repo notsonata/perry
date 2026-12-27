@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "camera-stream",
     "clipboard-sync",
     "device-names",
     "file-transfer",
@@ -12,6 +13,7 @@ members = [
     "lan-mouse-gtk",
     "lan-mouse-proto",
     "peer-link",
+    "perry-camera",
     "perry-input-helper",
     "perry-tray",
     "sound-stream",

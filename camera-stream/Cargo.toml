@@ -1,0 +1,10 @@
+[package]
+name = "camera-stream"
+description = "the picture of a camera on its way to another device, and into the virtual camera there"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/notsonata/perry"
+publish = false
+
+[dependencies]
