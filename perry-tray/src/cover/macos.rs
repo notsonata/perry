@@ -1,27 +1,26 @@
 use objc2::{MainThreadMarker, MainThreadOnly, rc::Retained};
 use objc2_app_kit::{
-    NSBackingStoreType, NSColor, NSEvent, NSPanel, NSPopUpMenuWindowLevel,
+    NSBackingStoreType, NSColor, NSEvent, NSPanel, NSPopUpMenuWindowLevel, NSScreen,
     NSWindowCollectionBehavior, NSWindowStyleMask,
 };
-use objc2_foundation::{NSPoint, NSRect, NSSize};
+use objc2_foundation::NSRect;
 
 use super::Place;
 
-/// Fast movements carry the pointer away from the edge for a moment, before the service puts
-/// it back.
-const SIZE: f64 = 160.;
 /// Windows that are fully transparent are skipped by the system.
 const ALPHA: f64 = 0.01;
 
-/// made when it is first needed
+/// One for each screen, over all of it: a fast movement carries the pointer far from the edge
+/// for a moment, before the service puts it back, and the program there would hear of it.
+/// They are made when they are first needed.
 #[derive(Default)]
-pub struct Window(Option<Retained<NSPanel>>);
+pub struct Window(Vec<Retained<NSPanel>>);
 
 /// Above the Dock and the menu bar, and below the windows for dragging files.
 fn panel(mtm: MainThreadMarker) -> Retained<NSPanel> {
     let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
         NSPanel::alloc(mtm),
-        NSRect::new(NSPoint::ZERO, NSSize::new(SIZE, SIZE)),
+        NSRect::ZERO,
         NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
         NSBackingStoreType::Buffered,
         false,
@@ -52,10 +51,14 @@ impl Place for Window {
 
     fn show(&mut self) -> Result<(), String> {
         let mtm = MainThreadMarker::new().ok_or("not on the main thread")?;
-        let panel = self.0.get_or_insert_with(|| panel(mtm));
-        let at = NSEvent::mouseLocation();
-        panel.setFrameOrigin(NSPoint::new(at.x - SIZE / 2., at.y - SIZE / 2.));
-        panel.orderFrontRegardless();
+        let screens = NSScreen::screens(mtm);
+        while self.0.len() < screens.len() {
+            self.0.push(panel(mtm));
+        }
+        for (panel, screen) in self.0.iter().zip(&screens) {
+            panel.setFrame_display(screen.frame(), true);
+            panel.orderFrontRegardless();
+        }
         Ok(())
     }
 
@@ -65,7 +68,7 @@ impl Place for Window {
     }
 
     fn hide(&mut self) {
-        if let Some(panel) = &self.0 {
+        for panel in &self.0 {
             panel.orderOut(None);
         }
     }

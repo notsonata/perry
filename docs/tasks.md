@@ -257,9 +257,11 @@ Asked for 2026-12-27: after the pointer has crossed, the app that it left still 
 
 Measured on the Mac: a program is told within 12 to 26 ms, also while all movements are held back, and nothing has to be injected.
 
+On the Mac, the first version (`1a78576`) was not enough either. The window was 160 points wide, but the system moves the pointer before Perry gets to see a movement and puts it back at the edge. So every fast movement on the way over the other computer carried it onto the app for a moment, which was told each time that the pointer came and left (20 times in 160 ms in a test with movements like those of the trackpad). Now the window covers all screens, and the app is told nothing.
+
 On the PC, ordinary programs are told in 25 to 32 ms (`told_that_the_pointer_left`, run by hand), but the first version (`1a78576`) did not help: the Mac is below, so the pointer always ends up on the taskbar, and that of Windows 11 stays hovered with an open preview. It lets go only when the pointer moves on the window, at least 50 ms after that was shown (compared pixel by pixel: 0 of 2 without, 2 of 2 with it; a movement right away does nothing). So the pointer is moved by 3 pixels and back, marked like the movements of the file helper.
 
-To check on both machines: a button of the taskbar and its preview, a link or a button at the edge lose their highlight after crossing; a tooltip closes; clicks right after coming back reach the app; dragging files still works in both directions.
+To check on both machines: a button of the taskbar and its preview, a link or a button at the edge lose their highlight after crossing; a tooltip closes; nothing lights up on the Mac during fast movements on the PC; clicks right after coming back reach the app; dragging files still works in both directions.
 
 - **Files**: perry-tray/src/{cover/,app.rs}
 - **Status**: Being tested
