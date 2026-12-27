@@ -38,8 +38,8 @@ pub struct Decoder {
     transform: IMFTransform,
     size: Size,
     place: Place,
-    /// what it writes to
-    output: IMFSample,
+    /// how much room it needs for a picture
+    room: u32,
     number: i64,
 }
 
@@ -64,14 +64,14 @@ impl Decoder {
             let progressive = MFVideoInterlace_Progressive.0 as u32;
             kind.SetUINT32(&MF_MT_INTERLACE_MODE, progressive)?;
             transform.SetInputType(0, &kind, 0)?;
-            let (place, output) = choose_output(&transform, size)?;
+            let (place, room) = choose_output(&transform, size)?;
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
             Ok(Self {
                 transform,
                 size,
                 place,
-                output,
+                room,
                 number: 0,
             })
         }
@@ -121,8 +121,12 @@ impl Decoder {
         let mut is_there = false;
         // it cannot change that often
         for _ in 0..32 {
+            // A new one each time: it does not write to one that it has filled before.
+            let shown = foundation::sample()?;
+            // SAFETY: a plain call
+            unsafe { shown.AddBuffer(&foundation::buffer(self.room)?) }?;
             let mut output = [MFT_OUTPUT_DATA_BUFFER {
-                pSample: ManuallyDrop::new(Some(self.output.clone())),
+                pSample: ManuallyDrop::new(Some(shown.clone())),
                 ..Default::default()
             }];
             let mut status = 0;
@@ -137,12 +141,12 @@ impl Decoder {
             match done {
                 Ok(()) => {
                     to.truncate(before);
-                    self.copy(to)?;
+                    self.copy(&shown, to)?;
                     is_there = true;
                 }
                 Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(is_there),
                 Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
-                    (self.place, self.output) = choose_output(&self.transform, self.size)?;
+                    (self.place, self.room) = choose_output(&self.transform, self.size)?;
                 }
                 Err(e) => return Err(e),
             }
@@ -150,10 +154,10 @@ impl Decoder {
         Err(Error::from(INVALID))
     }
 
-    fn copy(&self, to: &mut Vec<u8>) -> Result<()> {
+    fn copy(&self, shown: &IMFSample, to: &mut Vec<u8>) -> Result<()> {
         // SAFETY: it is used while it is locked
         unsafe {
-            let buffer = self.output.ConvertToContiguousBuffer()?;
+            let buffer = shown.ConvertToContiguousBuffer()?;
             let (mut start, mut length) = (null_mut(), 0);
             buffer.Lock(&mut start, None, Some(&mut length))?;
             let from = slice::from_raw_parts(start.cast_const(), length as usize);
@@ -177,8 +181,8 @@ fn crop(from: &[u8], place: Place, size: Size, to: &mut Vec<u8>) -> Option<()> {
     Some(())
 }
 
-/// NV12 of this size, and something to write it to
-fn choose_output(transform: &IMFTransform, size: Size) -> Result<(Place, IMFSample)> {
+/// NV12 of this size, and how much room it needs
+fn choose_output(transform: &IMFTransform, size: Size) -> Result<(Place, u32)> {
     // SAFETY: plain calls with values that outlive them
     unsafe {
         let mut kinds = (0..).map(|i| transform.GetOutputAvailableType(0, i));
@@ -193,9 +197,7 @@ fn choose_output(transform: &IMFTransform, size: Size) -> Result<(Place, IMFSamp
         let place = place(&kind, size)?;
         let bytes = transform.GetOutputStreamInfo(0)?.cbSize;
         let needed = (place.pitch * place.lines * 3 / 2) as u32;
-        let sample = foundation::sample()?;
-        sample.AddBuffer(&foundation::buffer(bytes.max(needed))?)?;
-        Ok((place, sample))
+        Ok((place, bytes.max(needed)))
     }
 }
 
