@@ -1,15 +1,16 @@
-//! Knows where the sound of this computer is to be played and who may use its microphone, and
-//! has them recorded and played accordingly.
+//! Knows where the sound of this computer is to be played and who may use its microphone and its
+//! camera, and has them recorded, played and shown accordingly.
 //!
 //! # Between two helpers
 //!
-//! A helper only runs where sound is shared, so whoever is connected may be sent sound, and
-//! plays it. Each side opens one stream in one direction, and says there where its own sound
+//! A helper runs where sound or a camera is shared. Whoever says where its sound is played may be
+//! sent sound, and plays it. Each side opens one stream in one direction, and says there where its own sound
 //! is played, so that the other can show it, and what it wants the other to do:
 //!
 //! ```text
 //! version u8 = 2, then any number of u8:
 //!     0x00 to 0x03    my sound is played here, on yours, everywhere, on a third device
+//!     0x04            I do not share sound
 //!     0x10 to 0x12    play your sound there, here, everywhere
 //!     0x20            my microphone is not for you
 //!     0x21            you may use it: it is on while you say 0x31
@@ -18,14 +19,24 @@
 //!     0x40            I do not want your microphone any more
 //!     0x50 to 0x53    programs here can choose no virtual microphone, BlackHole, that of
 //!                     Steam, VB-CABLE
+//!     0x60 to 0x62    like 0x20 to 0x22, for my camera, which is on while you say 0x71 or 0x72
+//!     0x70            no program here uses your camera
+//!     0x71, 0x72      one does, in 1280 x 720 or 1920 x 1080
+//!     0x73            send a picture that can be shown without the ones before
+//!     0x80            I do not want your camera any more
+//!     0x90 to 0x92    there is no virtual camera for my system, it is not installed, or it is
 //! ```
 //!
 //! What is not known is skipped, so more can be added.
 //!
-//! Both kinds of sound are sent as datagrams (see the crate `sound-stream`).
+//! Both kinds of sound are sent as datagrams (see the crate `sound-stream`), and each picture of
+//! the camera in a stream of its own (see `camera-stream`).
+
+mod camera;
 
 use std::{
     collections::{HashMap, HashSet},
+    future::Future,
     io,
     net::SocketAddr,
     sync::{
@@ -35,12 +46,13 @@ use std::{
     time::Duration,
 };
 
+use camera_stream::Size;
 use lan_mouse_ipc::{FrontendEvent, FrontendRequest, HelperPeer};
 use peer_link::{Config, Connection, Fingerprint, Identity, Traffic};
 use perry_tray::{
     backoff::Backoff,
     control::{
-        FromMedia, OtherMicrophone, Output, Place, SoundLink, SoundSettings, ToMedia,
+        CameraLink, FromMedia, Offer, Output, Place, SoundLink, SoundSettings, ToMedia,
         VirtualMicrophone,
     },
 };
@@ -55,6 +67,7 @@ use super::{
     Event as Any, Events,
     incoming::{self, Incoming},
     outgoing::Outgoing,
+    pictures,
     system::{Running, System, Trouble, Watched},
 };
 use crate::{
@@ -66,6 +79,8 @@ use crate::{
 };
 
 const VERSION: u8 = 2;
+/// instead of where its sound is played
+const SILENT: u8 = 0x04;
 /// set in what the other one is asked to do
 const ASKED: u8 = 0x10;
 /// the microphone of the one who says it is not for the other one, is, or is off since a lock
@@ -116,6 +131,8 @@ pub enum Event {
     Trouble(Part, Option<String>),
     /// the virtual microphone of this computer
     Watched(Watched),
+    /// what a program here wants of the virtual camera
+    Viewed(Option<Size>),
     /// the connections could not be set up; try again
     Retry,
 }
@@ -127,11 +144,20 @@ pub enum Part {
     Playing,
     Microphone,
     VirtualMicrophone,
+    Camera,
+    VirtualCamera,
+}
+
+impl Part {
+    fn is_camera(self) -> bool {
+        matches!(self, Self::Camera | Self::VirtualCamera)
+    }
 }
 
 struct Link {
     connection: Connection,
-    /// where the sound of that device is played; `None` until it has told
+    /// where the sound of that device is played; `None` until it has told, or if it does not
+    /// share sound
     output: Option<Place>,
     /// what it says of its microphone
     offer: u8,
@@ -145,6 +171,7 @@ struct Link {
     tell: UnboundedSender<u8>,
     incoming: Arc<Incoming>,
     microphone: Arc<Incoming>,
+    camera: camera::Other,
     tasks: [JoinHandle<()>; 2],
 }
 
@@ -194,9 +221,12 @@ pub struct Engine {
     watching: Option<Running>,
     watched: Watched,
 
+    cameras: camera::Cameras,
+
     problems: Vec<(Part, String)>,
     /// what the app was told last
     told: (Vec<SoundLink>, Option<String>),
+    told_of_cameras: (Vec<CameraLink>, Option<String>),
 }
 
 impl Engine {
@@ -227,26 +257,31 @@ impl Engine {
             listening: None,
             watching: None,
             watched: Watched::default(),
+            cameras: camera::Cameras::default(),
             problems: Vec::new(),
             told: Default::default(),
+            told_of_cameras: Default::default(),
         }
     }
 
     /// until the app is gone
     pub async fn run(mut self, mut events: UnboundedReceiver<Any>) {
         (self.app)(FromMedia::Problem(None));
+        (self.app)(FromMedia::CameraProblem(None));
         loop {
             tokio::select! {
                 event = events.recv() => match event {
                     None | Some(Any::AppGone) => break,
                     Some(event) => self.handle(event),
                 },
-                () = sleep(LOOK), if !self.links.is_empty() => {}
+                () = sleep(LOOK), if !self.links.is_empty() || self.has_screen() => {}
             }
             self.look_at_lock();
+            self.look_at_screen();
             self.tell_app();
         }
         self.listening = None;
+        self.end_cameras();
         if let Some(recording) = self.recording.take() {
             recording.end(RESTORE);
         }
@@ -287,6 +322,8 @@ impl Engine {
                     let _ = link.tell.send(UNWANTED);
                 }
             }
+            Any::App(ToMedia::Camera(offered_to)) => self.offer_camera(offered_to),
+            Any::App(ToMedia::StopCameraOf(device)) => self.stop_camera_of(&device),
             Any::App(ToMedia::Choose { device, on }) => self.choose(&device, on),
             // see `run`
             Any::AppGone => {}
@@ -314,10 +351,10 @@ impl Engine {
                 heard_there: is_sounding && self.is_sent_to(*device, link),
                 heard_here: self.is_played(link) && link.incoming.last.is_recent(),
                 microphone: match link.offer {
-                    OFFERED if is_used => OtherMicrophone::InUse,
-                    OFFERED => OtherMicrophone::Offered,
-                    LOCKED => OtherMicrophone::Locked,
-                    _ => OtherMicrophone::Private,
+                    OFFERED if is_used => Offer::InUse,
+                    OFFERED => Offer::Offered,
+                    LOCKED => Offer::Locked,
+                    _ => Offer::Private,
                 },
                 listens: self.listening.is_some() && self.may_listen(*device, link),
                 virtual_microphone: link.virtual_microphone,
@@ -326,7 +363,20 @@ impl Engine {
         });
         let mut links: Vec<_> = links.collect();
         links.sort_by(|a, b| a.device.cmp(&b.device));
-        let problem = self.problems.first().map(|(_, problem)| problem.clone());
+        let problem = |other: fn(Part) -> bool| {
+            let first = self.problems.iter().find(|(part, _)| !other(*part));
+            first.map(|(_, problem)| problem.clone())
+        };
+        let camera_problem = problem(|part| !part.is_camera() && part != Part::Connections);
+        let problem = problem(Part::is_camera);
+        let cameras = self.camera_links();
+        if self.told_of_cameras.0 != cameras {
+            (self.app)(FromMedia::Cameras(cameras.clone()));
+        }
+        if self.told_of_cameras.1 != camera_problem {
+            (self.app)(FromMedia::CameraProblem(camera_problem.clone()));
+        }
+        self.told_of_cameras = (cameras, camera_problem);
         if self.told.0 != links {
             (self.app)(FromMedia::Sound(links.clone()));
         }
@@ -488,6 +538,7 @@ impl Engine {
                 self.watched = watched;
                 self.update();
             }
+            Event::Viewed(size) => self.viewed(size),
             Event::Retry => self.connect(),
         }
     }
@@ -499,7 +550,7 @@ impl Engine {
         if known == Some(id) || connection.is_closed() {
             return;
         }
-        log::info!("sound can be exchanged with {}", device.short());
+        log::info!("sound and cameras can be shared with {}", device.short());
         let (tell, telling) = unbounded_channel();
         let incoming = Arc::<Incoming>::default();
         let microphone = Arc::<Incoming>::default();
@@ -514,7 +565,14 @@ impl Engine {
                 trouble(events.clone(), part)
             }
         });
-        let talking = talk(connection.clone(), telling, self.events.clone());
+        let camera = camera::Other::default();
+        let pictures = pictures::receive(connection.clone(), camera.route.clone(), {
+            let tell = tell.clone();
+            move || {
+                let _ = tell.send(camera::WHOLE);
+            }
+        });
+        let talking = talk(connection.clone(), telling, pictures, self.events.clone());
         let link = Link {
             tasks: [tokio::spawn(talking), tokio::spawn(playing)],
             connection,
@@ -527,6 +585,7 @@ impl Engine {
             tell,
             incoming,
             microphone,
+            camera,
         };
         self.links.insert(device, link);
         self.update();
@@ -542,6 +601,7 @@ impl Engine {
             1 => link.output = Some(Place::Here),
             2 => link.output = Some(Place::Everywhere),
             3 => link.output = Some(Place::Elsewhere),
+            SILENT => link.output = None,
             asked if asked & !0x0F == ASKED => {
                 let output = match asked & 0x0F {
                     0 => Output::Here,
@@ -570,8 +630,14 @@ impl Engine {
             NONE => link.virtual_microphone = None,
             _ => match VIRTUAL.iter().find(|(there, _)| *there == byte) {
                 Some((_, microphone)) => link.virtual_microphone = Some(*microphone),
-                // of a newer version
-                None => return,
+                None => match link.camera.told(byte) {
+                    Some(told) => {
+                        let device = *device;
+                        self.told_about_camera(device, told);
+                    }
+                    // of a newer version
+                    None => return,
+                },
             },
         }
         self.look_at_lock();
@@ -598,7 +664,7 @@ impl Engine {
     /// what the device is told about the sound of this one
     fn state(&self, device: Fingerprint) -> u8 {
         match &self.settings.output {
-            _ if !self.settings.shared => 0,
+            _ if !self.settings.shared => SILENT,
             Output::Here => 0,
             Output::Only(only) if *only == device.to_string() => 1,
             Output::Everywhere => 2,
@@ -634,14 +700,17 @@ impl Engine {
         devices.min()
     }
 
-    /// A microphone that is on is turned off when the computer is locked, and none is turned
+    /// A microphone or camera that is on is turned off when the computer is locked, and none is turned
     /// on then.
     fn look_at_lock(&mut self) {
-        let is_wanted = |(device, link): (&Fingerprint, &Link)| self.may_listen(*device, link);
+        let is_wanted = |(device, link): (&Fingerprint, &Link)| {
+            self.may_listen(*device, link) || self.is_filmed_for(*device, link).is_some()
+        };
         if self.links.iter().any(is_wanted) && self.system.is_locked() {
-            log::info!("the microphone is off, as this computer is locked");
+            log::info!("the microphone and the camera are off, as this computer is locked");
             for link in self.links.values_mut() {
                 link.locked |= link.listens;
+                link.camera.lock();
             }
             self.update();
         }
@@ -689,7 +758,7 @@ impl Engine {
         if !self.watched.used {
             self.set_problem(Part::VirtualMicrophone, None);
         }
-        if self.links.is_empty() {
+        if self.links.is_empty() || !self.settings.shared {
             self.watching = None;
             // what programs do meanwhile is not known
             self.watched.used = false;
@@ -706,6 +775,7 @@ impl Engine {
     /// Something was chosen here or there, or the connections changed.
     fn update(&mut self) {
         self.update_microphones();
+        self.update_cameras();
         let mut targets = Vec::new();
         let mut plays = false;
         for (device, link) in &self.links {
@@ -752,15 +822,22 @@ fn trouble(events: Events, part: Part) -> Trouble {
             Part::Playing => "The sound cannot be played",
             Part::Microphone => "The microphone of this computer cannot be used",
             Part::VirtualMicrophone => "The microphone of the other device cannot be used here",
+            Part::Camera => "The camera of this computer cannot be used",
+            Part::VirtualCamera => "The camera of the other device cannot be used here",
         };
         let problem = problem.map(|problem| format!("{what}: {problem}."));
         events.send(Any::Link(Event::Trouble(part, problem)));
     })
 }
 
-/// Tell the other helper what is in `telling`, and listen to what it says, until the
-/// connection ends.
-async fn talk(connection: Connection, telling: UnboundedReceiver<u8>, events: Events) {
+/// Tell the other helper what is in `telling`, listen to what it says, and receive its pictures,
+/// until the connection ends.
+async fn talk(
+    connection: Connection,
+    telling: UnboundedReceiver<u8>,
+    pictures: impl Future<Output = ()>,
+    events: Events,
+) {
     let id = connection.id();
     let listening = async {
         let mut stream = connection.quic().accept_uni().await.ok()?;
@@ -768,15 +845,23 @@ async fn talk(connection: Connection, telling: UnboundedReceiver<u8>, events: Ev
         stream.read_exact(&mut byte).await.ok()?;
         if byte[0] != VERSION {
             log::warn!(
-                "{} has another version of Perry, and no sound can be exchanged with it",
+                "{} has another version of Perry, and nothing can be shared with it",
                 connection.fingerprint().short()
             );
             return None;
         }
-        while stream.read_exact(&mut byte).await.is_ok() {
-            events.send(Any::Link(Event::Told { id, byte: byte[0] }));
-        }
-        Some(())
+        // the streams after the first one
+        let pictures = async {
+            pictures.await;
+            Some(())
+        };
+        let told = async {
+            while stream.read_exact(&mut byte).await.is_ok() {
+                events.send(Any::Link(Event::Told { id, byte: byte[0] }));
+            }
+            Some(())
+        };
+        tokio::join!(told, pictures).0
     };
     let telling = tell(&connection, telling);
     // either may end before, if the other helper is of another version
@@ -785,7 +870,7 @@ async fn talk(connection: Connection, telling: UnboundedReceiver<u8>, events: Ev
         _ = async { tokio::join!(listening, telling, std::future::pending::<()>()) } => return,
     };
     log::info!(
-        "no sound can be exchanged with {} any more: {reason}",
+        "nothing can be shared with {} any more: {reason}",
         connection.fingerprint().short()
     );
     events.send(Any::Link(Event::Lost { id }));

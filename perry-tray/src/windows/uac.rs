@@ -166,9 +166,14 @@ pub fn installed_program() -> Option<PathBuf> {
 /// Run `program command` elevated with a hidden window, and wait for its end.
 /// Blocks: call it from a thread of its own.
 pub fn run(command: Command, program: &Path) -> Ran {
+    run_elevated(program, command.arg())
+}
+
+/// like [`run`], with these arguments
+pub fn run_elevated(program: &Path, arguments: &str) -> Ran {
     let file: Vec<u16> = program.as_os_str().encode_wide().chain(Some(0)).collect();
     let verb = wide("runas");
-    let parameters = wide(command.arg());
+    let parameters = wide(arguments);
 
     // The shell may use COM for the launch. S_FALSE (already initialized) counts as
     // success and has to be balanced as well; a different apartment (negative) does not.

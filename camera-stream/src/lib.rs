@@ -1,10 +1,29 @@
-//! The picture of a camera on its way from one device to another (Perry, ADR 0012), without the
+//! The picture of a camera on its way from one device to another (Perry, ADR 0013), without the
 //! devices and without the network.
 //!
+//! - [`Picture`] is what is sent, [`Order`] puts pictures that arrive unevenly into order, and
+//!   [`Pace`] leaves some out when the network does not keep up.
 //! - [`local`] is what the virtual camera (the crate `perry-camera`, which Windows loads into a
 //!   service of its own) and Perry say to each other on the same PC.
+//!
+//! # Between two devices
+//!
+//! One QUIC stream in one direction for each picture, integers in little endian:
+//!
+//! ```text
+//! kind u8 = 0x01, flags u8 (1: whole), width u16, height u16, reserved u16, number u32,
+//! H.264 with start codes (Annex B), until the end of the stream
+//! ```
+//!
+//! A picture that is not whole only holds what is new since the one before, by number. The
+//! numbers of a connection go on when the camera is turned off and on.
 
 pub mod local;
+mod pace;
+mod picture;
+
+pub use pace::Pace;
+pub use picture::{Encoded, HEADER, MOST_BYTES, Order, Picture};
 
 /// Width and height of a picture. Both are even.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

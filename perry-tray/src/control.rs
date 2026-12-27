@@ -21,6 +21,7 @@ pub enum Page {
     Devices,
     Input,
     Audio,
+    Camera,
     General,
     Logs,
 }
@@ -65,6 +66,14 @@ pub enum ToApp {
     OfferMicrophone(Option<String>),
     /// do not use the microphone of the device with this fingerprint any more
     StopMicrophoneOf(String),
+    /// Let the device with this fingerprint use the camera of this computer, or none. Kept by
+    /// the app and not offered to other programs or devices.
+    OfferCamera(Option<String>),
+    /// do not use the camera of the device with this fingerprint any more
+    StopCameraOf(String),
+    /// also when there is one of another version
+    InstallVirtualCamera,
+    RemoveVirtualCamera,
     /// do not ask about the device with this fingerprint again until Perry is started anew
     IgnoreDevice(String),
     Relaunch,
@@ -105,6 +114,8 @@ pub struct Status {
     pub files: Option<Files>,
     /// `None`: not available here
     pub sound: Option<Sound>,
+    /// `None`: not available here
+    pub camera: Option<Camera>,
     pub service_log: PathBuf,
     pub app_log: PathBuf,
 }
@@ -299,6 +310,11 @@ pub enum ToMedia {
     },
     /// tell the device with this fingerprint that its microphone is not to be used here
     StopMicrophoneOf(String),
+    /// First, after every change, and when the virtual camera was installed or removed: the
+    /// device with this fingerprint may use the camera of this computer.
+    Camera(Option<String>),
+    /// tell the device with this fingerprint that its camera is not to be used here
+    StopCameraOf(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -313,6 +329,12 @@ pub enum FromMedia {
     VirtualMicrophone(Option<VirtualMicrophone>),
     /// the other device does not want the microphone of this computer any more
     MicrophoneStopped,
+    /// the connected devices that know of cameras, after every change
+    Cameras(Vec<CameraLink>),
+    /// why a camera does not work, until it is solved
+    CameraProblem(Option<String>),
+    /// the other device does not want the camera of this computer any more
+    CameraStopped,
 }
 
 /// a connected device that shares sound
@@ -327,25 +349,25 @@ pub struct SoundLink {
     /// something of it is to be heard here
     pub heard_here: bool,
     /// its microphone, for the programs here
-    pub microphone: OtherMicrophone,
+    pub microphone: Offer,
     /// the microphone of this computer is on, as a program there listens to it
     pub listens: bool,
     /// what programs there can choose to use the microphone of this computer
     pub virtual_microphone: Option<VirtualMicrophone>,
 }
 
-/// the microphone of another device
+/// the microphone or the camera of another device
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum OtherMicrophone {
+pub enum Offer {
     /// it may not be used here
     #[default]
     Private,
-    /// it is off until a program here listens to it
+    /// it is off until a program here uses it
     Offered,
-    /// a program here listens to it
+    /// a program here uses it
     InUse,
-    /// A program here listens, but that device was locked meanwhile. It stays off until a
-    /// program begins to listen anew.
+    /// A program here uses it, but that device was locked meanwhile. It stays off until a
+    /// program begins anew.
     Locked,
 }
 
@@ -367,6 +389,75 @@ impl VirtualMicrophone {
             Self::Cable => "CABLE Output (VB-Audio Virtual Cable)",
         }
     }
+}
+
+/// whether this computer has a camera that others can use
+pub const CAMERA_AVAILABLE: bool = cfg!(target_os = "macos");
+
+/// what programs call the virtual camera; Windows adds that it is one
+pub const CAMERA_NAME: &str = "Perry Camera";
+
+/// What programs can choose to use the camera of another device. Perry's own, and only on
+/// Windows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VirtualCamera {
+    /// there is none for this system
+    #[default]
+    Unavailable,
+    /// it can be installed
+    Missing,
+    /// that of another version, which has to be replaced
+    Outdated,
+    Installed,
+}
+
+/// a connected device, as far as cameras are concerned
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CameraLink {
+    /// its fingerprint
+    pub device: String,
+    /// its camera, for the programs here
+    pub camera: Offer,
+    /// the camera of this computer is on, as a program there uses it
+    pub films: bool,
+    /// what programs there can choose to use the camera of this computer
+    pub virtual_camera: VirtualCamera,
+}
+
+/// Cameras, as the window and the menu show them.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Camera {
+    /// who may use the camera of this computer
+    pub offered_to: Option<String>,
+    pub links: Vec<CameraLink>,
+    pub problem: Option<String>,
+    /// that of this computer
+    pub virtual_camera: VirtualCamera,
+    /// it is being installed or removed
+    pub busy: bool,
+}
+
+impl Camera {
+    /// Who can be given the camera of this computer, where `None` is nobody, and whether it is
+    /// there.
+    pub fn viewers(&self) -> Vec<(Option<String>, bool)> {
+        let can = |link: &&CameraLink| link.virtual_camera != VirtualCamera::Unavailable;
+        let devices = self.links.iter().filter(can);
+        with_chosen(devices.map(|link| &link.device), &self.offered_to)
+    }
+}
+
+/// nobody, the devices that are there, and the one that is chosen
+fn with_chosen<'a>(
+    there: impl Iterator<Item = &'a String>,
+    chosen: &Option<String>,
+) -> Vec<(Option<String>, bool)> {
+    let mut all = vec![(None, true)];
+    all.extend(there.map(|device| (Some(device.clone()), true)));
+    if all.iter().all(|(device, _)| device != chosen) {
+        all.push((chosen.clone(), false));
+    }
+    all
 }
 
 /// Sound between devices, as the window and the menu show it.
@@ -397,13 +488,8 @@ impl Sound {
     /// Who can be given the microphone of this computer, where `None` is nobody, and whether
     /// it is there.
     pub fn listeners(&self) -> Vec<(Option<String>, bool)> {
-        let mut listeners = vec![(None, true)];
-        listeners.extend(self.links.iter().map(|l| (Some(l.device.clone()), true)));
-        let chosen = &self.settings.microphone;
-        if listeners.iter().all(|(listener, _)| listener != chosen) {
-            listeners.push((chosen.clone(), false));
-        }
-        listeners
+        let devices = self.links.iter().map(|link| &link.device);
+        with_chosen(devices, &self.settings.microphone)
     }
 }
 

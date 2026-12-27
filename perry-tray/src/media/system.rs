@@ -1,13 +1,16 @@
 //! The sound of this computer, as far as the engine is concerned.
 
 use std::{
-    sync::{Arc, Condvar, Mutex, PoisonError, atomic::AtomicBool},
+    sync::{Arc, Condvar, Mutex, PoisonError, atomic::AtomicBool, mpsc::Receiver},
     thread,
     time::Duration,
 };
 
-use perry_tray::control::VirtualMicrophone;
+use camera_stream::{Picture, Size};
+use perry_tray::control::{VirtualCamera, VirtualMicrophone};
 use sound_stream::Frame;
+
+use super::film::Film;
 
 /// is given what was recorded, from a thread of its own
 pub type Heard = Box<dyn FnMut(&[Frame]) + Send>;
@@ -29,6 +32,17 @@ pub struct Watched {
 /// is told at first, and after each change
 pub type Watch = Box<dyn Fn(Watched) + Send>;
 
+/// for the virtual camera, which there is only on Windows
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub struct Show {
+    /// in the right order
+    pub pictures: Receiver<Picture>,
+    /// is set if one cannot be shown, so that a whole one is needed
+    pub broken: Arc<AtomicBool>,
+    /// Is told, after each change, which size a program here uses. `None`: there is none.
+    pub viewed: Arc<dyn Fn(Option<Size>) + Send + Sync>,
+}
+
 /// All go on until what they return is dropped, and are tried again after a problem.
 pub trait System: Send + Sync + 'static {
     /// What is to be heard on this computer, except for what [`Self::play`] plays. While
@@ -47,6 +61,26 @@ pub trait System: Send + Sync + 'static {
     fn watch(&self, report: Watch) -> Running;
     /// nobody is at the computer
     fn is_locked(&self) -> bool;
+
+    /// The camera, which is on until this ends.
+    fn film(&self, _film: Arc<Film>, trouble: Trouble) -> Running {
+        run(
+            "filming",
+            trouble,
+            |_| Err("it cannot be shared".to_owned()),
+        )
+    }
+    /// like [`Self::ask_to_listen`]
+    fn ask_to_film(&self) {}
+    fn virtual_camera(&self) -> VirtualCamera {
+        VirtualCamera::Unavailable
+    }
+    /// Programs can choose the virtual camera until this ends. Called within a Tokio runtime.
+    fn show(&self, _show: Show, trouble: Trouble) -> Running {
+        run("the virtual camera", trouble, |_| {
+            Err("there is none".to_owned())
+        })
+    }
 }
 
 /// the pause after a problem

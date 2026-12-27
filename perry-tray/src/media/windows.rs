@@ -1,7 +1,11 @@
-//! WASAPI.
+//! WASAPI, and Media Foundation for cameras.
 
+mod camera;
+mod decoder;
 mod devices;
+mod foundation;
 mod microphone;
+mod pipe;
 mod play;
 mod quiet;
 
@@ -16,7 +20,9 @@ use std::{
     time::Duration,
 };
 
+use perry_tray::control::VirtualCamera;
 use sound_stream::{Frame, RATE};
+use tokio::runtime::Handle;
 use windows::Win32::{
     Foundation::{CloseHandle, HANDLE, WAIT_EVENT, WAIT_OBJECT_0, WAIT_TIMEOUT},
     Media::Audio::{
@@ -41,7 +47,7 @@ use windows::Win32::{
 };
 use windows_core::{HRESULT, IUnknown, Interface, PCWSTR, Ref, implement};
 
-use super::system::{Control, Fill, Heard, Running, System, Trouble, Watch, run};
+use super::system::{Control, Fill, Heard, Running, Show, System, Trouble, Watch, run};
 
 /// how long the system may take to begin
 const BEGIN: Duration = Duration::from_secs(5);
@@ -103,6 +109,25 @@ impl System for Windows {
 
     fn is_locked(&self) -> bool {
         microphone::is_locked()
+    }
+
+    fn virtual_camera(&self) -> VirtualCamera {
+        virtual_camera()
+    }
+
+    fn show(&self, show: Show, trouble: Trouble) -> Running {
+        let runtime = Handle::current();
+        run("the virtual camera", trouble, move |control| {
+            camera::show(&show, &runtime, control)
+        })
+    }
+}
+
+/// whether programs here can choose it
+pub fn virtual_camera() -> VirtualCamera {
+    match camera::is_possible() {
+        true => crate::windows::virtual_camera::state(),
+        false => VirtualCamera::Unavailable,
     }
 }
 

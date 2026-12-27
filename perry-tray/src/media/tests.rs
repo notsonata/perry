@@ -9,10 +9,12 @@ use std::{
     time::{Duration, Instant},
 };
 
+use camera_stream::{Encoded, Picture, Size};
 use lan_mouse_ipc::{FrontendEvent, FrontendRequest, HelperPeer};
 use peer_link::Identity;
 use perry_tray::control::{
-    FromMedia, OtherMicrophone, Output, Place, SoundLink, SoundSettings, ToMedia, VirtualMicrophone,
+    CameraLink, FromMedia, Offer, Output, Place, SoundLink, SoundSettings, ToMedia, VirtualCamera,
+    VirtualMicrophone,
 };
 use sound_stream::RATE;
 use tokio::{
@@ -23,7 +25,8 @@ use tokio::{
 use super::{
     Event, Events,
     engine::{Engine, Options},
-    system::{Fill, Heard, Running, System, Trouble, Watch, Watched, run},
+    film::Film,
+    system::{Fill, Heard, Running, Show, System, Trouble, Watch, Watched, run},
 };
 use crate::helper::service;
 
@@ -50,6 +53,15 @@ struct Fake {
     spoken: Mutex<Vec<f32>>,
     locked: AtomicBool,
     asked: AtomicBool,
+    /// the camera is on
+    filming: AtomicBool,
+    /// it is installed, there, and what a program wants of it
+    virtual_camera: AtomicBool,
+    shown: AtomicBool,
+    viewing: Mutex<Option<Size>>,
+    pictures: Mutex<Vec<Picture>>,
+    /// it needs a whole picture
+    lost: AtomicBool,
 }
 
 /// sets it as long as this is there
@@ -115,6 +127,54 @@ impl System for FakeSystem {
 
     fn is_locked(&self) -> bool {
         self.0.locked.load(Relaxed)
+    }
+
+    fn film(&self, film: Arc<Film>, trouble: Trouble) -> Running {
+        let fake = self.0.clone();
+        run("filming", trouble, move |control| {
+            let _set = Set::new(&fake, |fake| &fake.filming);
+            control.works();
+            while !control.stopped_within(TEN) {
+                if let Some(take) = film.take() {
+                    let encoded = Encoded {
+                        bytes: vec![7; 20_000],
+                        whole: take.whole,
+                    };
+                    film.send(film.size(), encoded);
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn virtual_camera(&self) -> VirtualCamera {
+        match self.0.virtual_camera.load(Relaxed) {
+            true => VirtualCamera::Installed,
+            false => VirtualCamera::Missing,
+        }
+    }
+
+    fn show(&self, show: Show, trouble: Trouble) -> Running {
+        let fake = self.0.clone();
+        run("showing", trouble, move |control| {
+            let _set = Set::new(&fake, |fake| &fake.shown);
+            control.works();
+            let mut last = None;
+            while !control.stopped_within(Duration::from_millis(1)) {
+                let viewing = *fake.viewing.lock().unwrap();
+                if std::mem::replace(&mut last, viewing) != viewing {
+                    (show.viewed)(viewing);
+                }
+                if fake.lost.swap(false, Relaxed) {
+                    show.broken.store(true, Relaxed);
+                }
+                fake.pictures
+                    .lock()
+                    .unwrap()
+                    .extend(show.pictures.try_iter());
+            }
+            Ok(())
+        })
     }
 }
 
@@ -218,8 +278,9 @@ struct Device {
     problem: Option<String>,
     /// for this device, on another one
     chosen: Option<Output>,
-    /// its microphone is not wanted any more
+    /// its microphone or camera is not wanted any more
     stopped: bool,
+    cameras: Vec<CameraLink>,
     system: FakeSystem,
     port: u16,
 }
@@ -264,6 +325,7 @@ impl Device {
             problem: None,
             chosen: None,
             stopped: false,
+            cameras: Vec::new(),
             system,
             port: 0,
         }
@@ -339,16 +401,47 @@ impl Device {
     async fn link(&mut self, what: &str, is_so: impl Fn(Option<&SoundLink>) -> bool) {
         let waiting = async {
             while !is_so(self.links.first()) {
-                match self.app.recv().await.expect("runs") {
-                    FromMedia::Sound(links) => self.links = links,
-                    FromMedia::Problem(problem) => self.problem = problem,
-                    FromMedia::Chosen(output) => self.chosen = Some(output),
-                    FromMedia::MicrophoneStopped => self.stopped = true,
-                    FromMedia::VirtualMicrophone(_) => {}
-                }
+                self.hear().await;
             }
         };
         timeout(Duration::from_secs(15), waiting).await.expect(what);
+    }
+
+    /// likewise, for cameras
+    async fn camera(&mut self, what: &str, is_so: impl Fn(Option<&CameraLink>) -> bool) {
+        let waiting = async {
+            while !is_so(self.cameras.first()) {
+                self.hear().await;
+            }
+        };
+        timeout(Duration::from_secs(15), waiting).await.expect(what);
+    }
+
+    /// what the app is told next
+    async fn hear(&mut self) {
+        match self.app.recv().await.expect("runs") {
+            FromMedia::Sound(links) => self.links = links,
+            FromMedia::Problem(problem) => self.problem = problem,
+            FromMedia::Chosen(output) => self.chosen = Some(output),
+            FromMedia::MicrophoneStopped | FromMedia::CameraStopped => self.stopped = true,
+            FromMedia::VirtualMicrophone(_) => {}
+            FromMedia::Cameras(cameras) => self.cameras = cameras,
+            FromMedia::CameraProblem(problem) => assert_eq!(problem, None),
+        }
+    }
+
+    fn offer_camera(&self, to: Option<&Device>) {
+        let to = to.map(|device| device.fingerprint.clone());
+        self.events.send(Event::App(ToMedia::Camera(to)));
+    }
+
+    /// a program chooses the virtual camera
+    fn view(&self, size: Option<Size>) {
+        *self.system.0.viewing.lock().unwrap() = size;
+    }
+
+    fn pictures(&self) -> Vec<Picture> {
+        std::mem::take(&mut *self.system.0.pictures.lock().unwrap())
     }
 }
 
@@ -533,10 +626,8 @@ async fn a_microphone_is_on_only_while_a_program_of_the_chosen_device_listens() 
     program(false);
 
     pc.offer_microphone(Some(&mac));
-    mac.link("offered", |link| {
-        link.unwrap().microphone == OtherMicrophone::Offered
-    })
-    .await;
+    mac.link("offered", |link| link.unwrap().microphone == Offer::Offered)
+        .await;
     assert!(pc.system.is(|s| &s.asked), "while somebody is there");
     pc.link("known", |link| {
         link.unwrap().virtual_microphone == Some(VirtualMicrophone::Cable)
@@ -567,7 +658,7 @@ async fn a_microphone_is_on_only_while_a_program_of_the_chosen_device_listens() 
     pc.offer_microphone(None);
     until("off", || !is_on(&pc)).await;
     mac.link("taken back", |link| {
-        link.unwrap().microphone == OtherMicrophone::Private
+        link.unwrap().microphone == Offer::Private
     })
     .await;
     pc.offer_microphone(Some(&mac));
@@ -591,10 +682,8 @@ async fn a_locked_computer_does_not_listen_and_does_not_begin_again_by_itself() 
     until("on", is_on).await;
     lock(true);
     until("off", || !is_on()).await;
-    mac.link("told", |link| {
-        link.unwrap().microphone == OtherMicrophone::Locked
-    })
-    .await;
+    mac.link("told", |link| link.unwrap().microphone == Offer::Locked)
+        .await;
     lock(false);
     pause().await;
     assert!(!is_on(), "not by itself");
@@ -602,15 +691,11 @@ async fn a_locked_computer_does_not_listen_and_does_not_begin_again_by_itself() 
     // a program begins anew, but too early
     lock(true);
     program(false);
-    mac.link("told", |link| {
-        link.unwrap().microphone == OtherMicrophone::Offered
-    })
-    .await;
+    mac.link("told", |link| link.unwrap().microphone == Offer::Offered)
+        .await;
     program(true);
-    mac.link("told", |link| {
-        link.unwrap().microphone == OtherMicrophone::Locked
-    })
-    .await;
+    mac.link("told", |link| link.unwrap().microphone == Offer::Locked)
+        .await;
     assert!(!is_on());
     lock(false);
     program(false);
@@ -635,4 +720,150 @@ async fn the_other_device_can_stop_a_microphone_but_not_start_it() {
     timeout(Duration::from_secs(5), told).await.expect("told");
     sleep(Duration::from_millis(200)).await;
     assert!(!pc.system.is(|s| &s.listening));
+}
+
+/// The Mac has the camera, and neither shares sound.
+async fn with_camera() -> (Device, Device) {
+    let (mut pc, mut mac) = pair().await;
+    pc.system.0.virtual_camera.store(true, Relaxed);
+    for device in [&pc, &mac] {
+        let sound = ToMedia::Sound(SoundSettings::default());
+        device.events.send(Event::App(sound));
+        device.offer_camera(None);
+    }
+    pc.link("no sound", |link| link.is_none()).await;
+    mac.link("no sound", |link| link.is_none()).await;
+    mac.camera("known", |link| {
+        link.is_some_and(|link| link.virtual_camera == VirtualCamera::Installed)
+    })
+    .await;
+    assert!(!pc.system.is(|s| &s.shown), "nobody offers one");
+    mac.offer_camera(Some(&pc));
+    until("there", || pc.system.is(|s| &s.shown)).await;
+    pc.camera("offered", |link| {
+        link.is_some_and(|link| link.camera == Offer::Offered)
+    })
+    .await;
+    (pc, mac)
+}
+
+/// each can be shown after the one before
+fn follow(pictures: &[Picture]) -> bool {
+    let pairs = pictures.windows(2);
+    let follows = |two: &[Picture]| {
+        two[1].number == two[0].number + 1 || two[1].encoded.whole && two[1].number > two[0].number
+    };
+    pictures[0].encoded.whole && pairs.into_iter().all(follows)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_camera_is_on_only_while_a_program_of_the_chosen_device_uses_it() {
+    let (mut pc, mut mac) = with_camera().await;
+    let filming = mac.system.clone();
+    let is_on = || filming.is(|s| &s.filming);
+    sleep(Duration::from_millis(100)).await;
+    assert!(!is_on(), "nobody uses it");
+
+    pc.view(Some(Size::ALL[0]));
+    until("on", is_on).await;
+    mac.camera("told", |link| link.unwrap().films).await;
+    pc.camera("told", |link| link.unwrap().camera == Offer::InUse)
+        .await;
+    sleep(Duration::from_millis(500)).await;
+    let pictures = pc.pictures();
+    assert!(pictures.len() > 20, "{}", pictures.len());
+    assert!(follow(&pictures));
+    assert!(
+        pictures
+            .iter()
+            .all(|p| p.size == Size::ALL[0] && p.encoded.bytes.len() == 20_000)
+    );
+    let whole = pictures.iter().filter(|p| p.encoded.whole).count();
+    assert!(whole <= 3, "only when it is needed: {whole}");
+
+    // one could not be shown
+    pc.system.0.lost.store(true, Relaxed);
+    sleep(Duration::from_millis(300)).await;
+    let pictures = pc.pictures();
+    assert!(pictures.iter().any(|p| p.encoded.whole));
+
+    // the program wants another size
+    pc.view(Some(Size::ALL[1]));
+    let system = pc.system.clone();
+    until("larger", || {
+        let pictures = system.0.pictures.lock().unwrap();
+        pictures
+            .iter()
+            .any(|p| p.size == Size::ALL[1] && p.encoded.whole)
+    })
+    .await;
+    assert!(is_on());
+
+    pc.view(None);
+    until("off", || !is_on()).await;
+    mac.camera("told", |link| !link.unwrap().films).await;
+    sleep(Duration::from_millis(100)).await;
+    pc.pictures();
+    pc.view(Some(Size::ALL[0]));
+    until("on again", is_on).await;
+    sleep(Duration::from_millis(300)).await;
+    assert!(follow(&pc.pictures()));
+
+    // taken back
+    mac.offer_camera(None);
+    until("off", || !is_on()).await;
+    until("gone", || !pc.system.is(|s| &s.shown)).await;
+    mac.offer_camera(Some(&pc));
+    until("on again", is_on).await;
+
+    // the approval as well, but a program does not lose the virtual camera at once
+    mac.allow(&[]);
+    until("off", || !is_on()).await;
+    pc.camera("told", |link| link.is_none()).await;
+    assert!(pc.system.is(|s| &s.shown));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_locked_computer_does_not_film_and_the_other_device_can_stop_it() {
+    let (mut pc, mut mac) = with_camera().await;
+    let filming = mac.system.clone();
+    let is_on = || filming.is(|s| &s.filming);
+    pc.view(Some(Size::ALL[0]));
+    until("on", is_on).await;
+    filming.0.locked.store(true, Relaxed);
+    until("off", || !is_on()).await;
+    pc.camera("told", |link| link.unwrap().camera == Offer::Locked)
+        .await;
+    filming.0.locked.store(false, Relaxed);
+    sleep(Duration::from_millis(700)).await;
+    assert!(!is_on(), "not by itself");
+    assert!(pc.system.is(|s| &s.shown));
+    pc.view(None);
+    pc.camera("told", |link| link.unwrap().camera == Offer::Offered)
+        .await;
+    pc.view(Some(Size::ALL[0]));
+    until("on", is_on).await;
+
+    let stop = ToMedia::StopCameraOf(mac.fingerprint.clone());
+    pc.events.send(Event::App(stop));
+    until("off", || !is_on()).await;
+    mac.stopped = false;
+    let told = async {
+        while !mac.stopped {
+            mac.hear().await;
+        }
+    };
+    timeout(Duration::from_secs(5), told).await.expect("told");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_the_virtual_camera_nothing_is_filmed() {
+    let (pc, mac) = with_camera().await;
+    pc.view(Some(Size::ALL[0]));
+    until("on", || mac.system.is(|s| &s.filming)).await;
+    pc.system.0.virtual_camera.store(false, Relaxed);
+    // it was removed, and the app says to look again
+    pc.offer_camera(None);
+    until("gone", || !pc.system.is(|s| &s.shown)).await;
+    until("off", || !mac.system.is(|s| &s.filming)).await;
 }

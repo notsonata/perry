@@ -1,6 +1,8 @@
-//! Core Audio.
+//! Core Audio, and the camera.
 
+mod camera;
 mod device;
+mod encoder;
 mod microphone;
 mod permission;
 mod tap;
@@ -31,7 +33,10 @@ use sound_stream::RATE;
 
 use objc2_core_audio::AudioObjectID;
 
-use super::system::{Fill, Heard, Running, System, Trouble, Watch, run};
+use super::{
+    film::Film,
+    system::{Fill, Heard, Running, System, Trouble, Watch, run},
+};
 
 pub struct Mac;
 
@@ -100,6 +105,18 @@ impl System for Mac {
 
     fn is_locked(&self) -> bool {
         microphone::is_locked()
+    }
+
+    fn film(&self, film: Arc<Film>, trouble: Trouble) -> Running {
+        run("filming", trouble, move |control| {
+            // somebody is in front of it
+            let _playing = Playing::new();
+            camera::film(&film, control)
+        })
+    }
+
+    fn ask_to_film(&self) {
+        let _ = permission::CAMERA.check();
     }
 }
 

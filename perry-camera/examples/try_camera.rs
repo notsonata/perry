@@ -1,4 +1,4 @@
-//! Tries the installed virtual camera on a PC (ADR 0012).
+//! Tries the installed virtual camera on a PC (ADR 0013).
 //!
 //! ```text
 //! try_camera show [seconds]    make it available to programs for a while

@@ -180,7 +180,7 @@ To check on the machines, in this order:
 
 Known: with swapped mouse buttons on Windows the press reaches the card as a right click (`input-emulation` injects the physical left button); two Windows machines cannot exchange files; paths over 259 characters within a drag are left out.
 
-Sound: [ADR 0010](decisions/0010-sound.md). Built on 2026-12-26 for both systems and all directions: "Share audio" on the Audio page of the settings window on each machine, off by default, and an output for the sound of each one there and in Perry's menu. To check on the machines:
+Sound: [ADR 0010](decisions/0010-sound.md). Built on 2026-12-26 for both systems and all directions, and confirmed by the user on 2026-12-27 ("sounds work good"); the rarer cases below are open: "Share audio" on the Audio page of the settings window on each machine, off by default, and an output for the sound of each one there and in Perry's menu. To check on the machines:
 - **Share audio, on both:** the Mac asks for System Audio Recording, and the question names Perry. After it was allowed, no "Problem" in the menu.
 - **PC → Mac and Mac → PC,** only there and everywhere: music and a video are heard evenly for several minutes, and the picture fits the sound. "Only there" is silent where it comes from; the PC's speaker icon shows it as muted.
 - **Chosen on the other machine:** the same, and both menus show it.
@@ -192,7 +192,7 @@ Sound: [ADR 0010](decisions/0010-sound.md). Built on 2026-12-26 for both systems
 - Both still go to sleep by themselves when nothing plays.
 - The log of the app says once a minute how far behind it plays, and how many packets were late or lost.
 
-Microphones: [ADR 0011](decisions/0011-microphones.md). Built on 2026-12-26 for both directions. Each is offered on its own machine, on the Audio page or in the menu, to one device, and is only on while a program there listens. To check on the machines, with headphones:
+Microphones: [ADR 0011](decisions/0011-microphones.md). Built on 2026-12-26 for both directions, and confirmed by the user on 2026-12-27; the rarer cases below are open. Each is offered on its own machine, on the Audio page or in the menu, to one device, and is only on while a program there listens. To check on the machines, with headphones:
 - **Mac → PC:** offer it on the Mac, which asks for the microphone and names Perry; choose "Microphone (Steam Streaming Microphone)" in a program on the PC. The voice is clear, at the right pitch and without gaps for several minutes; the Mac's orange dot comes and goes with the program.
 - **PC → Mac:** offer it on the PC, and choose "BlackHole 2ch" in a program on the Mac.
 - **Both show it** while it is on, and "Don't use" at the other end and "No other device" here end it at once.
@@ -200,10 +200,17 @@ Microphones: [ADR 0011](decisions/0011-microphones.md). Built on 2026-12-26 for 
 - **In a call,** with the sound of the PC on the Mac at the same time.
 - Another microphone (headset in and out) while it is on; BlackHole or Steam's speakers chosen as the output: the menu says why it does not work.
 
-Next: the camera.
+Camera, Mac → PC: [ADR 0013](decisions/0013-camera.md). Built on 2026-12-27. It is offered on the Mac, on the page Camera or in the menu, and programs on the PC find it as "Perry Camera". To check on the machines:
+- **Offer it on the Mac:** macOS asks for the camera and names Perry. Nothing is on yet: no green light.
+- **On the PC,** in a browser, Discord and Zoom: "Perry Camera" can be chosen, the picture comes within about two seconds, moves evenly for several minutes and is not mirrored or squeezed. The green light of the Mac comes and goes with the program.
+- **Both show it** while it is on. "Don't use" on the PC and "No other device" on the Mac end it at once.
+- **In a call,** with the microphone and the sound of the PC on the Mac at the same time: no gaps in the sound, and the pointer is as smooth as before.
+- **The Mac locked,** its lid closed, or the network pulled: the PC shows the still picture instead, and the light goes off. After a lock it stays off until the program starts the camera anew.
+- **Another camera** (an iPhone, a USB one) while it is on, and a program on the Mac that uses the camera at the same time.
+- The PC locked and unlocked during a call; the PC restarted with Perry at login.
 
-- **Files**: src/{helpers.rs,files/}, sound-stream/, perry-tray/src/{media,helper,drag}/, peer-link/, file-transfer/, input-capture/src/hand.rs
-- **Status**: Active (dragging files works in both directions; the rarer cases above are open; sound and microphones are built and to be tested)
+- **Files**: src/{helpers.rs,files/}, sound-stream/, camera-stream/, perry-camera/, perry-tray/src/{media,helper,drag}/, peer-link/, file-transfer/, input-capture/src/hand.rs
+- **Status**: Active (dragging files, sound and microphones work in both directions; the rarer cases above are open; the camera is built and to be tested)
 
 ### [P1] Take over upstream's release of 2026-12-24
 

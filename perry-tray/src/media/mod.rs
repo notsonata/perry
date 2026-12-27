@@ -1,17 +1,24 @@
-//! The helper for sound, `perry --media`: plays the sound of one device on another (ADR
-//! 0010). A process of its own, started by the app while sound is shared.
+//! The helper for sound and cameras, `perry --media`: plays the sound of one device on another
+//! (ADR 0010), and shows the camera of one on another (ADR 0013). A process of its own, started by
+//! the app while either is shared.
 //!
 //! - [`engine`] knows where the sound of each device is to be played, and has sound
 //!   recorded and played accordingly.
 //! - [`outgoing`] sends what is recorded, and [`incoming`] plays what arrives. What happens to
 //!   the sound itself is in the crate `sound-stream`.
-//! - [`system`] is the sound of this computer.
+//! - [`film`] sends the pictures of the camera, and [`pictures`] receives them. What is sent is in
+//!   the crate `camera-stream`.
+//! - [`system`] is the sound and the cameras of this computer.
 
 mod engine;
+// only a Mac has a camera that can be shared
+#[cfg_attr(windows, allow(dead_code))]
+mod film;
 mod incoming;
 #[cfg(target_os = "macos")]
 mod macos;
 mod outgoing;
+mod pictures;
 mod system;
 #[cfg(windows)]
 mod windows;
@@ -29,6 +36,8 @@ use self::macos::Mac as ThisSystem;
 #[cfg(windows)]
 use self::windows::Windows as ThisSystem;
 
+#[cfg(windows)]
+pub use self::windows::virtual_camera;
 use crate::{
     child,
     helper::{self, service},

@@ -31,6 +31,7 @@ $RunKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $AppKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Perry'
 $RuleName = 'Perry-UDP-In'
 $Helper = Join-Path $env:ProgramFiles 'Perry\perry-input-helper.exe'
+$CameraKey = 'HKLM:\Software\Classes\CLSID\{01E10D67-13D3-4709-9209-8F19D148EFAB}'
 
 function Test-Elevated {
     $user = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
@@ -134,8 +135,11 @@ function Install-Perry {
     foreach ($file in $files) {
         if (-not (Test-Path (Join-Path $source $file) -PathType Leaf)) { throw "$file is not in $source" }
     }
-    # optional, for the menu item about UAC prompts
-    if (Test-Path (Join-Path $source 'perry-input-helper.exe')) { $files += 'perry-input-helper.exe' }
+    # optional: for the menu item about UAC prompts, and for the virtual camera. Both are only
+    # installed from within Perry.
+    foreach ($file in 'perry-input-helper.exe', 'perry_camera.dll') {
+        if (Test-Path (Join-Path $source $file)) { $files += $file }
+    }
 
     New-Item -ItemType Directory -Force $Target | Out-Null
     foreach ($file in $files) { Copy-Item (Join-Path $source $file) (Join-Path $Target "$file.new") -Force }
@@ -212,6 +216,14 @@ function Uninstall-Perry {
     if (Test-Path $Helper) {
         $commands += "& $(ConvertTo-Literal $Helper) uninstall; if (`$LASTEXITCODE -ne 0) { throw 'helper' }"
     }
+    if (Test-Path $CameraKey) {
+        # its own copy, which only administrators can change
+        $library = (Get-ItemProperty "$CameraKey\InprocServer32").'(default)'
+        $commands += "`$p = Start-Process regsvr32.exe -Wait -PassThru -ArgumentList '/s', '/u', $(ConvertTo-Literal "`"$library`"")"
+        $commands += "if (`$p.ExitCode -ne 0) { throw 'camera' }"
+        # it cannot remove itself while it runs
+        $commands += "Remove-Item $(ConvertTo-Literal $library) -Force -ErrorAction SilentlyContinue"
+    }
     if ($commands.Count -gt 0) {
         try { Invoke-Elevated ($commands -join '; ') } catch {
             if (-not $Quiet) { [void][Windows.Forms.MessageBox]::Show("Perry was not removed. $_", 'Perry', 'OK', 'Warning') }
@@ -223,7 +235,7 @@ function Uninstall-Perry {
     if ($run -and "$($run.Value)".Trim('"') -eq $Exe) { Remove-ItemProperty $RunKey -Name Perry }
     Remove-Item $Shortcut -Force -ErrorAction SilentlyContinue
     # only what was put there
-    foreach ($file in 'perry.exe', 'lan-mouse.exe', 'perry-input-helper.exe') {
+    foreach ($file in 'perry.exe', 'lan-mouse.exe', 'perry-input-helper.exe', 'perry_camera.dll') {
         foreach ($suffix in '', '.old', '.new') {
             Remove-Item (Join-Path $Target "$file$suffix") -Force -ErrorAction SilentlyContinue
         }

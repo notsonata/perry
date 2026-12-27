@@ -14,6 +14,8 @@ pub struct Settings {
     /// files are dragged between this device and the others
     pub drag_files: bool,
     pub sound: SoundSettings,
+    /// the device with this fingerprint may use the camera of this computer
+    pub camera: Option<String>,
 }
 
 impl Settings {
@@ -58,6 +60,7 @@ mod tests {
                             output: Output::Only("aa:bb".to_owned()),
                             microphone: stopped.then(|| "cc:dd".to_owned()),
                         },
+                        camera: detailed_logs.then(|| "ee:ff".to_owned()),
                     };
                     assert_eq!(Settings::decode(&settings.encode()), Some(settings));
                 }

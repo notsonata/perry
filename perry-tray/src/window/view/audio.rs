@@ -1,7 +1,7 @@
 //! Audio: where the sound of each device is played, and who may use the microphones.
 
 use eframe::egui::{Color32, Ui};
-use perry_tray::control::{OtherMicrophone, Output, Place, Sound, SoundLink, ToApp};
+use perry_tray::control::{Offer, Output, Place, Sound, SoundLink, ToApp};
 
 use super::{View, title};
 use crate::window::{
@@ -10,10 +10,10 @@ use crate::window::{
 };
 
 /// one of the devices that can be chosen
-struct Choice<T> {
-    value: T,
-    name: String,
-    enabled: bool,
+pub struct Choice<T> {
+    pub value: T,
+    pub name: String,
+    pub enabled: bool,
 }
 
 impl View {
@@ -185,12 +185,12 @@ impl View {
             }
         };
         let (title, note) = match (link.microphone, sound.virtual_microphone) {
-            (OtherMicrophone::Private, _) => (
+            (Offer::Private, _) => (
                 "Not shared with this computer",
                 format!("To use it here, open Perry on {name} and choose {this} under Audio."),
             ),
             (_, None) => ("It cannot be used yet", needs.to_owned()),
-            (OtherMicrophone::Offered, Some(microphone)) => (
+            (Offer::Offered, Some(microphone)) => (
                 "Ready",
                 format!(
                     "In a program, choose “{}” as the microphone. It is only on while the program \
@@ -198,14 +198,14 @@ impl View {
                     microphone.name()
                 ),
             ),
-            (OtherMicrophone::InUse, _) => ("On", format!("A program on {this} is listening.")),
-            (OtherMicrophone::Locked, _) => (
+            (Offer::InUse, _) => ("On", format!("A program on {this} is listening.")),
+            (Offer::Locked, _) => (
                 "Off, because that device was locked",
                 "It comes on again when a program here starts to listen anew.".to_owned(),
             ),
         };
         theme::caption(ui, &format!("{name}’s microphone"));
-        let is_offered = link.microphone != OtherMicrophone::Private;
+        let is_offered = link.microphone != Offer::Private;
         let button = "Don’t use";
         let width = if is_offered {
             theme::button_width(ui, button)
@@ -222,14 +222,14 @@ impl View {
         });
     }
 
-    fn device_name(&self, fingerprint: &str) -> String {
+    pub fn device_name(&self, fingerprint: &str) -> String {
         let remote = self.model.ready();
         let name = remote.map(|remote| remote.names.of(fingerprint));
         name.unwrap_or_else(|| device_names::unnamed(fingerprint))
     }
 }
 
-fn capitalized(text: &str) -> String {
+pub fn capitalized(text: &str) -> String {
     let mut chars = text.chars();
     let first = chars.next().map(|c| c.to_uppercase().to_string());
     first.unwrap_or_default() + chars.as_str()
@@ -237,7 +237,7 @@ fn capitalized(text: &str) -> String {
 
 /// Devices, each one click away. Returns the one that was clicked. The note below can have a
 /// colour.
-fn choice<T: PartialEq>(
+pub fn choice<T: PartialEq>(
     ui: &mut Ui,
     title: &str,
     (note, colour): (&str, Option<Color32>),

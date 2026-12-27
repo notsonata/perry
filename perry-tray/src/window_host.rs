@@ -189,6 +189,7 @@ mod tests {
             error: None,
             files: None,
             sound: None,
+            camera: None,
             service_log: "service".into(),
             app_log: "app".into(),
         }

@@ -28,6 +28,11 @@ pub static MICROPHONE: Permission = Permission {
     place: "Microphone",
     asked: AtomicBool::new(false),
 };
+pub static CAMERA: Permission = Permission {
+    service: "kTCCServiceCamera",
+    place: "Camera",
+    asked: AtomicBool::new(false),
+};
 
 const GRANTED: isize = 0;
 const NOT_ASKED: isize = 2;

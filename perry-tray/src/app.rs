@@ -13,13 +13,13 @@ use lan_mouse_ipc::{FrontendEvent, FrontendRequest};
 #[cfg(windows)]
 use perry_tray::uac_helper;
 use perry_tray::{
-    control::{FILES_AVAILABLE, Page, SOUND_AVAILABLE, SoundSettings, ToApp},
+    control::{CAMERA_AVAILABLE, FILES_AVAILABLE, Page, SOUND_AVAILABLE, SoundSettings, ToApp},
     icon::{IconState, Settle, icon_state},
     menu::{Action, menu_model},
     paths,
     permissions::{Permissions, Reaction, reactions},
     settings::Settings,
-    state::{LoginItem, Process, State, UacHelper, approval_description},
+    state::{LoginItem, Process, Shared, State, UacHelper, approval_description},
     uac_helper::{Command, Outcome},
 };
 use tao::{
@@ -68,6 +68,8 @@ enum UserEvent {
     /// from the helper for files with this number
     Files(u64, files_host::Event),
     Media(u64, media_host::Event),
+    /// it was installed or removed, or that failed
+    VirtualCameraDone(Result<(), String>),
     /// ask the daemon about its connections
     Poll,
     /// the answer to a dialog opened during `session`
@@ -313,6 +315,9 @@ impl App {
         self.files
             .set_drag(FILES_AVAILABLE && self.settings.drag_files);
         self.media.set(self.settings.sound.clone());
+        let camera = self.settings.camera.clone();
+        self.media.offer_camera(camera.filter(|_| CAMERA_AVAILABLE));
+        self.media.set_virtual_camera(platform::virtual_camera());
         #[cfg(target_os = "macos")]
         self.watch_permissions();
         self.watch_login_item();
@@ -446,6 +451,7 @@ impl App {
         }
         let settled = self.settled();
         self.state.set_sound(self.media.status());
+        self.state.set_camera(self.media.camera());
         let Some(tray) = &mut self.tray else { return };
         tray.set_icon_state(icon);
         match tray.update(menu_model(&self.state, settled)) {
@@ -480,8 +486,11 @@ impl App {
         self.state.window_status(
             self.settled(),
             &self.settings,
-            FILES_AVAILABLE.then(|| self.files.status()),
-            SOUND_AVAILABLE.then(|| self.media.status()),
+            Shared {
+                files: FILES_AVAILABLE.then(|| self.files.status()),
+                sound: SOUND_AVAILABLE.then(|| self.media.status()),
+                camera: SOUND_AVAILABLE.then(|| self.media.camera()),
+            },
             &self.log_dir.join(logging::DAEMON_LOG),
             &self.log_dir.join(logging::TRAY_LOG),
         )
@@ -530,6 +539,11 @@ impl App {
                 log::info!("window: the microphone may be used by {device:?}");
             }
             ToApp::StopMicrophoneOf(_) => log::info!("window: stop using a microphone"),
+            ToApp::OfferCamera(device) => {
+                let device = device.as_deref().map(device_names::short);
+                log::info!("window: the camera may be used by {device:?}");
+            }
+            ToApp::StopCameraOf(_) => log::info!("window: stop using a camera"),
             other => {
                 log::info!("window: {other:?}");
                 self.state.clear_error();
@@ -549,6 +563,10 @@ impl App {
             ToApp::PlaySoundOf { device, on } => self.media.choose(device, on),
             ToApp::OfferMicrophone(device) => self.set_sound(|sound| sound.microphone = device),
             ToApp::StopMicrophoneOf(device) => self.media.stop_microphone_of(device),
+            ToApp::OfferCamera(device) => self.offer_camera(device),
+            ToApp::StopCameraOf(device) => self.media.stop_camera_of(device),
+            ToApp::InstallVirtualCamera => self.change_virtual_camera(true),
+            ToApp::RemoveVirtualCamera => self.change_virtual_camera(false),
             ToApp::SetLaunchAtLogin(enabled) => self.set_launch_at_login(enabled),
             ToApp::OpenLoginItems => autostart::open_approval_settings(),
             ToApp::InstallUacHelper => self.change_uac_helper(Command::Install),
@@ -633,6 +651,25 @@ impl App {
         self.media.set(self.settings.sound.clone());
     }
 
+    fn offer_camera(&mut self, to: Option<String>) {
+        let to = to.filter(|_| CAMERA_AVAILABLE);
+        self.change_settings(|settings| settings.camera = to.clone());
+        self.media.offer_camera(to);
+    }
+
+    /// Windows asks for permission, which is waited for on another thread.
+    fn change_virtual_camera(&mut self, install: bool) {
+        if self.media.is_changing() {
+            return;
+        }
+        self.media.set_changing(true);
+        let proxy = self.proxy.clone();
+        thread::spawn(move || {
+            let done = platform::change_virtual_camera(install);
+            let _ = proxy.send_event(UserEvent::VirtualCameraDone(done));
+        });
+    }
+
     fn change_settings(&mut self, change: impl FnOnce(&mut Settings)) {
         let before = self.settings.clone();
         change(&mut self.settings);
@@ -711,8 +748,19 @@ impl App {
                     log::info!("another device does not want the microphone any more");
                     self.set_sound(|sound| sound.microphone = None);
                 }
+                Some(Changed::CameraStopped) => {
+                    log::info!("another device does not want the camera any more");
+                    self.offer_camera(None);
+                }
                 None => {}
             },
+            UserEvent::VirtualCameraDone(done) => {
+                self.media.set_changing(false);
+                self.media.set_virtual_camera(platform::virtual_camera());
+                if let Err(e) = done {
+                    self.report_error(e);
+                }
+            }
             UserEvent::MenuRetry => self.retrying_menu = false,
             UserEvent::Poll => {
                 if self.writer.is_some() {
@@ -880,6 +928,8 @@ impl App {
             Action::PlaySoundOf(device, place) => self.media.choose(device, place),
             Action::OfferMicrophone(device) => self.set_sound(|sound| sound.microphone = device),
             Action::StopMicrophoneOf(device) => self.media.stop_microphone_of(device),
+            Action::OfferCamera(device) => self.offer_camera(device),
+            Action::StopCameraOf(device) => self.media.stop_camera_of(device),
             Action::SetActive(handle, active) => {
                 self.request(FrontendRequest::Activate(handle, active));
             }

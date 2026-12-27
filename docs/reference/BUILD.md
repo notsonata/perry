@@ -206,7 +206,7 @@ Please report back the exact output and timings.
 ### Installing on Windows
 
 ```powershell
-cargo build --release -p perry-tray -p perry-input-helper
+cargo build --release -p perry-tray -p perry-input-helper -p perry-camera
 cargo build --release --no-default-features
 .\scripts\windows\setup.ps1              # installs or updates; not elevated
 ```
@@ -215,7 +215,8 @@ cargo build --release --no-default-features
 - Windows asks for approval once, for the firewall rule `Perry`: UDP 4242 for the installed `lan-mouse.exe`, only from the local network, with any network profile. A rule of an older copy is replaced. If the prompt is declined, nothing changes.
 - An update from another folder: `-From <folder>`. The programs before the update are kept next to the new ones as `*.old`.
 - `-RemoveTestRules` also removes the rules that Windows made for test programs (`lan_mouse-<hash>.exe`). What is removed is listed in `%LOCALAPPDATA%\Perry\firewall-rules-removed-<time>.json`.
-- Remove Perry in Settings > Apps, or with `setup.ps1 -Uninstall`. This also removes the firewall rule and the input helper, and keeps the settings.
+- Remove Perry in Settings > Apps, or with `setup.ps1 -Uninstall`. This also removes the firewall rule, the input helper and the virtual camera, and keeps the settings.
+- The virtual camera (`perry_camera.dll`) is installed from Perry's page Camera: "Install…", with one approval by an administrator. It is copied to `C:\Program Files\Perry` and registered for the whole PC. After a change of the crate `perry-camera`, raise `VERSION` in `camera-stream/src/local.rs`; the page then offers "Update…".
 
 ## Runtime facts (from code)
 

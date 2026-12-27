@@ -12,3 +12,4 @@ pub mod run_value;
 pub mod settings;
 pub mod state;
 pub mod uac_helper;
+pub mod virtual_camera;

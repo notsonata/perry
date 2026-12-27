@@ -1,4 +1,4 @@
-//! The virtual camera that programs on Windows can choose (Perry, ADR 0012).
+//! The virtual camera that programs on Windows can choose (Perry, ADR 0013).
 //!
 //! `MFCreateVirtualCamera` makes a camera of a class that is registered for the whole PC. The
 //! camera services of Windows load this library and ask that class for pictures. They run under

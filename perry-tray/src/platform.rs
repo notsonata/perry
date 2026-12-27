@@ -4,7 +4,7 @@
 
 use std::{path::Path, process::Command, thread};
 
-use perry_tray::state::two_lines;
+use perry_tray::{control::VirtualCamera, state::two_lines};
 
 #[cfg(target_os = "macos")]
 use rfd::{AsyncMessageDialog, MessageButtons, MessageDialogResult, MessageLevel};
@@ -236,6 +236,22 @@ pub fn open_input_monitoring_settings() {
 pub fn open_clipboard_settings() {
     #[cfg(target_os = "macos")]
     crate::macos::privacy::open_clipboard_settings();
+}
+
+/// whether programs here can choose the virtual camera
+pub fn virtual_camera() -> VirtualCamera {
+    #[cfg(windows)]
+    return crate::media::virtual_camera();
+    #[cfg(not(windows))]
+    VirtualCamera::Unavailable
+}
+
+/// Install or remove it. Blocks until it is done.
+pub fn change_virtual_camera(install: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    return crate::windows::virtual_camera::change(install);
+    #[cfg(not(windows))]
+    Err(format!("there is none here ({install})"))
 }
 
 /// schedule a new instance for when this one has quit; macOS only

@@ -6,7 +6,7 @@ use std::iter;
 use lan_mouse_ipc::{ClientHandle, ClipboardStatus, Status};
 
 use crate::{
-    control::{OtherMicrophone, Output, Page, Place, Sound, SoundLink},
+    control::{CAMERA_AVAILABLE, Camera, CameraLink, Offer, Output, Page, Place, Sound, SoundLink},
     state::{Connection, Health, Process, State},
 };
 
@@ -26,6 +26,10 @@ pub enum Action {
     OfferMicrophone(Option<String>),
     /// do not use the microphone of the device with this fingerprint any more
     StopMicrophoneOf(String),
+    /// let the device with this fingerprint use the camera of this computer, or none
+    OfferCamera(Option<String>),
+    /// do not use the camera of the device with this fingerprint any more
+    StopCameraOf(String),
     /// open the System Settings pane for access to what other apps copied
     GrantClipboard,
     /// open the Accessibility pane of System Settings
@@ -246,7 +250,7 @@ fn sound_entries(state: &State, sound: &Sound) -> Vec<Entry> {
         if link.listens {
             entries.push(Entry::Label(format!("Microphone on: {name} is listening")));
         }
-        if link.microphone == OtherMicrophone::InUse {
+        if link.microphone == Offer::InUse {
             entries.push(Entry::Label(format!("Microphone of {name} is on")));
         }
     }
@@ -288,21 +292,10 @@ fn sound_entries(state: &State, sound: &Sound) -> Vec<Entry> {
         });
     }
     let mut microphone = vec![Entry::Label(format!("Use {this}’s microphone on"))];
-    microphone.extend(sound.listeners().into_iter().map(|(listener, is_there)| {
-        let label = match &listener {
-            None => "No other device".to_owned(),
-            Some(device) if is_there => state.name_of(device),
-            Some(device) => format!("{} (not connected)", state.name_of(device)),
-        };
-        Entry::Check {
-            label,
-            checked: listener == settings.microphone,
-            // it can always be taken back
-            enabled: is_there,
-            action: Action::OfferMicrophone(listener),
-        }
-    }));
-    let offered = |link: &&SoundLink| link.microphone != OtherMicrophone::Private;
+    let current = &settings.microphone;
+    let listeners = sound.listeners();
+    microphone.extend(offers(state, listeners, current, Action::OfferMicrophone));
+    let offered = |link: &&SoundLink| link.microphone != Offer::Private;
     let mut others = sound.links.iter().filter(offered).peekable();
     if others.peek().is_some() {
         microphone.push(Entry::Separator);
@@ -316,6 +309,75 @@ fn sound_entries(state: &State, sound: &Sound) -> Vec<Entry> {
     entries.push(Entry::Submenu {
         label: "Microphone".to_owned(),
         entries: microphone,
+    });
+    entries
+}
+
+/// One of these devices, or none, may use something of this computer.
+fn offers<'a>(
+    state: &'a State,
+    devices: Vec<(Option<String>, bool)>,
+    current: &'a Option<String>,
+    action: fn(Option<String>) -> Action,
+) -> impl Iterator<Item = Entry> + 'a {
+    devices.into_iter().map(move |(device, is_there)| {
+        let label = match &device {
+            None => "No other device".to_owned(),
+            Some(device) if is_there => state.name_of(device),
+            Some(device) => format!("{} (not connected)", state.name_of(device)),
+        };
+        Entry::Check {
+            label,
+            checked: device == *current,
+            // it can always be taken back
+            enabled: is_there,
+            action: action(device),
+        }
+    })
+}
+
+/// Who may use the camera, and whose is used here. Nothing before one can be.
+fn camera_entries(state: &State, camera: &Camera) -> Vec<Entry> {
+    let offered = |link: &&CameraLink| link.camera != Offer::Private;
+    let others: Vec<_> = camera.links.iter().filter(offered).collect();
+    let viewers = camera.viewers();
+    let can_offer = CAMERA_AVAILABLE && viewers.len() > 1;
+    if !can_offer && others.is_empty() {
+        return vec![];
+    }
+    let mut entries = vec![];
+    if let Some(problem) = &camera.problem {
+        entries.push(Entry::Label(format!("Problem: {}", shortened(problem))));
+    }
+    // whoever sits in front of it has to be able to see this
+    for link in &camera.links {
+        let name = state.name_of(&link.device);
+        if link.films {
+            entries.push(Entry::Label(format!("Camera on: {name} is using it")));
+        }
+        if link.camera == Offer::InUse {
+            entries.push(Entry::Label(format!("Camera of {name} is on")));
+        }
+    }
+    let mut inside = vec![];
+    if can_offer {
+        let this = if cfg!(windows) { "this PC" } else { "this Mac" };
+        inside.push(Entry::Label(format!("Use {this}’s camera on")));
+        let current = &camera.offered_to;
+        inside.extend(offers(state, viewers, current, Action::OfferCamera));
+    }
+    if !inside.is_empty() && !others.is_empty() {
+        inside.push(Entry::Separator);
+    }
+    inside.extend(others.into_iter().map(|link| {
+        item(
+            format!("Stop using {}’s camera", state.name_of(&link.device)),
+            Action::StopCameraOf(link.device.clone()),
+        )
+    }));
+    entries.push(Entry::Submenu {
+        label: "Camera".to_owned(),
+        entries: inside,
     });
     entries
 }
@@ -373,7 +435,8 @@ pub fn menu_model(state: &State, settled: bool) -> Vec<Entry> {
     }
     last.extend(service_entries(state.process(), &health));
     last.push(item("Quit Perry", Action::Quit));
-    let sound = sound_entries(state, state.sound());
+    let mut sound = sound_entries(state, state.sound());
+    sound.extend(camera_entries(state, state.camera()));
     [first, devices, sound, last]
         .into_iter()
         .filter(|group| !group.is_empty())
@@ -389,6 +452,7 @@ mod tests {
 
     use super::*;
     use crate::permissions::Permissions;
+    use crate::{control::VirtualCamera, state::Shared};
 
     /// all entries, those of a submenu after it
     fn flat(menu: &[Entry]) -> Vec<&Entry> {
@@ -585,8 +649,7 @@ mod tests {
             state.window_status(
                 settled,
                 &settings,
-                None,
-                None,
+                Shared::default(),
                 Path::new("s"),
                 Path::new("a"),
             )
@@ -917,7 +980,7 @@ mod tests {
 
         sound.settings.microphone = Some(PC.to_owned());
         sound.links[0].listens = true;
-        sound.links[0].microphone = OtherMicrophone::InUse;
+        sound.links[0].microphone = Offer::InUse;
         let both = menu(&sound);
         assert!(is_offered(&both));
         for text in [
@@ -936,6 +999,40 @@ mod tests {
         sound.links.clear();
         let away = labels_of(&menu(&sound));
         assert!(away.contains(&format!("|No other device|{pc} (not connected)")));
+    }
+
+    #[test]
+    fn a_camera_that_is_on_is_shown() {
+        const PC: &str = "ab:cd:ef:01:02";
+        let pc = "Device ab:cd:ef:01";
+        let menu = |camera: &Camera| {
+            let mut state = running();
+            state.set_camera(camera.clone());
+            menu_model(&state, true)
+        };
+        let mut camera = Camera::default();
+        assert!(!labels(&menu(&camera)).join("|").contains("Camera"));
+        camera.links.push(CameraLink {
+            device: PC.to_owned(),
+            virtual_camera: VirtualCamera::Installed,
+            ..Default::default()
+        });
+        let offered = menu(&camera);
+        let offer = Action::OfferCamera(Some(PC.to_owned()));
+        assert_eq!(actions(&offered).contains(&offer), CAMERA_AVAILABLE);
+
+        camera.offered_to = Some(PC.to_owned());
+        camera.links[0].films = true;
+        camera.links[0].camera = Offer::InUse;
+        let both = menu(&camera);
+        let top: Vec<_> = both.iter().map(label).collect();
+        for text in [
+            format!("Camera on: {pc} is using it"),
+            format!("Camera of {pc} is on"),
+        ] {
+            assert!(top.contains(&text.as_str()), "{text}");
+        }
+        assert!(actions(&both).contains(&Action::StopCameraOf(PC.to_owned())));
     }
 
     #[test]

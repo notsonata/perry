@@ -1,6 +1,7 @@
 //! Draws the [`Model`] and turns clicks into [`Effect`]s.
 
 mod audio;
+mod camera;
 mod devices;
 mod general;
 mod input;
@@ -131,18 +132,20 @@ impl View {
                 }
             });
         ui.spacing_mut().item_spacing.y = 2.;
-        let pages: [(Page, theme::Icon, &str); 5] = [
+        let pages: [(Page, theme::Icon, &str); 6] = [
             (Page::Devices, devices_icon, "Devices"),
             (Page::Input, input_icon, "Mouse & keyboard"),
             (Page::Audio, audio_icon, "Audio"),
+            (Page::Camera, camera_icon, "Camera"),
             (Page::General, general_icon, "General"),
             (Page::Logs, logs_icon, "Logs"),
         ];
         ui.add_space(4.);
         let status = self.model.status.as_ref();
         let no_sound = status.is_none_or(|status| status.sound.is_none());
+        let no_camera = status.is_none_or(|status| status.camera.is_none());
         for (page, icon, text) in pages {
-            if page == Page::Audio && no_sound {
+            if page == Page::Audio && no_sound || page == Page::Camera && no_camera {
                 continue;
             }
             let selected = self.model.page == page;
@@ -327,6 +330,7 @@ impl View {
                     Page::Devices => self.devices_page(ui),
                     Page::Input => self.input_page(ui),
                     Page::Audio => self.audio_page(ui),
+                    Page::Camera => self.camera_page(ui),
                     Page::General | Page::Logs => self.general_page(ui),
                 });
                 ui.add_space(16.);
@@ -537,6 +541,15 @@ fn audio_icon(painter: &Painter, rect: Rect, stroke: Stroke) {
         let wave = (-4..=4).map(|i| middle + radius * Vec2::angled(i as f32 * 0.2));
         painter.line(wave.collect(), stroke);
     }
+}
+
+/// a video camera, from the side
+fn camera_icon(painter: &Painter, rect: Rect, stroke: Stroke) {
+    let at = |x, y| rect.min + vec2(x, y);
+    let body = Rect::from_min_max(at(1., 3.75), at(10.5, 12.25));
+    painter.rect_stroke(body, 2., stroke, StrokeKind::Middle);
+    let lens = vec![at(10.5, 7.), at(15., 4.5), at(15., 11.5), at(10.5, 9.)];
+    painter.add(Shape::line(lens, stroke));
 }
 
 fn general_icon(painter: &Painter, rect: Rect, stroke: Stroke) {

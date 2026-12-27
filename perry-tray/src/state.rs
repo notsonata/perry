@@ -149,6 +149,14 @@ impl Peer {
     }
 }
 
+/// what the helpers do, for the window
+#[derive(Default)]
+pub struct Shared {
+    pub files: Option<control::Files>,
+    pub sound: Option<control::Sound>,
+    pub camera: Option<control::Camera>,
+}
+
 #[derive(Debug, Default)]
 pub struct State {
     process: Process,
@@ -175,6 +183,7 @@ pub struct State {
     ignored: HashSet<String>,
     error: Option<String>,
     sound: control::Sound,
+    camera: control::Camera,
     /// `None` where the system has no such permissions (Windows)
     permissions: Option<Permissions>,
     /// `None` hides "Launch at login"
@@ -448,8 +457,7 @@ impl State {
         &self,
         settled: bool,
         settings: &Settings,
-        files: Option<control::Files>,
-        sound: Option<control::Sound>,
+        shared: Shared,
         service_log: &Path,
         app_log: &Path,
     ) -> control::Status {
@@ -469,8 +477,9 @@ impl State {
             permissions: self.permissions,
             pending: self.pending.clone(),
             error: self.error().map(str::to_owned),
-            files,
-            sound,
+            files: shared.files,
+            sound: shared.sound,
+            camera: shared.camera,
             service_log: service_log.to_owned(),
             app_log: app_log.to_owned(),
         }
@@ -482,6 +491,14 @@ impl State {
 
     pub fn sound(&self) -> &control::Sound {
         &self.sound
+    }
+
+    pub fn set_camera(&mut self, camera: control::Camera) {
+        self.camera = camera;
+    }
+
+    pub fn camera(&self) -> &control::Camera {
+        &self.camera
     }
 
     /// `None` if it cannot be told
@@ -1008,8 +1025,13 @@ mod tests {
             detailed_logs: true,
             ..Default::default()
         };
-        let status =
-            state.window_status(false, &settings, None, None, Path::new("s"), Path::new("a"));
+        let status = state.window_status(
+            false,
+            &settings,
+            Shared::default(),
+            Path::new("s"),
+            Path::new("a"),
+        );
         let expected = control::Status {
             service: Service::Running,
             trouble: None,
@@ -1025,6 +1047,7 @@ mod tests {
             error: Some("boom".to_owned()),
             files: None,
             sound: None,
+            camera: None,
             service_log: "s".into(),
             app_log: "a".into(),
         };
