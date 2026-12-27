@@ -251,6 +251,18 @@ Changed on the way: Windows capture finds the release of a key by its virtual ke
 - **Files**: input-capture/src/{keys.rs,windows/event_thread.rs}, input-emulation/src/transform.rs
 - **Status**: Waiting for the user to check the keyboard
 
+### [P1] Caps Lock of the Mac on the PC
+
+Reported 2026-12-27: Caps Lock on the Mac's keyboard did nothing on the PC. Two causes:
+
+- macOS reports whether Caps Lock is on, not whether the key is held. That was sent as one press, and as the release only with the next press, so every second press did nothing. Now each one is sent as a press and a release.
+- An app on the Mac (Hyperkey, through the key mapping of `hidutil`) turns Caps Lock into the left Command key, and the PC got that one. The user wants the normal Caps Lock on the PC, so the keyboard itself is asked whether its Caps Lock is down (`input-capture/src/macos/caps_lock.rs`, about 5 us for each key). What is chosen in the system settings (modifier keys) is left alone.
+
+To check: Caps Lock switches on the PC with every press, also right after crossing; the left Command key still works there; on the Mac, Hyperkey works as before.
+
+- **Files**: input-capture/src/macos.rs, input-capture/src/macos/caps_lock.rs
+- **Status**: Being tested
+
 ### [P1] No hovering on the machine that the pointer left
 
 Asked for 2026-12-27: after the pointer has crossed, the app that it left still took it for hovering. Perry keeps every movement from the programs there, so none of them was told. Now the app puts a window that cannot be seen below the pointer for as long as it is away (`perry-tray/src/cover/`), and the system tells the program that the pointer has left. It waits while a mouse button is held, so that it does not come between a file and where it is dropped.

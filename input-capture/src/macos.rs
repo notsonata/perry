@@ -1,3 +1,6 @@
+mod caps_lock;
+
+use self::caps_lock::{CapsLock, Meaning};
 use super::{
     Capture, CaptureError, CaptureEvent, Holder, NO_POSITION, Position,
     error::MacosCaptureCreationError,
@@ -276,6 +279,7 @@ fn get_events(
     ev: &CGEvent,
     result: &mut Vec<CaptureEvent>,
     modifier_state: &mut XMods,
+    caps_lock: &mut CapsLock,
 ) -> Result<(), CaptureError> {
     fn map_pointer_event(ev: &CGEvent) -> PointerEvent {
         PointerEvent::Motion {
@@ -290,6 +294,29 @@ fn get_events(
         match KeyMap::from_key_mapping(KeyMapping::Mac(code as u16)) {
             Ok(k) => Ok(k.evdev as u32),
             Err(()) => Err(CaptureError::KeyMapError(code)),
+        }
+    }
+
+    /// The system says whether it is on, not whether it is held. Each press switches it.
+    fn press_caps_lock(result: &mut Vec<CaptureEvent>) {
+        for state in [1, 0] {
+            result.push(CaptureEvent::Input(Event::Keyboard(KeyboardEvent::Key {
+                time: 0,
+                key: input_event::scancode::Linux::KeyCapsLock as u32,
+                state,
+            })));
+        }
+    }
+
+    let key = ev.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE);
+    if matches!(ev_type, CGEventType::KeyDown | CGEventType::KeyUp) {
+        match caps_lock.meaning(key, matches!(ev_type, CGEventType::KeyDown)) {
+            Meaning::Itself => {}
+            Meaning::CapsLock => {
+                press_caps_lock(result);
+                return Ok(());
+            }
+            Meaning::Nothing => return Ok(()),
         }
     }
 
@@ -332,11 +359,28 @@ fn get_events(
                 mods_locked |= XMods::LockMask;
             }
 
+            let added = depressed & !*modifier_state;
+            let meaning = caps_lock.meaning(key, !added.is_empty());
+            if meaning == Meaning::CapsLock {
+                press_caps_lock(result);
+            }
+            if caps_lock.is_held() && meaning == Meaning::CapsLock {
+                // another key stands for it, which is not held for the peer
+                caps_lock.extra = added;
+                return Ok(());
+            }
+            if meaning == Meaning::Nothing {
+                return Ok(());
+            }
+            depressed &= !caps_lock.extra;
+
             // check if pressed or released
             let state = if depressed > *modifier_state { 1 } else { 0 };
             *modifier_state = depressed;
 
-            if let Ok(key) = map_key(ev) {
+            if meaning == Meaning::CapsLock {
+                // reported above
+            } else if let Ok(key) = map_key(ev) {
                 let key_event = CaptureEvent::Input(Event::Keyboard(KeyboardEvent::Key {
                     time: 0,
                     key,
@@ -573,6 +617,9 @@ fn create_event_tap<'a>(
         CGEventType::FlagsChanged,
     ];
 
+    // only used by the callback, which is called on this thread
+    let caps_lock = std::sync::Mutex::new(CapsLock::new());
+
     let event_tap_callback = move |_proxy: CGEventTapProxy,
                                    event_type: CGEventType,
                                    cg_ev: &CGEvent| {
@@ -676,6 +723,7 @@ fn create_event_tap<'a>(
                 cg_ev,
                 &mut res_events,
                 &mut state.modifier_state,
+                &mut caps_lock.lock().unwrap_or_else(|e| e.into_inner()),
             )
             .unwrap_or_else(|e| {
                 log::error!("Failed to get events: {e}");
@@ -1096,6 +1144,52 @@ mod tests {
     use super::*;
 
     const MS: u64 = 1_000_000;
+
+    /// what the peer gets when the system reports `key` with these flags, as (key, state)
+    fn keys(
+        key: i64,
+        flags: CGEventFlags,
+        state: &mut XMods,
+        caps: &mut CapsLock,
+    ) -> Vec<(u32, u8)> {
+        let source = CGEventSource::new(CGEventSourceStateID::Private).unwrap();
+        // it is only read, and never posted
+        let ev = CGEvent::new(source).unwrap();
+        ev.set_type(CGEventType::FlagsChanged);
+        ev.set_flags(flags);
+        ev.set_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE, key);
+        let mut events = vec![];
+        get_events(&CGEventType::FlagsChanged, &ev, &mut events, state, caps).unwrap();
+        events
+            .into_iter()
+            .filter_map(|e| match e {
+                CaptureEvent::Input(Event::Keyboard(KeyboardEvent::Key { key, state, .. })) => {
+                    Some((key, state))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_press_of_caps_lock_is_a_whole_one() {
+        let (mut state, mut caps) = (XMods::empty(), CapsLock::default());
+        let on = CGEventFlags::CGEventFlagAlphaShift;
+        for flags in [on, CGEventFlags::empty(), on] {
+            let keys = keys(caps_lock::CAPS_LOCK, flags, &mut state, &mut caps);
+            assert_eq!(keys, [(58, 1), (58, 0)], "{flags:?}");
+        }
+    }
+
+    #[test]
+    fn other_modifiers_are_held_while_caps_lock_is_on() {
+        let (mut state, mut caps) = (XMods::empty(), CapsLock::default());
+        let on = CGEventFlags::CGEventFlagAlphaShift;
+        let shift = on | CGEventFlags::CGEventFlagShift;
+        keys(caps_lock::CAPS_LOCK, on, &mut state, &mut caps);
+        assert_eq!(keys(56, shift, &mut state, &mut caps), [(42, 1)]);
+        assert_eq!(keys(56, on, &mut state, &mut caps), [(42, 0)]);
+    }
 
     #[test]
     fn event_times_are_read_in_either_unit() {
