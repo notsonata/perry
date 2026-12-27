@@ -129,6 +129,11 @@ impl Window {
     }
 }
 
+/// Windows rounds the place of an injected movement, by up to a pixel.
+fn is_near(a: POINT, b: POINT, distance: i32) -> bool {
+    (a.x - b.x).abs() <= distance && (a.y - b.y).abs() <= distance
+}
+
 impl Place for Window {
     fn is_held(&self) -> bool {
         [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2]
@@ -152,7 +157,7 @@ impl Place for Window {
         }
         if let Some(from) = self.from.take() {
             // unless the user has it again already
-            if at.x == from.x && (at.y - from.y).abs() <= NUDGE + 1 {
+            if is_near(at, from, NUDGE + 1) {
                 input::move_to(from);
             }
             return false;
@@ -284,7 +289,8 @@ mod tests {
             wait_until(Instant::now() + AGAIN, || false);
             more = cover.again(true);
         }
-        assert_eq!(input::pointer().unwrap(), before, "it is back");
+        let after = input::pointer().unwrap();
+        assert!(is_near(after, before, 1), "{before:?}, then {after:?}");
         println!("settled");
         wait_until(Instant::now() + Duration::from_secs(3), || false);
         cover.update(false);
