@@ -300,8 +300,10 @@ fn run(shared: &Shared, stop: &Event, size: Size) {
         let time = if picture.is_some() { REPEAT } else { TICK };
         pause = match shared.show(picture.unwrap_or(&waiting), size) {
             Shown::Yes => {
-                next = Instant::now() + time;
-                time
+                let now = Instant::now();
+                // Windows wakes late, by up to 16 ms: that must not add up
+                next = (next + time).max(now + time / 4);
+                next.saturating_duration_since(now)
             }
             Shown::NobodyAsked => IDLE,
             Shown::NoRoom => FULL,

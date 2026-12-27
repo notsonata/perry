@@ -3,6 +3,7 @@
 //! ```text
 //! try_camera show [seconds]    make it available to programs for a while
 //! try_camera list              the cameras that programs see
+//! try_camera formats <name>    what programs get that use DirectShow
 //! try_camera look <name> [file.pgm]
 //!                              use one whose name contains this: how many pictures per second,
 //!                              and the brightness of the last one as an image
@@ -27,10 +28,19 @@ mod windows_only {
 
     use camera_stream::local::CLASS;
     use windows::Win32::{
-        Media::MediaFoundation::*,
-        System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree},
+        Media::{
+            DirectShow::{IAMStreamConfig, IBaseFilter, ICreateDevEnum},
+            MediaFoundation::*,
+        },
+        System::{
+            Com::{
+                CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+                CoTaskMemFree, StructuredStorage::IPropertyBag,
+            },
+            Variant::VARIANT,
+        },
     };
-    use windows_core::{GUID, HSTRING, PWSTR, Result, w};
+    use windows_core::{BSTR, GUID, HSTRING, Interface, PWSTR, Result, w};
 
     pub fn main() -> Result<()> {
         let arguments: Vec<_> = std::env::args().skip(1).collect();
@@ -49,10 +59,11 @@ mod windows_only {
                 }
                 Ok(())
             }
+            ["formats", name] => formats(name),
             ["look", name] => look(name, None),
             ["look", name, file] => look(name, Some(file)),
             _ => {
-                eprintln!("show [seconds] | list | look <name> [file.pgm]");
+                eprintln!("show [seconds] | list | formats <name> | look <name> [file.pgm]");
                 std::process::exit(2);
             }
         }
@@ -110,6 +121,61 @@ mod windows_only {
             CoTaskMemFree(Some(list.cast()));
         }
         Ok(found)
+    }
+
+    fn formats(wanted: &str) -> Result<()> {
+        // SAFETY: plain calls; each format is freed after it was read
+        unsafe {
+            let devices: ICreateDevEnum =
+                CoCreateInstance(&CLSID_SystemDeviceEnum, None, CLSCTX_INPROC_SERVER)?;
+            let mut list = None;
+            devices.CreateClassEnumerator(&CLSID_VideoInputDeviceCategory, &mut list, 0)?;
+            let list = list.expect("no camera");
+            let mut found = [None];
+            while list.Next(&mut found, None).is_ok() {
+                let Some(device) = found[0].take() else {
+                    break;
+                };
+                let about: IPropertyBag = device.BindToStorage(None, None)?;
+                let mut name = VARIANT::default();
+                about.Read(w!("FriendlyName"), &mut name, None)?;
+                let name = BSTR::try_from(&name)?.to_string();
+                println!("{name}");
+                if !name.contains(wanted) {
+                    continue;
+                }
+                let filter: IBaseFilter = device.BindToObject(None, None)?;
+                let pins = filter.EnumPins()?;
+                let mut pin = [None];
+                while pins.Next(&mut pin, None).is_ok() {
+                    let Some(Ok(pin)) = pin[0].take().map(|pin| pin.cast::<IAMStreamConfig>())
+                    else {
+                        break;
+                    };
+                    let (mut count, mut size) = (0, 0);
+                    pin.GetNumberOfCapabilities(&mut count, &mut size)?;
+                    let mut limits = vec![0; size as usize];
+                    for i in 0..count {
+                        let mut kind = std::ptr::null_mut();
+                        pin.GetStreamCaps(i, &mut kind, limits.as_mut_ptr())?;
+                        let about = &*kind;
+                        let start = about.subtype.data1.to_le_bytes();
+                        let subtype = String::from_utf8_lossy(&start).into_owned();
+                        if about.formattype == FORMAT_VideoInfo && !about.pbFormat.is_null() {
+                            let video = &*about.pbFormat.cast::<VIDEOINFOHEADER>();
+                            let (width, height) =
+                                (video.bmiHeader.biWidth, video.bmiHeader.biHeight);
+                            println!("  {subtype} {width} x {height}");
+                        } else {
+                            println!("  {subtype} {:?}", about.formattype);
+                        }
+                        CoTaskMemFree(Some(about.pbFormat.cast()));
+                        CoTaskMemFree(Some(kind.cast()));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn look(wanted: &str, file: Option<&str>) -> Result<()> {
