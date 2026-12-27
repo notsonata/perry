@@ -240,14 +240,16 @@ Also fixed, to be tested on the PC: a drag could leave the PC's screen, and what
 - **Files**: input-stream/, input-emulation/, input-capture/
 - **Status**: Active
 
-### [P1] Scrolling that cannot be stopped (PC controls the Mac)
+### [P1] Scrolling that cannot be stopped
 
-Reported on 2026-12-27, cause not proven. The logs of both machines show that one key was still held on the Mac at the end of both visits, and a held arrow or page key scrolls until then. Windows capture dropped the release of a key if it did not look like its press (another or no scan code). Now the virtual key finds it (`input-capture/src/keys.rs`), and a key that went down before the pointer crossed is released on the PC as well. The log now names the kind of a key that was still held (modifier, arrow or page key, scroll lock), never which letter.
+Reported on 2026-12-27: the pages on both machines scroll and never stop. Most likely not Perry: one of the PC's keyboards reported Down Arrow as held, 30 times a second and without a release, also while Perry was stopped. While the PC controls the Mac, that key goes to the Mac, whose log shows a key that was still held at the end of both visits. The user has to check the keyboard.
 
-Another possible cause, not fixed: auto-scroll after a middle click on the PC, when the pointer leaves for the Mac while the page scrolls.
+Ruled out by a probe on the PC (build 26300.10251): the virtual touchpad. In a plain window, nothing scrolls after the lift, up to 4 m from the centre of the device, and no key events come from it.
+
+Changed on the way: Windows capture finds the release of a key by its virtual key if it does not look like its press (`input-capture/src/keys.rs`), a key that went down before the pointer crossed is released on the PC as well, and the log names the kind of a key that was still held (modifier, arrow or page key, scroll lock), never which letter.
 
 - **Files**: input-capture/src/{keys.rs,windows/event_thread.rs}, input-emulation/src/transform.rs
-- **Status**: Being tested
+- **Status**: Waiting for the user to check the keyboard
 
 ### [P1] A short menu
 
