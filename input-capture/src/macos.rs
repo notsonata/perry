@@ -17,7 +17,7 @@ use core_foundation::{
 };
 use core_graphics::{
     base::{CGError, kCGErrorSuccess},
-    display::{CGDisplay, CGPoint},
+    display::{CGDisplay, CGPoint, CGRect},
     event::{
         CGEvent, CGEventField, CGEventFlags, CGEventTap, CGEventTapLocation, CGEventTapOptions,
         CGEventTapPlacement, CGEventTapProxy, CGEventType, CallbackResult, EventField,
@@ -40,6 +40,7 @@ use std::{
     sync::{Arc, OnceLock},
     task::{Context, Poll, ready},
     thread::{self},
+    time::{Duration, Instant},
 };
 use tokio::sync::{
     Mutex,
@@ -68,6 +69,20 @@ impl Bounds {
     }
 }
 
+/// How long the cursor stays at the edge. Perry's app covers the programs below within about
+/// 30 ms, so that none of them hears of it when it moves on.
+const REST_AFTER: Duration = Duration::from_millis(100);
+
+/// the middle of the display with `at` on it
+fn middle_of(mut displays: impl Iterator<Item = CGRect>, at: CGPoint) -> Option<CGPoint> {
+    displays.find(|d| d.contains(&at)).map(|d| {
+        CGPoint::new(
+            d.origin.x + d.size.width / 2.,
+            d.origin.y + d.size.height / 2.,
+        )
+    })
+}
+
 #[derive(Debug)]
 struct InputCaptureState {
     /// active capture positions
@@ -76,6 +91,12 @@ struct InputCaptureState {
     current_pos: Option<Position>,
     /// position where the cursor was captured
     enter_position: Option<CGPoint>,
+    /// when it is to be moved to `rest`
+    entered_at: Option<Instant>,
+    /// Where the cursor waits meanwhile. Some programs open when it is at the edge, for example
+    /// around the notch, and ask where it is instead of waiting for events. They would stay
+    /// open.
+    rest: Option<CGPoint>,
     /// bounds of the input capture area
     bounds: Bounds,
     /// current state of modifier keys
@@ -106,6 +127,8 @@ impl InputCaptureState {
             active_clients: Lazy::new(HashSet::new),
             current_pos: None,
             enter_position: None,
+            entered_at: None,
+            rest: None,
             bounds: Bounds::default(),
             modifier_state: Default::default(),
             hand: Default::default(),
@@ -151,6 +174,7 @@ impl InputCaptureState {
             result.unwrap_or_else(|e| log::warn!("{e}"));
         }
         self.current_pos = Some(position);
+        self.entered_at = Some(Instant::now());
         CaptureEvent::Begin
     }
 
@@ -182,12 +206,38 @@ impl InputCaptureState {
             Position::Bottom => location.y = self.bounds.ymax - edge_offset,
         };
         self.enter_position = Some(location);
+        self.rest = None;
         self.reset_cursor()
     }
 
-    /// resets the cursor to the position, where the capture started
+    /// The capture goes on for a while, and Perry's app has covered the programs below.
+    fn rest(&mut self) -> Result<(), CaptureError> {
+        self.entered_at = None;
+        let (Some(_), Some(at)) = (self.current_pos, self.enter_position) else {
+            return Ok(());
+        };
+        let displays = CGDisplay::active_displays().map_err(CaptureError::CoreGraphics)?;
+        self.rest = middle_of(displays.into_iter().map(|d| CGDisplay::new(d).bounds()), at);
+        self.reset_cursor()
+    }
+
+    /// The capture is over: the cursor goes on from the edge, where it left.
+    fn end_capture(&mut self) -> Result<(), CaptureError> {
+        if self.current_pos.take().is_none() {
+            return Ok(());
+        }
+        self.entered_at = None;
+        if self.rest.take().is_some() {
+            self.reset_cursor().unwrap_or_else(|e| log::warn!("{e}"));
+        }
+        self.show_cursor()
+    }
+
+    /// Resets the cursor to the position where the capture started, or where it rests. What is
+    /// dragged can only be let go of at the edge.
     fn reset_cursor(&mut self) -> Result<(), CaptureError> {
-        let pos = self.enter_position.expect("capture active");
+        let rest = self.rest.filter(|_| !self.hand.holds_any());
+        let pos = rest.or(self.enter_position).expect("capture active");
         log::trace!("Resetting cursor position to: {}, {}", pos.x, pos.y);
         CGDisplay::warp_mouse_cursor_position(pos).map_err(CaptureError::WarpCursor)
     }
@@ -208,15 +258,13 @@ impl InputCaptureState {
         log::debug!("handling event: {producer_event:?}");
         match producer_event {
             ProducerEvent::Release => {
-                if self.current_pos.is_some() {
-                    self.show_cursor()?;
-                    self.current_pos = None;
-                }
+                self.end_capture()?;
             }
             ProducerEvent::Grab(pos) => {
                 if self.current_pos.is_none() {
                     self.hide_cursor()?;
                     self.current_pos = Some(pos);
+                    self.entered_at = Some(Instant::now());
                 }
             }
             ProducerEvent::Cross(pos) => {
@@ -232,11 +280,8 @@ impl InputCaptureState {
                 self.active_clients.insert(p);
             }
             ProducerEvent::Destroy(p) => {
-                if let Some(current) = self.current_pos {
-                    if current == p {
-                        self.show_cursor()?;
-                        self.current_pos = None;
-                    };
+                if self.current_pos == Some(p) {
+                    self.end_capture()?;
                 }
                 self.active_clients.remove(&p);
             }
@@ -245,10 +290,7 @@ impl InputCaptureState {
                 // revoked, tap-timeout, etc). Release state so we
                 // don't leave the cursor hidden even if the outer
                 // task only logs this error rather than propagating.
-                if self.current_pos.is_some() {
-                    self.show_cursor()?;
-                    self.current_pos = None;
-                }
+                self.end_capture()?;
                 return Err(CaptureError::EventTapDisabled);
             }
             ProducerEvent::DisplayReconfigured => {
@@ -263,6 +305,9 @@ impl InputCaptureState {
                     log::warn!("failed to refresh display bounds: {e}");
                 } else {
                     log::info!("display reconfigured: {:?}", self.bounds);
+                    if self.rest.is_some() {
+                        self.rest()?;
+                    }
                 }
             }
         };
@@ -673,10 +718,7 @@ fn create_event_tap<'a>(
             // notify the producer loop so the service can tear
             // down cleanly.
             log::error!("CGEventTap disabled by user input, releasing capture state");
-            if state.current_pos.is_some() {
-                let _ = CGDisplay::show_cursor(&CGDisplay::main());
-                state.current_pos = None;
-            }
+            let _ = state.end_capture();
             if let (_, Some(report)) = state.hand.forget() {
                 let _ = event_tx.blocking_send((NO_POSITION, report));
             }
@@ -708,6 +750,10 @@ fn create_event_tap<'a>(
             }
             if let Some(report) = state.hand.report(captured) {
                 let _ = event_tx.blocking_send((NO_POSITION, report));
+            }
+            if captured && state.rest.is_some() {
+                // to the edge while a button is held, and away from it afterwards
+                state.reset_cursor().unwrap_or_else(|e| log::warn!("{e}"));
             }
             if is_spent {
                 cg_ev.set_type(CGEventType::Null);
@@ -922,7 +968,12 @@ impl MacOSInputCapture {
 
         let _tap_task: tokio::task::JoinHandle<()> = tokio::task::spawn_local(async move {
             loop {
+                let entered_at = state.lock().await.entered_at;
                 tokio::select! {
+                    _ = tokio::time::sleep_until((entered_at.unwrap_or_else(Instant::now) + REST_AFTER).into()), if entered_at.is_some() => {
+                        let mut state = state.lock().await;
+                        state.rest().unwrap_or_else(|e| log::warn!("{e}"));
+                    }
                     producer_event = notify_rx.recv() => {
                         let Some(producer_event) = producer_event else {
                             break;
@@ -935,6 +986,7 @@ impl MacOSInputCapture {
                     _ = &mut tap_exit_rx => break,
                 }
             }
+            let _ = state.lock().await.end_capture();
             // show cursor
             let _ = CGDisplay::show_cursor(&CGDisplay::main());
         });
@@ -1142,8 +1194,20 @@ bitflags! {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core_graphics::display::CGSize;
 
     const MS: u64 = 1_000_000;
+
+    #[test]
+    fn the_cursor_rests_in_the_middle_of_the_display_it_left() {
+        let rect = |x, y, w, h| CGRect::new(&CGPoint::new(x, y), &CGSize::new(w, h));
+        let displays = [rect(0., 0., 1710., 1112.), rect(-1920., 100., 1920., 1080.)];
+        let middle = |x, y| middle_of(displays.into_iter(), CGPoint::new(x, y)).map(|p| (p.x, p.y));
+        // at the notch, and at the left edge of the other one
+        assert_eq!(middle(855., 1.), Some((855., 556.)));
+        assert_eq!(middle(-1919., 500.), Some((-960., 640.)));
+        assert_eq!(middle(-1000., 1.), None, "stays at the edge");
+    }
 
     /// what the peer gets when the system reports `key` with these flags, as (key, state)
     fn keys(

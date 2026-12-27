@@ -86,6 +86,12 @@ impl Hand {
         (held.len() == 1 && held.contains(&BTN_LEFT)).then_some(holder)
     }
 
+    /// whether anybody holds a button
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) fn holds_any(&self) -> bool {
+        !self.own.is_empty() || !self.emulated.is_empty()
+    }
+
     pub(crate) fn drags(&self) -> bool {
         self.dragging().is_some()
     }
