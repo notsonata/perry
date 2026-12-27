@@ -265,7 +265,7 @@ Asked for 2026-12-27: Perry ran from its build folder. `scripts/windows/setup.ps
 To check: Perry in the Start menu; it starts at the next login; both directions still work. Removing it was not tried.
 
 - **Files**: scripts/windows/setup.ps1
-- **Status**: Being tested
+- **Status**: Done, confirmed by the user on 2026-12-27 (removing it was not tried)
 
 ### [P1] Caps Lock of the Mac on the PC
 
@@ -301,7 +301,7 @@ To check on both machines: a button of the taskbar and its preview, a link or a 
 One status line, the devices by name, and submenus for sound and the microphone. Restart and the logs appear only when something is wrong. A microphone in use stays visible at the top level (ADR 0007).
 
 - **Files**: perry-tray/src/{menu,tray}.rs
-- **Status**: Being tested
+- **Status**: Done, confirmed by the user on 2026-12-27
 
 ### [P1] Everything in the clipboard, in both directions
 
