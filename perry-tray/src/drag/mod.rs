@@ -33,6 +33,8 @@ mod system;
 mod transfers;
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+pub use self::windows::input;
 
 #[cfg(test)]
 mod tests;

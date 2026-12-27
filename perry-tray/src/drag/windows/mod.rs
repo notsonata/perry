@@ -16,7 +16,7 @@ mod card;
 mod catcher;
 pub mod clip;
 mod data;
-mod input;
+pub mod input;
 mod picture;
 mod receive;
 mod stream;

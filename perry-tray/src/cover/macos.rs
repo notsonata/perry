@@ -59,6 +59,11 @@ impl Place for Window {
         Ok(())
     }
 
+    /// programs are told without it
+    fn nudge(&mut self) -> bool {
+        false
+    }
+
     fn hide(&mut self) {
         if let Some(panel) = &self.0 {
             panel.orderOut(None);

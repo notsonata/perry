@@ -493,7 +493,11 @@ fn check_hand(wparam: WPARAM, lparam: LPARAM) -> For {
     if is_injected && info.dwExtraInfo == FILE_HELPER_MARK as usize {
         match wparam.0 as u32 {
             WM_LBUTTONUP => HAND.with_borrow_mut(|hand| hand.released_by_helper()),
-            WM_MOUSEMOVE => PREV_POS.set(Some((info.pt.x, info.pt.y))),
+            WM_MOUSEMOVE => {
+                PREV_POS.set(Some((info.pt.x, info.pt.y)));
+                // not a leak
+                PARKED_AT.set(None);
+            }
             _ => {}
         }
         return For::System;

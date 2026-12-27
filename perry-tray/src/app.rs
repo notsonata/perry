@@ -78,7 +78,7 @@ enum UserEvent {
     },
     /// update the menu after a click was dispatched
     Refresh,
-    /// see whether the button is still held that [`Cover`] waits for
+    /// see [`Cover::again`]
     Cover,
     /// try again to replace a menu that was open
     MenuRetry,
@@ -457,7 +457,12 @@ impl App {
 
     /// programs here must not take the pointer that was left behind for one that rests on them
     fn update_cover(&mut self) {
-        if self.cover.update(self.state.controlling()) {
+        let more = self.cover.update(self.state.controlling());
+        self.cover_again(more);
+    }
+
+    fn cover_again(&self, more: bool) {
+        if more {
             let proxy = self.proxy.clone();
             thread::spawn(move || {
                 thread::sleep(cover::AGAIN);
@@ -715,7 +720,10 @@ impl App {
                 }
             }
             UserEvent::Refresh => {}
-            UserEvent::Cover => self.cover.again(),
+            UserEvent::Cover => {
+                let more = self.cover.again(self.state.controlling());
+                self.cover_again(more);
+            }
             // handled by the event loop, which has to exit
             UserEvent::Menu(_) | UserEvent::Window(..) | UserEvent::Quit => {}
         }

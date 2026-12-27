@@ -255,9 +255,11 @@ Changed on the way: Windows capture finds the release of a key by its virtual ke
 
 Asked for 2026-12-27: after the pointer has crossed, the app that it left still took it for hovering. Perry keeps every movement from the programs there, so none of them was told. Now the app puts a window that cannot be seen below the pointer for as long as it is away (`perry-tray/src/cover/`), and the system tells the program that the pointer has left. It waits while a mouse button is held, so that it does not come between a file and where it is dropped.
 
-Measured on the Mac: a program is told within 12 to 26 ms, also while all movements are held back, and nothing has to be injected. On the PC it took 25 to 32 ms, with a test that is run by hand: `cargo test -p perry-tray --bin perry -- --ignored told_that_the_pointer_left`.
+Measured on the Mac: a program is told within 12 to 26 ms, also while all movements are held back, and nothing has to be injected.
 
-To check on both machines: a link or a button at the edge loses its highlight after crossing; a tooltip closes; clicks right after coming back reach the app; dragging files still works in both directions.
+On the PC, ordinary programs are told in 25 to 32 ms (`told_that_the_pointer_left`, run by hand), but the first version (`1a78576`) did not help: the Mac is below, so the pointer always ends up on the taskbar, and that of Windows 11 stays hovered with an open preview. It lets go only when the pointer moves on the window, at least 50 ms after that was shown (compared pixel by pixel: 0 of 2 without, 2 of 2 with it; a movement right away does nothing). So the pointer is moved by 3 pixels and back, marked like the movements of the file helper.
+
+To check on both machines: a button of the taskbar and its preview, a link or a button at the edge lose their highlight after crossing; a tooltip closes; clicks right after coming back reach the app; dragging files still works in both directions.
 
 - **Files**: perry-tray/src/{cover/,app.rs}
 - **Status**: Being tested

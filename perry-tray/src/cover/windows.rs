@@ -3,17 +3,18 @@ use std::sync::OnceLock;
 use windows::{
     Win32::{
         Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM},
+        Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromPoint},
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             Input::KeyboardAndMouse::{
                 GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON, VK_XBUTTON1, VK_XBUTTON2,
             },
             WindowsAndMessaging::{
-                CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, HWND_TOPMOST,
-                IDC_ARROW, LWA_ALPHA, LoadCursorW, MA_NOACTIVATE, RegisterClassW, SW_HIDE,
-                SWP_NOACTIVATE, SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetWindowPos,
-                ShowWindow, WM_CLOSE, WM_MOUSEACTIVATE, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-                WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+                CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA,
+                LoadCursorW, MA_NOACTIVATE, RegisterClassW, SW_HIDE, SWP_NOACTIVATE,
+                SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetWindowPos, ShowWindow, WM_CLOSE,
+                WM_MOUSEACTIVATE, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+                WS_EX_TOPMOST, WS_POPUP,
             },
         },
     },
@@ -21,6 +22,7 @@ use windows::{
 };
 
 use super::Place;
+use crate::drag::input;
 
 const CLASS: PCWSTR = w!("perry-cover");
 /// in pixels; the pointer does not move while it is away
@@ -28,9 +30,16 @@ const SIZE: i32 = 100;
 /// With 0, the pointer would go through it.
 const ALPHA: u8 = 1;
 
+/// how far the pointer is moved, well within the window
+const NUDGE: i32 = 3;
+
 /// Made when it is first needed. Belongs to the thread that made it.
 #[derive(Default)]
-pub struct Window(Option<HWND>);
+pub struct Window {
+    window: Option<HWND>,
+    /// where the pointer was before it was moved
+    from: Option<POINT>,
+}
 
 fn instance() -> Result<HINSTANCE> {
     // SAFETY: this program itself
@@ -99,14 +108,14 @@ fn create() -> Result<HWND> {
 
 impl Window {
     fn show_below_pointer(&mut self) -> Result<()> {
-        let window = match self.0 {
+        let window = match self.window {
             Some(window) => window,
-            None => *self.0.insert(create()?),
+            None => *self.window.insert(create()?),
         };
-        let mut at = POINT::default();
-        // SAFETY: our own window, and a place for the answer
+        self.from = None;
+        let at = input::pointer().ok_or_else(Error::from_thread)?;
+        // SAFETY: our own window
         unsafe {
-            GetCursorPos(&mut at)?;
             SetWindowPos(
                 window,
                 Some(HWND_TOPMOST),
@@ -132,8 +141,38 @@ impl Place for Window {
         self.show_below_pointer().map_err(|e| e.to_string())
     }
 
+    /// There and back. The hook of the service lets it pass, and does not send it to the peer.
+    fn nudge(&mut self) -> bool {
+        let Some(at) = input::pointer() else {
+            return false;
+        };
+        // another program put it elsewhere, or something is above the window
+        if self.window != Some(input::window_at(at)) || self.is_held() {
+            return false;
+        }
+        if let Some(from) = self.from.take() {
+            // unless the user has it again already
+            if at.x == from.x && (at.y - from.y).abs() <= NUDGE + 1 {
+                input::move_to(from);
+            }
+            return false;
+        }
+        self.from = Some(at);
+        let above = POINT {
+            y: at.y - NUDGE,
+            ..at
+        };
+        // SAFETY: a plain query
+        let is_off = unsafe { MonitorFromPoint(above, MONITOR_DEFAULTTONULL) }.is_invalid();
+        let below = POINT {
+            y: at.y + NUDGE,
+            ..at
+        };
+        input::move_to(if is_off { below } else { above })
+    }
+
     fn hide(&mut self) {
-        if let Some(window) = self.0 {
+        if let Some(window) = self.window {
             // SAFETY: our own window
             let _ = unsafe { ShowWindow(window, SW_HIDE) };
         }
@@ -142,7 +181,7 @@ impl Place for Window {
 
 impl Drop for Window {
     fn drop(&mut self) {
-        if let Some(window) = self.0.take() {
+        if let Some(window) = self.window.take() {
             // SAFETY: our own window; `HWND` keeps it on its thread
             let _ = unsafe { DestroyWindow(window) };
         }
@@ -161,12 +200,13 @@ mod tests {
         Controls::WM_MOUSELEAVE,
         Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent},
         WindowsAndMessaging::{
-            DispatchMessageW, GetForegroundWindow, MSG, PM_REMOVE, PeekMessageW, WM_MOUSEMOVE,
-            WindowFromPoint,
+            DispatchMessageW, GetCursorPos, GetForegroundWindow, MSG, PM_REMOVE, PeekMessageW,
+            WM_MOUSEMOVE, WindowFromPoint,
         },
     };
 
     use super::*;
+    use crate::cover::{AGAIN, Cover};
 
     thread_local! {
         static MOVED: Cell<bool> = const { Cell::new(false) };
@@ -175,8 +215,11 @@ mod tests {
 
     /// hand out messages until this is so, or for a second
     fn wait_for(done: impl Fn() -> bool) -> bool {
-        let start = Instant::now();
-        while !done() && start.elapsed() < Duration::from_secs(1) {
+        wait_until(Instant::now() + Duration::from_secs(1), done)
+    }
+
+    fn wait_until(end: Instant, done: impl Fn() -> bool) -> bool {
+        while !done() && Instant::now() < end {
             let mut message = MSG::default();
             // SAFETY: a place for the answer, and what came from there
             unsafe {
@@ -206,7 +249,7 @@ mod tests {
         let mut track = TRACKMOUSEEVENT {
             cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
             dwFlags: TME_LEAVE,
-            hwndTrack: program.0.unwrap(),
+            hwndTrack: program.window.unwrap(),
             dwHoverTime: 0,
         };
         // SAFETY: a window of ours
@@ -221,10 +264,29 @@ mod tests {
         // SAFETY: a place for the answer
         unsafe {
             GetCursorPos(&mut at).unwrap();
-            assert_eq!(Some(WindowFromPoint(at)), cover.0);
+            assert_eq!(Some(WindowFromPoint(at)), cover.window);
             cover.hide();
-            assert_eq!(Some(WindowFromPoint(at)), program.0);
+            assert_eq!(Some(WindowFromPoint(at)), program.window);
             assert_eq!(GetForegroundWindow(), active, "nothing else became active");
         }
+    }
+
+    /// What the app does during a visit, wherever the pointer is. For comparing pictures of
+    /// what is below, such as a button of the taskbar.
+    #[test]
+    #[ignore = "covers the pointer for three seconds, and moves it a little and back"]
+    fn a_visit_to_look_at() {
+        let before = input::pointer().unwrap();
+        let mut cover = Cover::default();
+        println!("shown");
+        let mut more = cover.update(true);
+        while more {
+            wait_until(Instant::now() + AGAIN, || false);
+            more = cover.again(true);
+        }
+        assert_eq!(input::pointer().unwrap(), before, "it is back");
+        println!("settled");
+        wait_until(Instant::now() + Duration::from_secs(3), || false);
+        cover.update(false);
     }
 }
