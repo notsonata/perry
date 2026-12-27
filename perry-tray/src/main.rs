@@ -10,6 +10,8 @@ mod autostart;
 #[cfg(any(target_os = "macos", windows))]
 mod child;
 #[cfg(any(target_os = "macos", windows))]
+mod cover;
+#[cfg(any(target_os = "macos", windows))]
 mod drag;
 #[cfg(any(target_os = "macos", windows))]
 mod files;

@@ -36,7 +36,9 @@ use crate::macos::{privacy, process};
 #[cfg(windows)]
 use crate::windows::{process, uac};
 use crate::{
-    autostart, child, files,
+    autostart, child,
+    cover::{self, Cover},
+    files,
     files_host::{self, FilesHost},
     instance, ipc, logging,
     media_host::{self, Changed, MediaHost},
@@ -76,6 +78,8 @@ enum UserEvent {
     },
     /// update the menu after a click was dispatched
     Refresh,
+    /// see whether the button is still held that [`Cover`] waits for
+    Cover,
     /// try again to replace a menu that was open
     MenuRetry,
     Error(String),
@@ -177,6 +181,7 @@ pub fn run() {
         log_dir,
         state: State::default(),
         tray: None,
+        cover: Cover::default(),
         writer: None,
         reconnect: None,
         supervisor: None,
@@ -250,6 +255,7 @@ struct App {
     log_dir: PathBuf,
     state: State,
     tray: Option<Tray>,
+    cover: Cover,
     /// replaced on every (re)connect
     writer: Option<ipc::Writer>,
     reconnect: Option<ipc::Reconnect>,
@@ -394,6 +400,7 @@ impl App {
     /// end the window, the helpers and the daemon we spawned, and remove the icon; safe to call twice
     fn shutdown(&mut self) {
         // all end while the daemon is being stopped
+        self.cover.update(false);
         self.window.begin_close();
         self.files.begin_close();
         self.media.begin_close();
@@ -431,6 +438,7 @@ impl App {
 
     /// bring the icon, the menu and the window up to date
     fn refresh(&mut self) {
+        self.update_cover();
         let icon = self.icon_state();
         if self.window.is_open() {
             let status = self.window_status();
@@ -444,6 +452,17 @@ impl App {
             Ok(true) => {}
             Ok(false) => self.retry_menu_later(),
             Err(e) => log::error!("cannot update the menu: {e}"),
+        }
+    }
+
+    /// programs here must not take the pointer that was left behind for one that rests on them
+    fn update_cover(&mut self) {
+        if self.cover.update(self.state.controlling()) {
+            let proxy = self.proxy.clone();
+            thread::spawn(move || {
+                thread::sleep(cover::AGAIN);
+                let _ = proxy.send_event(UserEvent::Cover);
+            });
         }
     }
 
@@ -696,6 +715,7 @@ impl App {
                 }
             }
             UserEvent::Refresh => {}
+            UserEvent::Cover => self.cover.again(),
             // handled by the event loop, which has to exit
             UserEvent::Menu(_) | UserEvent::Window(..) | UserEvent::Quit => {}
         }

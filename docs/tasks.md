@@ -251,6 +251,17 @@ Changed on the way: Windows capture finds the release of a key by its virtual ke
 - **Files**: input-capture/src/{keys.rs,windows/event_thread.rs}, input-emulation/src/transform.rs
 - **Status**: Waiting for the user to check the keyboard
 
+### [P1] No hovering on the machine that the pointer left
+
+Asked for 2026-12-27: after the pointer has crossed, the app that it left still took it for hovering. Perry keeps every movement from the programs there, so none of them was told. Now the app puts a window that cannot be seen below the pointer for as long as it is away (`perry-tray/src/cover/`), and the system tells the program that the pointer has left. It waits while a mouse button is held, so that it does not come between a file and where it is dropped.
+
+Measured on the Mac: a program is told within 12 to 26 ms, also while all movements are held back, and nothing has to be injected. For Windows there is a test that is run by hand: `cargo test -p perry-tray --bin perry -- --ignored told_that_the_pointer_left`.
+
+To check on both machines: a link or a button at the edge loses its highlight after crossing; a tooltip closes; clicks right after coming back reach the app; dragging files still works in both directions.
+
+- **Files**: perry-tray/src/{cover/,app.rs}
+- **Status**: Being tested
+
 ### [P1] A short menu
 
 One status line, the devices by name, and submenus for sound and the microphone. Restart and the logs appear only when something is wrong. A microphone in use stays visible at the top level (ADR 0007).
