@@ -219,10 +219,12 @@ function Uninstall-Perry {
     if (Test-Path $CameraKey) {
         # its own copy, which only administrators can change
         $library = (Get-ItemProperty "$CameraKey\InprocServer32").'(default)'
-        $commands += "`$p = Start-Process regsvr32.exe -Wait -PassThru -ArgumentList '/s', '/u', $(ConvertTo-Literal "`"$library`"")"
-        $commands += "if (`$p.ExitCode -ne 0) { throw 'camera' }"
-        # it cannot remove itself while it runs
-        $commands += "Remove-Item $(ConvertTo-Literal $library) -Force -ErrorAction SilentlyContinue"
+        # which may be gone; then there is only the entry
+        $commands += "if (-not (Test-Path $(ConvertTo-Literal $library))) { Remove-Item '$CameraKey' -Recurse } else { `$p = Start-Process regsvr32.exe -Wait -PassThru -ArgumentList '/s', '/u', $(ConvertTo-Literal "`"$library`""); if (`$p.ExitCode -ne 0) { throw 'camera' } }"
+        # it cannot remove itself while it runs, only rename
+        $folder = Split-Path $library
+        $commands += "Remove-Item $(ConvertTo-Literal (Join-Path $folder 'perry_camera*')) -Force -ErrorAction SilentlyContinue"
+        $commands += "if ((Test-Path $(ConvertTo-Literal $folder)) -and -not (Get-ChildItem $(ConvertTo-Literal $folder) -Force)) { Remove-Item $(ConvertTo-Literal $folder) }"
     }
     if ($commands.Count -gt 0) {
         try { Invoke-Elevated ($commands -join '; ') } catch {

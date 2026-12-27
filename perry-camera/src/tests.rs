@@ -22,7 +22,11 @@ use windows::Win32::{
 };
 use windows_core::{GUID, HSTRING, Interface, Owned, Result};
 
-use crate::{exports::CLASS, pipe::PIPE, waiting};
+use crate::{
+    exports::CLASS,
+    pipe::{Event, Feed, PIPE, Woken},
+    waiting,
+};
 
 /// the pipe is there once
 static ONE: Mutex<()> = Mutex::new(());
@@ -123,12 +127,17 @@ struct Perry(Owned<HANDLE>);
 
 impl Perry {
     fn new() -> Result<Self> {
+        Self::with_room(1 << 16)
+    }
+
+    /// `room`: how much can be said without anybody reading it
+    fn with_room(room: u32) -> Result<Self> {
         let name = HSTRING::from(PIPE);
         let access = PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE;
         let mode = PIPE_TYPE_BYTE | PIPE_REJECT_REMOTE_CLIENTS;
         // SAFETY: the name outlives the call, and the handle belongs to nobody else
         Ok(Self(unsafe {
-            let pipe = CreateNamedPipeW(&name, access, mode, 1, 1 << 16, 1 << 16, 0, None);
+            let pipe = CreateNamedPipeW(&name, access, mode, 1, 1 << 16, room, 0, None);
             if pipe.is_invalid() {
                 return Err(windows_core::Error::from_thread());
             }
@@ -152,7 +161,10 @@ impl Perry {
     fn show(&self, size: Size, colour: u8) -> Result<()> {
         let mut picture = header(size).to_vec();
         picture.resize(picture.len() + size.nv12_bytes(), colour);
-        let mut rest = &picture[..];
+        self.say(&picture)
+    }
+
+    fn say(&self, mut rest: &[u8]) -> Result<()> {
         while !rest.is_empty() {
             let mut written = 0;
             // SAFETY: the handle is open and the buffer readable
@@ -224,6 +236,64 @@ fn something_else_on_the_pipe_is_not_shown() -> Result<()> {
     for _ in 0..5 {
         assert!(camera.picture()? == expected);
     }
+    Ok(())
+}
+
+// SAFETY: the handles and what the system writes to do not belong to a thread
+unsafe impl Send for Feed {}
+
+/// `work`, which has to end within a second
+fn soon(what: &str, work: impl FnOnce() + Send) {
+    let start = Instant::now();
+    std::thread::scope(|threads| {
+        let working = threads.spawn(work);
+        while !working.is_finished() {
+            if start.elapsed() > Duration::from_secs(1) {
+                eprintln!("{what} hangs");
+                // it cannot be ended otherwise
+                std::process::exit(101);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    });
+}
+
+/// Perry can go at any time. Here it goes when a picture was read, but before the next one is.
+#[test]
+fn it_can_be_closed_when_perry_is_gone() -> Result<()> {
+    let _one = ONE.lock();
+    let size = Size::ALL[0];
+    let (stop, wake) = (Event::new(false)?, Event::new(true)?);
+    for whole in [true, false] {
+        let perry = Perry::new()?;
+        let mut feed = Feed::new(size);
+        let first = feed.wait(&stop, &wake, Duration::ZERO);
+        assert_eq!((first, perry.wait()), (Woken::Time, Ok(size)));
+        match whole {
+            true => perry.show(size, 7)?,
+            false => perry.say(&header(size))?,
+        }
+        drop(perry);
+        soon("a feed without Perry", || {
+            let next = feed.wait(&stop, &wake, Duration::from_millis(500));
+            assert_eq!(next, Woken::Time);
+            assert!(feed.picture().is_none());
+            drop(feed);
+        });
+    }
+    Ok(())
+}
+
+#[test]
+fn someone_who_does_not_listen_does_not_hold_it_up() -> Result<()> {
+    let _one = ONE.lock();
+    let _other = Perry::with_room(0)?;
+    let (stop, wake) = (Event::new(false)?, Event::new(true)?);
+    soon("a feed that nobody listens to", || {
+        let mut feed = Feed::new(Size::ALL[0]);
+        let woken = feed.wait(&stop, &wake, Duration::ZERO);
+        assert_eq!(woken, Woken::Time);
+    });
     Ok(())
 }
 

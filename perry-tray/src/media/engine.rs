@@ -108,6 +108,9 @@ const RESTORE: Duration = Duration::from_millis(300);
 /// how often to look whether something is to be heard, for the window
 const LOOK: Duration = Duration::from_millis(500);
 
+/// after so many bytes that are said, there is a pause
+const TOLD: (u32, Duration) = (100, Duration::from_millis(100));
+
 /// what can be different in a test
 pub struct Options {
     pub certificate: Box<dyn Fn() -> io::Result<Identity> + Send>,
@@ -131,8 +134,8 @@ pub enum Event {
     Trouble(Part, Option<String>),
     /// the virtual microphone of this computer
     Watched(Watched),
-    /// what a program here wants of the virtual camera
-    Viewed(Option<Size>),
+    /// what a program here wants of the virtual camera, of which this is the number
+    Viewed(u64, Option<Size>),
     /// the connections could not be set up; try again
     Retry,
 }
@@ -159,12 +162,10 @@ struct Link {
     /// where the sound of that device is played; `None` until it has told, or if it does not
     /// share sound
     output: Option<Place>,
-    /// what it says of its microphone
-    offer: u8,
+    /// what it says of its microphone; `None` until it has
+    offer: Option<u8>,
     /// a program there listens to the microphone of this one
     listens: bool,
-    /// This one was locked since. It stays off until nobody listens any more.
-    locked: bool,
     virtual_microphone: Option<VirtualMicrophone>,
     /// what it was told last, for each kind
     told: HashMap<u8, u8>,
@@ -217,9 +218,14 @@ pub struct Engine {
     /// what is sent of the microphone, and to whom
     speech: Outgoing,
     listening: Option<Running>,
+    /// This computer was locked since somebody listened. The microphone stays off until nobody
+    /// listens any more, also when the other device was gone meanwhile.
+    microphone_locked: bool,
     /// as long as another device is there
     watching: Option<Running>,
     watched: Watched,
+    /// it was told since
+    is_watched: bool,
 
     cameras: camera::Cameras,
 
@@ -255,8 +261,10 @@ impl Engine {
             quiet: Arc::default(),
             speech: Outgoing::new(Source::Microphone),
             listening: None,
+            microphone_locked: false,
             watching: None,
             watched: Watched::default(),
+            is_watched: false,
             cameras: camera::Cameras::default(),
             problems: Vec::new(),
             told: Default::default(),
@@ -274,10 +282,10 @@ impl Engine {
                     None | Some(Any::AppGone) => break,
                     Some(event) => self.handle(event),
                 },
-                () = sleep(LOOK), if !self.links.is_empty() || self.has_screen() => {}
+                () = sleep(LOOK), if self.has_to_look() => {}
             }
             self.look_at_lock();
-            self.look_at_screen();
+            self.look_at_cameras();
             self.tell_app();
         }
         self.listening = None;
@@ -311,7 +319,7 @@ impl Engine {
                     if settings.shared && settings.microphone.is_some() {
                         self.system.ask_to_listen();
                     }
-                    self.links.values_mut().for_each(|link| link.locked = false);
+                    self.microphone_locked = false;
                 }
                 self.settings = settings;
                 self.update();
@@ -351,9 +359,9 @@ impl Engine {
                 heard_there: is_sounding && self.is_sent_to(*device, link),
                 heard_here: self.is_played(link) && link.incoming.last.is_recent(),
                 microphone: match link.offer {
-                    OFFERED if is_used => Offer::InUse,
-                    OFFERED => Offer::Offered,
-                    LOCKED => Offer::Locked,
+                    Some(OFFERED) if is_used => Offer::InUse,
+                    Some(OFFERED) => Offer::Offered,
+                    Some(LOCKED) => Offer::Locked,
                     _ => Offer::Private,
                 },
                 listens: self.listening.is_some() && self.may_listen(*device, link),
@@ -512,6 +520,8 @@ impl Engine {
                 log::error!("cannot connect to other devices with the certificate: {e}");
                 let problem = format!("The certificate of this device cannot be used: {e}.");
                 self.set_problem(Part::Connections, Some(problem));
+                // nobody is connected any more
+                self.update();
                 // it may only just be written
                 let (pause, events) = (self.backoff.next_delay(), self.events.clone());
                 tokio::spawn(async move {
@@ -536,9 +546,10 @@ impl Engine {
                     (self.app)(FromMedia::VirtualMicrophone(watched.microphone));
                 }
                 self.watched = watched;
+                self.is_watched = true;
                 self.update();
             }
-            Event::Viewed(size) => self.viewed(size),
+            Event::Viewed(screen, size) => self.viewed(screen, size),
             Event::Retry => self.connect(),
         }
     }
@@ -577,9 +588,8 @@ impl Engine {
             tasks: [tokio::spawn(talking), tokio::spawn(playing)],
             connection,
             output: None,
-            offer: PRIVATE,
+            offer: None,
             listens: false,
-            locked: false,
             virtual_microphone: None,
             told: HashMap::new(),
             tell,
@@ -616,8 +626,13 @@ impl Engine {
                     (self.app)(FromMedia::Chosen(output));
                 }
             }
-            PRIVATE | OFFERED | LOCKED => link.offer = byte,
-            IDLE => (link.listens, link.locked) = (false, false),
+            PRIVATE | OFFERED | LOCKED => link.offer = Some(byte),
+            IDLE => {
+                link.listens = false;
+                if self.settings.microphone == Some(device.to_string()) {
+                    self.microphone_locked = false;
+                }
+            }
             LISTENS => link.listens = true,
             UNWANTED => {
                 if self.settings.microphone == Some(device.to_string()) {
@@ -685,7 +700,7 @@ impl Engine {
 
     /// whether that device may have the microphone of this computer, and wants it
     fn may_listen(&self, device: Fingerprint, link: &Link) -> bool {
-        self.is_offered(device) && link.listens && !link.locked
+        self.is_offered(device) && link.listens && !self.microphone_locked
     }
 
     fn is_offered(&self, device: Fingerprint) -> bool {
@@ -695,7 +710,10 @@ impl Engine {
     /// The device whose microphone the programs here get. There is one virtual microphone, so
     /// it is only one.
     fn speaker(&self) -> Option<Fingerprint> {
-        let offered = self.links.iter().filter(|(_, link)| link.offer != PRIVATE);
+        let offered = self
+            .links
+            .iter()
+            .filter(|(_, link)| !matches!(link.offer, None | Some(PRIVATE)));
         let devices = offered.map(|(device, _)| *device);
         devices.min()
     }
@@ -703,17 +721,29 @@ impl Engine {
     /// A microphone or camera that is on is turned off when the computer is locked, and none is turned
     /// on then.
     fn look_at_lock(&mut self) {
-        let is_wanted = |(device, link): (&Fingerprint, &Link)| {
-            self.may_listen(*device, link) || self.is_filmed_for(*device, link).is_some()
-        };
-        if self.links.iter().any(is_wanted) && self.system.is_locked() {
-            log::info!("the microphone and the camera are off, as this computer is locked");
-            for link in self.links.values_mut() {
-                link.locked |= link.listens;
-                link.camera.lock();
-            }
+        let microphone = self.settings.microphone.as_ref();
+        let microphone = microphone.filter(|_| self.settings.shared && !self.microphone_locked);
+        let microphone = microphone.is_some_and(|device| {
+            let link = self.link_to(device);
+            link.is_none_or(|link| link.listens)
+        });
+        let camera = self.could_film();
+        if (microphone || camera) && self.system.is_locked() {
+            log::info!("the microphone and the camera stay off, as this computer is locked");
+            self.microphone_locked |= microphone;
+            self.cameras.locked |= camera;
             self.update();
         }
+    }
+
+    fn link_to(&self, device: &str) -> Option<&Link> {
+        self.links.get(&device.parse().ok()?)
+    }
+
+    /// whether something can change that nobody tells
+    fn has_to_look(&self) -> bool {
+        let is_offered = self.settings.shared && self.settings.microphone.is_some();
+        !self.links.is_empty() || is_offered || self.has_to_look_at_cameras()
     }
 
     fn update_microphones(&mut self) {
@@ -732,15 +762,18 @@ impl Engine {
             let Some(link) = self.links.get_mut(&device) else {
                 continue;
             };
-            link.tell(match (is_offered, link.locked) {
+            link.tell(match (is_offered, self.microphone_locked) {
                 (false, _) => PRIVATE,
                 (true, false) => OFFERED,
                 (true, true) => LOCKED,
             });
             link.tell(virtual_microphone);
-            link.tell(if is_used { LISTENS } else { IDLE });
+            // not before it is known: the other one takes it for a program that has ended
+            if link.offer.is_some() && (self.is_watched || !self.settings.shared) {
+                link.tell(if is_used { LISTENS } else { IDLE });
+            }
             link.microphone.wanted.store(is_used, Relaxed);
-            if is_offered && link.listens && !link.locked {
+            if is_offered && link.listens && !self.microphone_locked {
                 targets.push(link.connection.clone());
             }
         }
@@ -762,6 +795,7 @@ impl Engine {
             self.watching = None;
             // what programs do meanwhile is not known
             self.watched.used = false;
+            self.is_watched = false;
         } else if self.watching.is_none() {
             let events = self.events.clone();
             self.watching = Some(self.system.watch(Box::new(move |watched| {
@@ -856,8 +890,14 @@ async fn talk(
             Some(())
         };
         let told = async {
+            let mut count = 0_u32;
             while stream.read_exact(&mut byte).await.is_ok() {
                 events.send(Any::Link(Event::Told { id, byte: byte[0] }));
+                // far more than there is to say, so that nobody can keep this one busy
+                count = count.wrapping_add(1);
+                if count.is_multiple_of(TOLD.0) {
+                    sleep(TOLD.1).await;
+                }
             }
             Some(())
         };

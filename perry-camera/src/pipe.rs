@@ -14,7 +14,9 @@ use windows::Win32::{
     },
     System::{
         IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
-        Threading::{CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects},
+        Threading::{
+            CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+        },
     },
 };
 use windows_core::{Error, HSTRING, Owned, Result};
@@ -29,6 +31,8 @@ pub const PIPE: &str = r"\\.\pipe\perry-camera-test";
 const TRY: Duration = Duration::from_millis(500);
 /// after this long without a new picture, the last one is not shown any more
 const STALE: Duration = Duration::from_secs(2);
+/// How long to say what is wanted. Perry has room for it, so it takes no time.
+const SAY: Duration = Duration::from_millis(100);
 
 pub struct Event(Owned<HANDLE>);
 
@@ -135,6 +139,9 @@ struct Pipe {
     done: Event,
     /// used by the system while it reads, like `buffer`
     overlapped: Box<OVERLAPPED>,
+    /// The system does so now. Only then there is an end to wait for: what fails at once is never
+    /// said to be done.
+    under_way: bool,
     buffer: Vec<u8>,
     /// how much of it is there
     filled: usize,
@@ -163,6 +170,7 @@ impl Pipe {
             handle,
             done: Event::new(false)?,
             overlapped: Box::default(),
+            under_way: false,
             buffer: vec![0; HEADER_BYTES + size.nv12_bytes()],
             filled: 0,
             header: header(size),
@@ -178,9 +186,11 @@ impl Pipe {
                 Some(&mut *pipe.overlapped),
             )
         };
-        // The pipe has room for it, so this does not wait.
-        begun(written)?;
-        if pipe.ended()? != request.len() {
+        pipe.begun(written)?;
+        // Someone else may have the pipe, and never read. Whoever stops the stream waits for this.
+        // SAFETY: the handle is open
+        let done = unsafe { WaitForSingleObject(*pipe.done.0, SAY.as_millis() as u32) };
+        if done != WAIT_OBJECT_0 || pipe.ended()? != request.len() {
             return Err(Error::from(ERROR_BROKEN_PIPE));
         }
         pipe.read()?;
@@ -195,14 +205,28 @@ impl Pipe {
         let rest = self.buffer.get_mut(self.filled..).unwrap_or_default();
         // SAFETY: Both are used until the event is set, or `drop` has waited for the end. The
         // buffer is only replaced or resized in between.
-        begun(unsafe { ReadFile(*self.handle, Some(rest), None, Some(&mut *self.overlapped)) })
+        let read = unsafe { ReadFile(*self.handle, Some(rest), None, Some(&mut *self.overlapped)) };
+        self.begun(read)
+    }
+
+    /// It is done, or goes on, or could not begin.
+    fn begun(&mut self, result: Result<()>) -> Result<()> {
+        let result = match result {
+            Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => Ok(()),
+            result => result,
+        };
+        self.under_way = result.is_ok();
+        result
     }
 
     /// waits for what was begun
-    fn ended(&self) -> Result<usize> {
+    fn ended(&mut self) -> Result<usize> {
         let mut count = 0;
         // SAFETY: the handle is open, and it is the one of this operation
-        unsafe { GetOverlappedResult(*self.handle, &*self.overlapped, &mut count, true) }?;
+        let result =
+            unsafe { GetOverlappedResult(*self.handle, &*self.overlapped, &mut count, true) };
+        self.under_way = false;
+        result?;
         Ok(count as usize)
     }
 
@@ -226,16 +250,10 @@ impl Pipe {
 
 impl Drop for Pipe {
     fn drop(&mut self) {
-        // SAFETY: the handle is open. After the wait the system does not use the buffer.
-        let _ = unsafe { CancelIoEx(*self.handle, None) };
-        let _ = self.ended();
-    }
-}
-
-/// It is done, or goes on.
-fn begun(result: Result<()>) -> Result<()> {
-    match result {
-        Err(e) if e.code() == ERROR_IO_PENDING.to_hresult() => Ok(()),
-        result => result,
+        if self.under_way {
+            // SAFETY: the handle is open. After the wait the system does not use the buffer.
+            let _ = unsafe { CancelIoEx(*self.handle, None) };
+            let _ = self.ended();
+        }
     }
 }

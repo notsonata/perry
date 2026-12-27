@@ -2,7 +2,7 @@
 //! can read it but only administrators can change it, and registers the class.
 
 use std::{
-    ffi::{OsString, c_void},
+    ffi::{OsStr, OsString, c_void},
     fs, io,
     os::windows::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
@@ -40,7 +40,7 @@ pub fn install() -> Result<()> {
     if this != file {
         let new = folder.join("perry_camera.new");
         fs::copy(&this, &new)?;
-        put_away(&folder, &file)?;
+        remove(&file)?;
         fs::rename(&new, &file)?;
     }
     let key = key();
@@ -89,36 +89,36 @@ fn files(folder: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(paths.filter(is_ours).collect())
 }
 
-/// Delete it, at the next start of Windows if it is in use.
+/// Delete it. One that is in use can only be renamed, and is deleted at the next start of
+/// Windows. Never under its own name: by then a new one may be there.
 fn remove(file: &Path) -> Result<()> {
     match fs::remove_file(file) {
-        Err(e) if e.kind() != io::ErrorKind::NotFound => {
-            let path: Vec<u16> = file.as_os_str().encode_wide().chain([0]).collect();
-            // SAFETY: the path ends with a zero and outlives the call
-            unsafe {
-                MoveFileExW(
-                    PCWSTR(path.as_ptr()),
-                    PCWSTR::null(),
-                    MOVEFILE_DELAY_UNTIL_REBOOT,
-                )
-            }
-        }
-        _ => Ok(()),
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {}
+        _ => return Ok(()),
     }
-}
-
-/// Make room for a new one. A library that is in use cannot be deleted, but renamed.
-fn put_away(folder: &Path, file: &Path) -> Result<()> {
-    if fs::remove_file(file).is_ok() || !file.exists() {
-        return Ok(());
+    let is_old = |name: &OsStr| name.to_string_lossy().starts_with("old");
+    if file.extension().is_some_and(is_old) {
+        return remove_later(file);
     }
     for number in 0..100 {
-        let old = folder.join(format!("perry_camera-{VERSION}.old{number}"));
+        let old = file.with_extension(format!("old{number}"));
         if !old.exists() && fs::rename(file, &old).is_ok() {
-            return remove(&old);
+            return remove_later(&old);
         }
     }
     Err(Error::from(io::Error::from(io::ErrorKind::ResourceBusy)))
+}
+
+fn remove_later(file: &Path) -> Result<()> {
+    let path: Vec<u16> = file.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: the path ends with a zero and outlives the call
+    unsafe {
+        MoveFileExW(
+            PCWSTR(path.as_ptr()),
+            PCWSTR::null(),
+            MOVEFILE_DELAY_UNTIL_REBOOT,
+        )
+    }
 }
 
 fn set_text(key: &str, name: PCWSTR, text: &str) -> Result<()> {

@@ -116,6 +116,26 @@ fn create(name: &str, first: bool) -> io::Result<NamedPipeServer> {
     }
 }
 
+/// What was told last. When the pipe ends, nobody uses it any more.
+struct Last {
+    size: Option<Size>,
+    viewed: Viewed,
+}
+
+impl Last {
+    fn set(&mut self, size: Option<Size>) {
+        if std::mem::replace(&mut self.size, size) != size {
+            (self.viewed)(size);
+        }
+    }
+}
+
+impl Drop for Last {
+    fn drop(&mut self) {
+        self.set(None);
+    }
+}
+
 async fn serve(
     name: &'static str,
     mut pipe: NamedPipeServer,
@@ -125,7 +145,7 @@ async fn serve(
     let mut viewers = JoinSet::new();
     let (say, mut said) = unbounded_channel();
     let mut wanted = HashMap::new();
-    let mut last = None;
+    let mut last = Last { size: None, viewed };
     let mut stop: Option<Instant> = None;
     for id in 0_u64.. {
         // until the next one connects
@@ -146,15 +166,13 @@ async fn serve(
                     };
                     let most = wanted.values().copied().max_by_key(|size: &Size| size.height);
                     stop = most.is_none().then(|| Instant::now() + STAY);
-                    if most.is_some() && std::mem::replace(&mut last, most) != most {
-                        viewed(most);
+                    if most.is_some() {
+                        last.set(most);
                     }
                 }
                 () = sleep_until(stop.unwrap_or_else(Instant::now).into()), if stop.is_some() => {
                     stop = None;
-                    if last.take().is_some() {
-                        viewed(None);
-                    }
+                    last.set(None);
                 }
             }
         }
@@ -280,7 +298,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn others_get_nothing() {
         const NAME: &str = r"\\.\pipe\perry-test-others";
-        let (_server, viewed) = server(NAME);
+        let (server, viewed) = server(NAME);
         let mut client = ClientOptions::new().open(NAME).unwrap();
         client.write_all(&[7; REQUEST_BYTES]).await.unwrap();
         let ended = timeout(LONG, client.read(&mut [0])).await.unwrap();
@@ -294,7 +312,9 @@ mod tests {
         assert_eq!(viewed.recv_timeout(LONG), Ok(Some(Size::ALL[0])));
         clients.clear();
         assert_eq!(viewed.recv_timeout(LONG), Ok(None));
-        view(NAME, Size::ALL[0]).await;
+        let _client = view(NAME, Size::ALL[0]).await;
         assert_eq!(viewed.recv_timeout(LONG), Ok(Some(Size::ALL[0])));
+        drop(server);
+        assert_eq!(viewed.recv_timeout(LONG), Ok(None));
     }
 }

@@ -98,11 +98,23 @@ impl Drop for Running {
 impl Running {
     /// End it, and wait until it has, but not longer than `at_most`.
     pub fn end(self, at_most: Duration) {
-        let stop = self.0.clone();
-        drop(self);
-        if !stop.wait(at_most, |state| state.ended) {
+        if !self.stop().0.wait(at_most, |state| state.ended) {
             log::warn!("the sound does not end in time");
         }
+    }
+
+    /// End it, and be able to see whether it has.
+    pub fn stop(self) -> Ending {
+        Ending(self.0.clone())
+    }
+}
+
+/// of something that was running
+pub struct Ending(Arc<Stop>);
+
+impl Ending {
+    pub fn is_over(&self) -> bool {
+        self.0.wait(Duration::ZERO, |state| state.ended)
     }
 }
 

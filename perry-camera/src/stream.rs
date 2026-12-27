@@ -197,6 +197,8 @@ impl Stream {
         let size = Size::find((size >> 32) as u32, size as u32);
         let size = size.ok_or(Error::from(MF_E_INVALIDMEDIATYPE))?;
         let mut worker = self.worker.lock().unwrap_or_else(|e| e.into_inner());
+        // One of another start at the same time. It may be about to use what is locked next.
+        drop(worker.take());
         let mut state = self.shared.state();
         let State {
             events: Some(events),

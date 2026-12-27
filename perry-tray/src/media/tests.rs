@@ -5,7 +5,10 @@ use std::{
     f32::consts::PI,
     io,
     net::SocketAddr,
-    sync::{Arc, Mutex, atomic::AtomicBool, atomic::Ordering::Relaxed},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
+    },
     time::{Duration, Instant},
 };
 
@@ -53,6 +56,8 @@ struct Fake {
     spoken: Mutex<Vec<f32>>,
     locked: AtomicBool,
     asked: AtomicBool,
+    films_now: AtomicU32,
+    most_films: AtomicU32,
     /// the camera is on
     filming: AtomicBool,
     /// it is installed, there, and what a program wants of it
@@ -132,6 +137,8 @@ impl System for FakeSystem {
     fn film(&self, film: Arc<Film>, trouble: Trouble) -> Running {
         let fake = self.0.clone();
         run("filming", trouble, move |control| {
+            let now = fake.films_now.fetch_add(1, Relaxed) + 1;
+            fake.most_films.fetch_max(now, Relaxed);
             let _set = Set::new(&fake, |fake| &fake.filming);
             control.works();
             while !control.stopped_within(TEN) {
@@ -143,6 +150,9 @@ impl System for FakeSystem {
                     film.send(film.size(), encoded);
                 }
             }
+            // a camera takes a while to end
+            std::thread::sleep(TEN * 5);
+            fake.films_now.fetch_sub(1, Relaxed);
             Ok(())
         })
     }
@@ -854,6 +864,81 @@ async fn a_locked_computer_does_not_film_and_the_other_device_can_stop_it() {
         }
     };
     timeout(Duration::from_secs(5), told).await.expect("told");
+}
+
+/// The other device was gone while this one was locked, or since then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lock_is_remembered_when_the_connection_is_lost() {
+    let pause = || sleep(Duration::from_millis(700));
+    for lock_first in [true, false] {
+        let (mut pc, mac) = with_camera().await;
+        let sound = SoundSettings {
+            shared: true,
+            microphone: Some(pc.fingerprint.clone()),
+            ..Default::default()
+        };
+        mac.events.send(Event::App(ToMedia::Sound(sound)));
+        let shared = SoundSettings {
+            shared: true,
+            ..Default::default()
+        };
+        pc.events.send(Event::App(ToMedia::Sound(shared)));
+        let is_on = |which: fn(&Fake) -> &AtomicBool| mac.system.is(which);
+        pc.view(Some(Size::ALL[0]));
+        pc.system.0.program.store(true, Relaxed);
+        until("the camera is on", || is_on(|s| &s.filming)).await;
+        until("the microphone is on", || is_on(|s| &s.listening)).await;
+
+        let lock = |locked| mac.system.0.locked.store(locked, Relaxed);
+        if lock_first {
+            lock(true);
+            pause().await;
+        }
+        mac.allow(&[]);
+        until("off", || !is_on(|s| &s.filming)).await;
+        until("off", || !is_on(|s| &s.listening)).await;
+        pc.camera("gone", |link| link.is_none()).await;
+        if !lock_first {
+            lock(true);
+            pause().await;
+        }
+        lock(false);
+        mac.allow(&[&pc.fingerprint]);
+        pc.camera("locked", |link| {
+            link.is_some_and(|link| link.camera == Offer::Locked)
+        })
+        .await;
+        pause().await;
+        assert!(!is_on(|s| &s.filming), "not by itself");
+        assert!(!is_on(|s| &s.listening), "not by itself");
+
+        pc.view(None);
+        pc.system.0.program.store(false, Relaxed);
+        pc.camera("free", |link| link.unwrap().camera == Offer::Offered)
+            .await;
+        pc.link("free", |link| link.unwrap().microphone == Offer::Offered)
+            .await;
+        pc.view(Some(Size::ALL[0]));
+        pc.system.0.program.store(true, Relaxed);
+        until("the camera is on", || is_on(|s| &s.filming)).await;
+        until("the microphone is on", || is_on(|s| &s.listening)).await;
+    }
+}
+
+/// However often the other device changes its mind, one after the other is started.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn there_is_one_film_at_a_time() {
+    let (pc, mac) = with_camera().await;
+    let filming = || mac.system.is(|s| &s.filming);
+    for _ in 0..20 {
+        pc.view(Some(Size::ALL[0]));
+        sleep(Duration::from_millis(15)).await;
+        pc.view(None);
+        sleep(Duration::from_millis(15)).await;
+    }
+    pc.view(Some(Size::ALL[0]));
+    until("on in the end", filming).await;
+    assert_eq!(mac.system.0.most_films.load(Relaxed), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

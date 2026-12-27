@@ -17,7 +17,7 @@ use super::{Any, Engine, Event, Link, Part, RESTORE, trouble};
 use crate::media::{
     film::Film,
     pictures::{Route, Target},
-    system::{Running, Show},
+    system::{Ending, Running, Show},
 };
 
 /// the camera of the one who says it is not for the other one, is, or is off since a lock
@@ -47,15 +47,25 @@ const WAITING: usize = 8;
 pub struct Cameras {
     /// The device that may use the camera.
     pub offered_to: Option<String>,
+    /// This computer was locked since a program there used the camera. It stays off until none
+    /// does any more, also when the other device was gone meanwhile.
+    pub locked: bool,
     filming: Option<(Arc<Film>, Running)>,
+    /// The one before. It has to be over first, as nobody else limits how often it begins.
+    filmed: Option<Ending>,
     virtual_camera: VirtualCamera,
     screen: Option<Screen>,
+    /// like `filmed`
+    shown: Option<Ending>,
+    /// how many there were
+    screens: u64,
     /// what a program here wants of the virtual camera
     viewed: Option<Size>,
 }
 
 /// the virtual camera is there
 struct Screen {
+    number: u64,
     /// whose pictures it shows
     of: Fingerprint,
     target: Target,
@@ -71,8 +81,6 @@ pub struct Other {
     /// `None` until it has told
     offer: Option<Offer>,
     wants: Option<Size>,
-    /// This computer was locked since. The camera stays off until no program there wants it.
-    locked: bool,
     virtual_camera: VirtualCamera,
     /// where its pictures go
     pub route: Arc<Route>,
@@ -81,11 +89,6 @@ pub struct Other {
 }
 
 impl Other {
-    /// this computer is locked
-    pub fn lock(&mut self) {
-        self.locked |= self.wants.is_some();
-    }
-
     fn offers(&self) -> bool {
         !matches!(self.offer, None | Some(Offer::Private))
     }
@@ -96,7 +99,10 @@ impl Other {
             PRIVATE => self.offer = Some(Offer::Private),
             OFFERED => self.offer = Some(Offer::Offered),
             LOCKED => self.offer = Some(Offer::Locked),
-            IDLE => (self.wants, self.locked) = (None, false),
+            IDLE => {
+                self.wants = None;
+                return Some(Told::Unused);
+            }
             WHOLE => return Some(Told::NeedsWhole),
             UNWANTED => return Some(Told::Unwanted),
             _ => {
@@ -115,8 +121,15 @@ impl Other {
 
 pub enum Told {
     Changed,
+    /// no program there uses the camera
+    Unused,
     NeedsWhole,
     Unwanted,
+}
+
+/// once
+fn is_over(ending: &mut Option<Ending>) -> bool {
+    ending.take_if(|ending| ending.is_over()).is_some()
 }
 
 impl Engine {
@@ -127,9 +140,7 @@ impl Engine {
             if to.is_some() {
                 self.system.ask_to_film();
             }
-            self.links
-                .values_mut()
-                .for_each(|l| l.camera.locked = false);
+            self.cameras.locked = false;
         }
         self.cameras.offered_to = to;
         self.update();
@@ -145,6 +156,11 @@ impl Engine {
     pub(super) fn told_about_camera(&mut self, device: Fingerprint, told: Told) {
         match told {
             Told::Changed => {}
+            Told::Unused => {
+                if self.is_camera_offered(device) {
+                    self.cameras.locked = false;
+                }
+            }
             Told::NeedsWhole => {
                 let link = self.links.get(&device);
                 let filming = self.cameras.filming.as_ref();
@@ -166,9 +182,12 @@ impl Engine {
     }
 
     /// what a program here wants of the virtual camera
-    pub(super) fn viewed(&mut self, size: Option<Size>) {
-        self.cameras.viewed = size;
-        self.update();
+    pub(super) fn viewed(&mut self, screen: u64, size: Option<Size>) {
+        let now = self.cameras.screen.as_ref().map(|screen| screen.number);
+        if now == Some(screen) {
+            self.cameras.viewed = size;
+            self.update();
+        }
     }
 
     fn is_camera_offered(&self, device: Fingerprint) -> bool {
@@ -177,8 +196,19 @@ impl Engine {
 
     /// the size in which that device is to get the camera of this computer now
     pub(super) fn is_filmed_for(&self, device: Fingerprint, link: &Link) -> Option<Size> {
-        let may = self.is_camera_offered(device) && !link.camera.locked;
+        let may = self.is_camera_offered(device) && !self.cameras.locked;
         link.camera.wants.filter(|_| may)
+    }
+
+    /// Whether a lock has to be remembered. While the other device is gone, it is not known what
+    /// its programs do.
+    pub(super) fn could_film(&self) -> bool {
+        let device = self.cameras.offered_to.as_ref();
+        let device = device.filter(|_| !self.cameras.locked);
+        device.is_some_and(|device| {
+            let link = self.link_to(device);
+            link.is_none_or(|link| link.camera.wants.is_some())
+        })
     }
 
     /// The device whose camera the programs here get. There is one virtual camera, so it is only
@@ -191,14 +221,25 @@ impl Engine {
         now.filter(offers).or_else(first)
     }
 
-    pub(super) fn has_screen(&self) -> bool {
-        self.cameras.screen.is_some()
+    pub(super) fn has_to_look_at_cameras(&self) -> bool {
+        let Cameras {
+            offered_to,
+            screen,
+            shown,
+            filmed,
+            ..
+        } = &self.cameras;
+        offered_to.is_some() || screen.is_some() || shown.is_some() || filmed.is_some()
     }
 
-    /// whether the virtual camera was kept for long enough
-    pub(super) fn look_at_screen(&mut self) {
+    /// Whether the virtual camera was kept for long enough, and whether what had to end before
+    /// something else can begin is over.
+    pub(super) fn look_at_cameras(&mut self) {
         let until = self.cameras.screen.as_ref().and_then(|screen| screen.until);
-        if until.is_some_and(|until| until <= Instant::now()) {
+        let is_late = until.is_some_and(|until| until <= Instant::now());
+        let was_filmed = is_over(&mut self.cameras.filmed);
+        let was_shown = is_over(&mut self.cameras.shown);
+        if is_late || was_filmed || was_shown {
             self.update();
         }
     }
@@ -215,20 +256,24 @@ impl Engine {
         let viewed = self.cameras.viewed;
         let viewed = WANTED.iter().find(|(_, size)| Some(*size) == viewed);
         let viewed = viewed.map_or(IDLE, |(byte, _)| *byte);
-        let is_shown = self.has_screen();
+        let is_shown = self.cameras.screen.is_some();
+        let is_locked = self.cameras.locked;
         let offered_to = self.cameras.offered_to.clone();
         for (device, link) in &mut self.links {
             link.tell(match offered_to == Some(device.to_string()) {
                 false => PRIVATE,
-                true if link.camera.locked => LOCKED,
+                true if is_locked => LOCKED,
                 true => OFFERED,
             });
             link.tell(own);
-            link.tell(if is_shown && filmer == Some(*device) {
-                viewed
-            } else {
-                IDLE
-            });
+            // not before it is known: the other one takes it for a program that has ended
+            if link.camera.offer.is_some() {
+                link.tell(if is_shown && filmer == Some(*device) {
+                    viewed
+                } else {
+                    IDLE
+                });
+            }
         }
     }
 
@@ -254,7 +299,12 @@ impl Engine {
         let Some(link) = self.links.get(&filmer) else {
             return;
         };
+        if self.cameras.screen.is_none() && self.cameras.shown.is_some() {
+            // the one before still has to go
+            return;
+        }
         let route = link.camera.route.clone();
+        let number = self.cameras.screens;
         let events = self.events.clone();
         let screen = self.cameras.screen.get_or_insert_with(|| {
             log::info!("programs can choose the virtual camera");
@@ -268,10 +318,12 @@ impl Engine {
                 pictures: receiver,
                 broken: target.broken.clone(),
                 viewed: Arc::new(move |size| {
-                    events.send(Any::Link(Event::Viewed(size)));
+                    events.send(Any::Link(Event::Viewed(number, size)));
                 }),
             };
+            self.cameras.screens += 1;
             Screen {
+                number,
                 of: filmer,
                 target,
                 route: route.clone(),
@@ -295,15 +347,18 @@ impl Engine {
             Some((link.connection.clone(), link.camera.number.clone(), size))
         });
         let Some((connection, number, size)) = wanted else {
-            if self.cameras.filming.take().is_some() {
-                log::info!("the camera is off");
-            }
+            self.end_film();
             self.set_problem(Part::Camera, None);
             return;
         };
         match &self.cameras.filming {
             Some((film, _)) if film.connection() == connection.id() => film.set_size(size),
             _ => {
+                self.end_film();
+                if self.cameras.filmed.is_some() {
+                    // it goes on when that is over
+                    return;
+                }
                 log::info!("the camera is on, for another device");
                 let film = Arc::new(Film::new(connection, number, size));
                 let trouble = trouble(self.events.clone(), Part::Camera);
@@ -313,11 +368,18 @@ impl Engine {
         }
     }
 
+    fn end_film(&mut self) {
+        if let Some((_, running)) = self.cameras.filming.take() {
+            log::info!("the camera is off");
+            self.cameras.filmed = Some(running.stop());
+        }
+    }
+
     fn end_screen(&mut self) {
         if let Some(screen) = self.cameras.screen.take() {
             log::info!("the virtual camera is not there any more");
             screen.route.set(None);
-            drop(screen.running);
+            self.cameras.shown = Some(screen.running.stop());
             self.cameras.viewed = None;
             self.set_problem(Part::VirtualCamera, None);
         }

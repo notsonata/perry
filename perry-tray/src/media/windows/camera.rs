@@ -28,6 +28,9 @@ const LOOK: Duration = Duration::from_millis(100);
 /// without pictures for so long, the decoder is not kept
 const IDLE: Duration = Duration::from_secs(3);
 
+/// after so many pictures without one to show, something is wrong
+const MISSED: u32 = 10;
+
 type Create = unsafe extern "system" fn(
     MFVirtualCameraType,
     MFVirtualCameraLifetime,
@@ -105,27 +108,27 @@ pub fn show(show: &Show, runtime: &Handle, control: &Control) -> std::result::Re
 
 /// until it has to end
 fn pass_on(show: &Show, server: &Server, control: &Control) {
-    let mut decoder = None;
+    let mut decoding = Decoding::default();
     let mut count = Count::default();
     let mut last = Instant::now();
     while !control.stopped_within(Duration::ZERO) {
         match show.pictures.recv_timeout(LOOK) {
             Ok(picture) => {
                 last = Instant::now();
-                match decode(&mut decoder, &picture) {
+                match decoding.picture(&picture) {
                     Ok(Some(bytes)) => server.show(picture.size, bytes),
                     Ok(None) => {}
+                    // the pictures that follow cannot be shown either, until a whole one comes
                     Err(e) => {
-                        log::warn!("a picture of the camera cannot be shown: {e}");
-                        decoder = None;
+                        log::debug!("a picture of the camera cannot be shown: {e}");
                         show.broken.store(true, Relaxed);
                     }
                 }
                 count.add(last.elapsed());
             }
             Err(RecvTimeoutError::Timeout) => {
-                if decoder.is_some() && last.elapsed() > IDLE {
-                    decoder = None;
+                if decoding.decoder.is_some() && last.elapsed() > IDLE {
+                    decoding = Decoding::default();
                     std::mem::take(&mut count).log();
                 }
             }
@@ -135,15 +138,42 @@ fn pass_on(show: &Show, server: &Server, control: &Control) {
     count.log();
 }
 
-/// what the virtual camera is to be given
-fn decode(decoder: &mut Option<Decoder>, picture: &Picture) -> Result<Option<Vec<u8>>> {
-    let decoder = match decoder {
-        Some(decoder) if decoder.size() == picture.size => decoder,
-        _ => decoder.insert(Decoder::new(picture.size)?),
-    };
-    let mut bytes = Server::header(picture.size);
-    let is_there = decoder.decode(&picture.encoded, &mut bytes)?;
-    Ok(is_there.then_some(bytes))
+#[derive(Default)]
+struct Decoding {
+    decoder: Option<Decoder>,
+    /// how many pictures in a row went in without one coming out
+    missed: u32,
+}
+
+impl Decoding {
+    /// What the virtual camera is to be given. After an error only a whole picture helps.
+    fn picture(&mut self, picture: &Picture) -> std::result::Result<Option<Vec<u8>>, String> {
+        let shown = self.decode(picture);
+        if shown.is_err() {
+            *self = Self::default();
+        }
+        shown
+    }
+
+    fn decode(&mut self, picture: &Picture) -> std::result::Result<Option<Vec<u8>>, String> {
+        let decoder = match &mut self.decoder {
+            Some(decoder) if decoder.size() == picture.size => decoder,
+            // It would wait for a whole one without saying so.
+            _ if !picture.encoded.whole => return Err("those before are not known".to_owned()),
+            decoder => decoder.insert(Decoder::new(picture.size).map_err(|e| e.to_string())?),
+        };
+        let mut bytes = Server::header(picture.size);
+        let is_there = decoder.decode(&picture.encoded, &mut bytes);
+        if is_there.map_err(|e| e.to_string())? {
+            self.missed = 0;
+            return Ok(Some(bytes));
+        }
+        self.missed += 1;
+        match self.missed {
+            ..MISSED => Ok(None),
+            _ => Err("nothing comes out of the decoder".to_owned()),
+        }
+    }
 }
 
 /// for the log
@@ -180,7 +210,35 @@ mod tests {
     use camera_stream::{RATE, Size};
 
     use super::*;
-    use crate::media::{system::run, windows::decoder::tests::pictures};
+    use crate::media::{
+        system::run,
+        windows::decoder::tests::{is_picture, pictures},
+    };
+
+    #[test]
+    fn a_new_decoder_begins_with_a_whole_picture() {
+        let _com = Com::start().unwrap();
+        let _started = foundation::Started::new().unwrap();
+        let mut decoding = Decoding::default();
+        let films = Size::ALL.map(pictures);
+        for (size, film) in Size::ALL.into_iter().zip(&films) {
+            assert!(film[0].encoded.whole && !film[1].encoded.whole);
+            // also after one of the other size
+            decoding.picture(&film[1]).unwrap_err();
+            decoding.picture(&film[2]).unwrap_err();
+            for (number, picture) in film.iter().take(3).enumerate() {
+                let shown = decoding.picture(picture).unwrap().unwrap();
+                let header = Server::header(size);
+                assert!(shown.starts_with(&header));
+                assert!(is_picture(&shown[header.len()..], size, number));
+            }
+        }
+        // nothing is in there
+        let mut nothing = films[1][3].clone();
+        nothing.encoded.bytes = vec![0, 0, 0, 1, 9, 16];
+        let ends = (0..MISSED).any(|_| decoding.picture(&nothing).is_err());
+        assert!(ends && decoding.decoder.is_none());
+    }
 
     /// Not a test: shows a film for 45 seconds, for `scripts/windows/check-camera.mjs`. It needs
     /// the installed virtual camera, and no Perry that uses it.

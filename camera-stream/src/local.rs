@@ -19,7 +19,7 @@ pub const PIPE: &str = r"\\.\pipe\perry-camera";
 pub const CLASS: u128 = 0x01e10d67_13d3_4709_9209_8f19d148efab;
 /// Of the virtual camera, which is installed separately, and of what is said here. Has to be
 /// raised with every change of the crate `perry-camera`.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 const ASK: u32 = u32::from_le_bytes(*b"PCa?");
 const PICTURE: u32 = u32::from_le_bytes(*b"PCa!");
@@ -72,7 +72,7 @@ mod tests {
         let size = Size::ALL[0];
         let bytes = request(size);
         assert_eq!(&bytes[..4], b"PCa?");
-        assert_eq!(bytes[4..], [1, 0, 0, 0, 0, 5, 0, 0, 0xD0, 2, 0, 0]);
+        assert_eq!(bytes[4..], [2, 0, 0, 0, 0, 5, 0, 0, 0xD0, 2, 0, 0]);
         assert_eq!(parse_request(&bytes), Some(size));
         assert_eq!(&header(size)[..4], b"PCa!");
         assert_eq!(header(size)[4..], bytes[8..]);
