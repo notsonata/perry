@@ -59,10 +59,10 @@ impl Source {
         // SAFETY: as above
         let (events, description) = unsafe {
             let described = [Some(stream.description().clone())];
-            (
-                MFCreateEventQueue()?,
-                MFCreatePresentationDescriptor(Some(&described))?,
-            )
+            let description = MFCreatePresentationDescriptor(Some(&described))?;
+            // it is not by itself, and then programs that do not ask get no picture
+            description.SelectStream(0)?;
+            (MFCreateEventQueue()?, description)
         };
         let source: IMFMediaSource2 = Self {
             attributes,
@@ -180,7 +180,6 @@ impl IMFMediaSource_Impl for Source_Impl {
             let stream: IUnknown = alive.stream.to_interface();
             // SAFETY: plain calls
             unsafe {
-                alive.description.SelectStream(0)?;
                 let (event, status) = (event.0 as u32, HRESULT(0));
                 (alive.events).QueueEventParamUnk(event, &GUID::zeroed(), status, &stream)
             }
