@@ -2,18 +2,23 @@
 
 use std::{
     ffi::c_void,
-    ptr::{NonNull, null},
+    ptr::{NonNull, null, null_mut},
     slice,
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    },
     thread::{self, Thread},
     time::Duration,
 };
 
 use objc2_core_audio::{
     AudioDeviceCreateIOProcID, AudioDeviceDestroyIOProcID, AudioDeviceIOProcID, AudioDeviceStart,
-    AudioDeviceStop, AudioObjectGetPropertyData, AudioObjectGetPropertyDataSize, AudioObjectID,
-    AudioObjectPropertyAddress, AudioObjectPropertyScope, AudioObjectPropertySelector,
-    AudioObjectSetPropertyData, kAudioObjectPropertyElementMain, kAudioObjectPropertyScopeGlobal,
-    kAudioObjectSystemObject,
+    AudioDeviceStop, AudioObjectAddPropertyListener, AudioObjectGetPropertyData,
+    AudioObjectGetPropertyDataSize, AudioObjectID, AudioObjectPropertyAddress,
+    AudioObjectPropertyScope, AudioObjectPropertySelector, AudioObjectRemovePropertyListener,
+    AudioObjectSetPropertyData, kAudioHardwarePropertyServiceRestarted,
+    kAudioObjectPropertyElementMain, kAudioObjectPropertyScopeGlobal, kAudioObjectSystemObject,
 };
 use objc2_core_audio_types::{AudioBufferList, AudioTimeStamp};
 use rtrb::{Consumer, Producer, RingBuffer};
@@ -196,6 +201,42 @@ fn address(selector: AudioObjectPropertySelector) -> AudioObjectPropertyAddress 
         mScope: kAudioObjectPropertyScopeGlobal,
         mElement: kAudioObjectPropertyElementMain,
     }
+}
+
+/// How often the sound system of the Mac was started anew since the first call, as it is when a
+/// virtual microphone is installed. All that plays or records then has to be made again. Call it
+/// before that is made, and now and then afterwards.
+pub fn restarts() -> usize {
+    static RESTARTS: AtomicUsize = AtomicUsize::new(0);
+    static ASKED_AFTER: Mutex<Option<usize>> = Mutex::new(None);
+
+    unsafe extern "C-unwind" fn restarted(
+        _: AudioObjectID,
+        _: u32,
+        _: NonNull<AudioObjectPropertyAddress>,
+        _: *mut c_void,
+    ) -> i32 {
+        RESTARTS.fetch_add(1, Relaxed);
+        0
+    }
+
+    let restarts = RESTARTS.load(Relaxed);
+    let mut asked_after = ASKED_AFTER.lock().unwrap_or_else(PoisonError::into_inner);
+    if *asked_after != Some(restarts) {
+        let of = address(kAudioHardwarePropertyServiceRestarted);
+        let of = NonNull::from(&of);
+        // SAFETY: the address is there for the calls, and the function always
+        let status = unsafe {
+            // a restart takes away that somebody listens; if it did not, there is only one anyway
+            AudioObjectRemovePropertyListener(SYSTEM, of, Some(restarted), null_mut());
+            AudioObjectAddPropertyListener(SYSTEM, of, Some(restarted), null_mut())
+        };
+        match status {
+            0 => *asked_after = Some(restarts),
+            status => log::warn!("cannot ask for restarts of the sound system: error {status}"),
+        }
+    }
+    restarts
 }
 
 /// `T` has to be the type of the property.

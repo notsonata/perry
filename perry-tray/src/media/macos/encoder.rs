@@ -44,7 +44,7 @@ pub struct Encoder {
     done: Done,
 }
 
-fn check(what: &str, status: i32) -> Result<(), String> {
+pub(super) fn check(what: &str, status: i32) -> Result<(), String> {
     match status {
         0 => Ok(()),
         status => Err(format!("{what} ({status})")),
@@ -52,15 +52,21 @@ fn check(what: &str, status: i32) -> Result<(), String> {
 }
 
 fn dictionary(key: &CFString, value: &CFType) -> Option<CFRetained<CFDictionary>> {
-    let mut keys = [std::ptr::from_ref(key).cast()];
-    let mut values = [std::ptr::from_ref(value).cast()];
-    // SAFETY: it retains both, which are objects
+    dictionary_of([(key, value)])
+}
+
+pub(super) fn dictionary_of<const N: usize>(
+    pairs: [(&CFString, &CFType); N],
+) -> Option<CFRetained<CFDictionary>> {
+    let mut keys = pairs.map(|(key, _)| std::ptr::from_ref(key).cast());
+    let mut values = pairs.map(|(_, value)| std::ptr::from_ref(value).cast());
+    // SAFETY: it retains all of them, which are objects, and there are `N` of each
     unsafe {
         CFDictionary::new(
             None,
             keys.as_mut_ptr(),
             values.as_mut_ptr(),
-            1,
+            N as isize,
             &kCFTypeDictionaryKeyCallBacks,
             &kCFTypeDictionaryValueCallBacks,
         )

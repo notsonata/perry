@@ -15,6 +15,7 @@ members = [
     "peer-link",
     "perry-camera",
     "perry-input-helper",
+    "perry-microphone",
     "perry-tray",
     "sound-stream",
     "xtask",

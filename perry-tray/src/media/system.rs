@@ -36,7 +36,6 @@ pub type Watch = Box<dyn Fn(Watched) + Send>;
 pub type WatchCameras = Box<dyn Fn(CamerasHere) + Send>;
 
 /// for the virtual camera
-#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub struct Show {
     /// in the right order
     pub pictures: Receiver<Picture>,

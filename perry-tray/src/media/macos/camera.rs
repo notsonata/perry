@@ -28,9 +28,9 @@ use objc2_core_video::{
 };
 use objc2_foundation::{NSDictionary, NSNumber, NSObject, NSObjectProtocol, NSString};
 
-use perry_tray::control::{CamerasHere, VirtualCamera};
+use perry_tray::control::CamerasHere;
 
-use super::{encoder::Encoder, permission};
+use super::{encoder::Encoder, obs, permission};
 use crate::media::{
     film::{Audience, Encoders},
     system::{Control, WatchCameras},
@@ -45,25 +45,71 @@ const LOOK_AT_CAMERAS: Duration = Duration::from_secs(2);
 /// how long the camera may take to give a picture
 const PATIENCE: Duration = Duration::from_secs(10);
 
-/// The one that is chosen for all programs.
-fn camera() -> Result<Retained<AVCaptureDevice>, String> {
-    // SAFETY: plain calls
-    let chosen = unsafe {
-        AVCaptureDevice::systemPreferredCamera().or_else(|| {
-            AVMediaTypeVideo.and_then(|kind| AVCaptureDevice::defaultDeviceWithMediaType(kind))
-        })
-    };
-    chosen.ok_or_else(|| "this Mac has none".to_owned())
+/// what is known of a camera without turning it on
+#[derive(Debug, PartialEq)]
+struct Kind {
+    id: String,
+    /// how it is connected, as a code of four letters
+    transport: [u8; 4],
 }
 
-/// Tell whether there is one.
+impl Kind {
+    fn of(device: &AVCaptureDevice) -> Self {
+        // SAFETY: plain calls
+        unsafe {
+            Self {
+                id: device.uniqueID().to_string(),
+                transport: device.transportType().to_be_bytes(),
+            }
+        }
+    }
+
+    /// Those of programs either say that they are virtual, or do not say how they are connected.
+    /// Sharing one could film in a loop: what another device films, or this one's own picture.
+    fn is_real(&self) -> bool {
+        !matches!(&self.transport, b"virt" | [0, 0, 0, 0]) && !obs::is_its_camera(&self.id)
+    }
+}
+
+/// the first one that is no virtual camera
+fn first_real<T>(mut cameras: impl Iterator<Item = T>, kind: impl Fn(&T) -> Kind) -> Option<T> {
+    cameras.find(|camera| kind(camera).is_real())
+}
+
+/// The one that is chosen for all programs, or another one if that is a virtual one.
+fn camera() -> Result<Retained<AVCaptureDevice>, String> {
+    // SAFETY: plain calls
+    let preferred = unsafe { AVCaptureDevice::systemPreferredCamera() }.into_iter();
+    let others = [default, any].into_iter().flat_map(|find| find());
+    first_real(preferred.chain(others), |camera| Kind::of(camera))
+        .ok_or_else(|| "this Mac has none".to_owned())
+}
+
+fn default() -> Vec<Retained<AVCaptureDevice>> {
+    // SAFETY: plain calls
+    let found = unsafe {
+        AVMediaTypeVideo.and_then(|kind| AVCaptureDevice::defaultDeviceWithMediaType(kind))
+    };
+    found.into_iter().collect()
+}
+
+/// The replacement has to be told every kind of camera there is, so that it misses new ones.
+#[allow(deprecated)]
+fn any() -> Vec<Retained<AVCaptureDevice>> {
+    // SAFETY: plain calls
+    let all = unsafe { AVMediaTypeVideo.map(|kind| AVCaptureDevice::devicesWithMediaType(kind)) };
+    all.map(|all| all.to_vec()).unwrap_or_default()
+}
+
+/// Tell whether there is one, and what programs here can choose.
 pub fn watch(report: &WatchCameras, control: &Control) {
     let mut last = None;
+    let mut obs = obs::Looking::default();
     loop {
-        let here = CamerasHere {
-            is_there: autoreleasepool(|_| camera().is_ok()),
-            virtual_camera: VirtualCamera::Unavailable,
-        };
+        let here = autoreleasepool(|_| CamerasHere {
+            is_there: camera().is_ok(),
+            virtual_camera: obs.look(),
+        });
         if last.replace(here) != Some(here) {
             report(here);
         }
@@ -298,5 +344,30 @@ mod tests {
             Err(e) => println!("{e}"),
         }
         assert_eq!(settings().len(), 1);
+    }
+
+    #[test]
+    fn a_virtual_camera_is_never_shared() {
+        let kind = |id: &str, transport: &[u8; 4]| Kind {
+            id: id.to_owned(),
+            transport: *transport,
+        };
+        let chosen = |cameras: &[Kind]| {
+            first_real(cameras.iter(), |camera| kind(&camera.id, &camera.transport))
+                .map(|camera| camera.id.clone())
+        };
+        let obs = kind("7626645E-4425-469E-9D8B-97E0FA59AC75", b"virt");
+        let obs_as_usb = kind("7626645e-4425-469e-9d8b-97e0fa59ac75", b"usb ");
+        let other = kind("another program", b"virt");
+        let silent = kind("it does not say", &[0; 4]);
+        let built_in = kind("built in", b"bltn");
+        let usb = kind("usb", b"usb ");
+        let phone = kind("phone", b"ccwi");
+        assert_eq!(chosen(&[]), None);
+        assert_eq!(chosen(&[obs, obs_as_usb, other, silent]), None);
+        let other = kind("another program", b"virt");
+        // the preferred one comes first
+        assert_eq!(chosen(&[other, usb, built_in]).as_deref(), Some("usb"));
+        assert_eq!(chosen(&[phone]).as_deref(), Some("phone"));
     }
 }

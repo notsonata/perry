@@ -3,3 +3,4 @@
 pub mod privacy;
 pub mod process;
 pub mod relaunch;
+pub mod virtual_microphone;

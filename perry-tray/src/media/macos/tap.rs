@@ -33,7 +33,7 @@ use objc2_foundation::{NSArray, NSNumber, NSString, NSUUID};
 
 use super::{
     check,
-    device::{BUFFER, Input, LOOK, SYSTEM, get, get_for, set},
+    device::{BUFFER, Input, LOOK, SYSTEM, get, get_for, restarts, set},
     permission,
 };
 use crate::media::system::{Control, Heard};
@@ -45,6 +45,7 @@ const LOOK_AT_OUTPUT: Duration = Duration::from_millis(500);
 pub fn record(heard: &mut Heard, quiet: &AtomicBool, control: &Control) -> Result<(), String> {
     permission::SOUND.check()?;
     loop {
+        let started_after = restarts();
         let output = Output::now()?;
         let is_quiet = quiet.load(Relaxed);
         let mut recording = Recording::start(is_quiet)?;
@@ -61,8 +62,8 @@ pub fn record(heard: &mut Heard, quiet: &AtomicBool, control: &Control) -> Resul
             }
             if Instant::now() > look {
                 look = Instant::now() + LOOK_AT_OUTPUT;
-                if Output::now()? != output {
-                    log::info!("the sound of this computer has another output");
+                if Output::now()? != output || restarts() != started_after {
+                    log::info!("the sound of this computer has another output, or was restarted");
                     break;
                 }
             }

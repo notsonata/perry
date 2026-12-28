@@ -294,28 +294,32 @@ pub fn open_clipboard_settings() {
 
 /// whether Perry's own virtual microphone is installed
 pub fn virtual_microphone() -> Driver {
+    #[cfg(target_os = "macos")]
+    return crate::macos::virtual_microphone::state();
+    #[cfg(not(target_os = "macos"))]
     Driver::Unavailable
 }
 
 /// Install or remove it. Blocks until it is done.
 pub fn change_virtual_microphone(install: bool) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    return crate::macos::virtual_microphone::change(install);
+    #[cfg(not(target_os = "macos"))]
     Err(format!("there is none here ({install})"))
 }
 
 /// whether programs here can choose the virtual camera
 pub fn virtual_camera() -> VirtualCamera {
-    #[cfg(windows)]
-    return crate::media::virtual_camera();
-    #[cfg(not(windows))]
-    VirtualCamera::Unavailable
+    crate::media::virtual_camera()
 }
 
-/// Install or remove it. Blocks until it is done.
+/// Install or remove it. Blocks until it is done, or on a Mac until the page is open where the
+/// user can do it.
 pub fn change_virtual_camera(install: bool) -> Result<(), String> {
     #[cfg(windows)]
     return crate::windows::virtual_camera::change(install);
-    #[cfg(not(windows))]
-    Err(format!("there is none here ({install})"))
+    #[cfg(target_os = "macos")]
+    crate::media::change_virtual_camera(install)
 }
 
 /// schedule a new instance for when this one has quit; macOS only

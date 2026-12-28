@@ -13,12 +13,15 @@
 # perry starts as `lan-mouse daemon`. Both are signed with the local
 # "Perry Local Code Signing" identity made by create-signing-identity.sh, so
 # the designated requirement (and with it the macOS privacy grants) stays the
-# same across rebuilds. Contents/Resources/AppIcon.icns is made from
+# same across rebuilds. Contents/Resources holds "Perry Microphone.driver", the
+# virtual microphone (crate perry-microphone), signed the same way; the app
+# installs it when the user asks for it. Contents/Resources/AppIcon.icns is made from
 # design/icons/platypus-menubar-2/app-icon-1024.png with sips and iconutil.
 set -euo pipefail
 
 BUNDLE_ID="io.github.notsonata.perry"
 DAEMON_ID="$BUNDLE_ID.daemon"
+MICROPHONE_ID="$BUNDLE_ID.microphone"
 
 usage() {
     sed -n '2,/^# The bundle/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'
@@ -449,12 +452,19 @@ fi
 
 cd "$repo_root"
 
-version="$(cargo pkgid -p perry-tray)"
-version="${version##*[#@]}"
-if ! [[ "$version" =~ ^[0-9]+(\.[0-9]+)*([-+].*)?$ ]]; then
-    echo "error: could not read perry-tray's version (got '$version')" >&2
-    exit 1
-fi
+# version_of CRATE: print its version from Cargo.toml.
+version_of() {
+    local version
+    version="$(cargo pkgid -p "$1")"
+    version="${version##*[#@]}"
+    if ! [[ "$version" =~ ^[0-9]+(\.[0-9]+)*([-+].*)?$ ]]; then
+        echo "error: could not read $1's version (got '$version')" >&2
+        return 1
+    fi
+    printf '%s\n' "$version"
+}
+version="$(version_of perry-tray)"
+microphone_version="$(version_of perry-microphone)"
 
 target_dir="$(cargo metadata --format-version 1 --no-deps \
     | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')"
@@ -471,6 +481,8 @@ echo "==> cargo build --release --no-default-features  (lan-mouse)"
 cargo build --release --no-default-features
 echo "==> cargo build --release -p perry-tray"
 cargo build --release -p perry-tray
+echo "==> cargo build --release -p perry-microphone"
+cargo build --release -p perry-microphone
 
 # Assemble and check in a fresh directory; only a finished bundle replaces
 # $output_app.
@@ -483,6 +495,17 @@ cp "$target_dir/release/lan-mouse" "$app/Contents/MacOS/lan-mouse"
 sed "s/@VERSION@/$version/g" "$script_dir/Info.plist.in" >"$app/Contents/Info.plist"
 printf 'APPL????' >"$app/Contents/PkgInfo"
 plutil -lint "$app/Contents/Info.plist" >/dev/null
+
+# The app compares the version in the Info.plist of the microphone with that of
+# the installed one: raise it in perry-microphone/Cargo.toml with every change.
+microphone="$app/Contents/Resources/Perry Microphone.driver"
+mkdir -p "$microphone/Contents/MacOS"
+cp "$target_dir/release/libperry_microphone.dylib" "$microphone/Contents/MacOS/PerryMicrophone"
+# cargo leaves the path of this computer in it
+install_name_tool -id PerryMicrophone "$microphone/Contents/MacOS/PerryMicrophone"
+sed "s/@VERSION@/$microphone_version/g" "$repo_root/perry-microphone/Info.plist.in" \
+    >"$microphone/Contents/Info.plist"
+plutil -lint "$microphone/Contents/Info.plist" >/dev/null
 
 # Make the app icon of the bundle, AppIcon.icns, from a 1024 px square PNG using
 # only the tools macOS has: the sizes of an .iconset are scaled with sips and
@@ -525,7 +548,8 @@ echo "==> app icon"
 make_icns "$repo_root/design/icons/platypus-menubar-2/app-icon-1024.png" \
     "$app/Contents/Resources/AppIcon.icns"
 
-# Inner code first, then the bundle (which seals Contents/MacOS/lan-mouse).
+# Inner code first, then the bundle (which seals Contents/MacOS/lan-mouse and
+# the microphone).
 # No secure timestamp: a self-signed certificate cannot use Apple's service.
 sign() {
     if [ "$adhoc" = 1 ]; then
@@ -536,12 +560,15 @@ sign() {
 }
 echo "==> signing"
 sign --identifier "$DAEMON_ID" "$app/Contents/MacOS/lan-mouse"
+sign "$microphone"
 sign "$app"
 
 codesign --verify --deep --strict --verbose=2 "$app"
+codesign --verify --strict --verbose=2 "$microphone" # --deep skips resources
 echo "==> designated requirement"
 check_requirement "$app" "$BUNDLE_ID"
 check_requirement "$app/Contents/MacOS/lan-mouse" "$DAEMON_ID"
+check_requirement "$microphone" "$MICROPHONE_ID"
 
 rm -rf "$output_app"
 mv "$app" "$output_app"

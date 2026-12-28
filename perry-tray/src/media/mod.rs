@@ -36,6 +36,10 @@ use self::macos::Mac as ThisSystem;
 #[cfg(windows)]
 use self::windows::Windows as ThisSystem;
 
+#[cfg(target_os = "macos")]
+pub use self::macos::obs::{change as change_virtual_camera, virtual_camera};
+#[cfg(target_os = "macos")]
+pub use self::macos::{choose_again, chosen, version_that_runs};
 #[cfg(windows)]
 pub use self::windows::virtual_camera;
 use crate::{

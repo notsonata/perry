@@ -1,10 +1,15 @@
 //! Core Audio, and the camera.
 
 mod camera;
+mod cmio;
+mod decoder;
 mod device;
 mod encoder;
+mod fit;
 mod microphone;
+pub mod obs;
 mod permission;
+mod screen;
 mod tap;
 
 use std::{
@@ -38,6 +43,11 @@ use super::{
     system::{Fill, Heard, Running, Show, System, Trouble, Watch, WatchCameras, run},
 };
 
+pub use self::microphone::{choose_again, chosen, version_that_runs};
+
+/// how often to look whether the output is still right
+const LOOK_AT_OUTPUT: Duration = Duration::from_secs(1);
+
 pub struct Mac;
 
 impl System for Mac {
@@ -52,12 +62,18 @@ impl System for Mac {
     /// Follows the default device, also when it changes.
     fn play(&self, mut fill: Fill, trouble: Trouble) -> Running {
         run("playing sound", trouble, move |control| {
-            // dropped before `fill` can be used again
-            let _output = Output::start(&mut fill, None)?;
-            let _playing = Playing::new();
-            control.works();
-            while !control.stopped_within(Duration::from_secs(3600)) {}
-            Ok(())
+            loop {
+                let started_after = device::restarts();
+                // dropped before `fill` can be used again
+                let _output = Output::start(&mut fill, None)?;
+                let _playing = Playing::new();
+                control.works();
+                while device::restarts() == started_after {
+                    if control.stopped_within(LOOK_AT_OUTPUT) {
+                        return Ok(());
+                    }
+                }
+            }
         })
     }
 
@@ -82,13 +98,14 @@ impl System for Mac {
     fn speak(&self, mut fill: Fill, trouble: Trouble) -> Running {
         run("passing on a microphone", trouble, move |control| {
             loop {
-                let device = microphone::free_blackhole()?;
+                let started_after = device::restarts();
+                let device = microphone::played_into()?;
                 let _output = Output::start(&mut fill, Some(device))?;
                 let _playing = Playing::new();
                 control.works();
-                // it may become the output of the Mac
-                while microphone::free_blackhole()? == device {
-                    if control.stopped_within(Duration::from_secs(1)) {
+                // there may be another one, or it may become the output of the Mac
+                while microphone::played_into()? == device && device::restarts() == started_after {
+                    if control.stopped_within(LOOK_AT_OUTPUT) {
                         return Ok(());
                     }
                 }
@@ -126,9 +143,9 @@ impl System for Mac {
         })
     }
 
-    fn show(&self, _: Show, trouble: Trouble) -> Running {
-        run("the virtual camera", trouble, |_| {
-            Err("there is none for the Mac yet".to_owned())
+    fn show(&self, show: Show, trouble: Trouble) -> Running {
+        run("the virtual camera", trouble, move |control| {
+            screen::show(&show, control)
         })
     }
 }
