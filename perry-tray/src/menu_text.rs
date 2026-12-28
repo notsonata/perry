@@ -75,6 +75,30 @@ pub fn shift(open: Duration, width: f32) -> f32 {
     ((time - REST) * SPEED).clamp(0., round)
 }
 
+/// The part of a line that is seen, in whole characters: for where nothing
+/// smaller can be moved.
+pub fn visible(line: &str, shift: f32, measure: &dyn Fn(&str) -> f32) -> String {
+    let mut gap = " ".to_owned();
+    // not for ever, if measuring fails
+    while measure(&gap) < GAP && gap.len() < 100 {
+        gap.push(' ');
+    }
+    let round = format!("{line}{gap}");
+    // at its end, it begins again
+    let starts = round.char_indices().map(|(i, _)| i).chain([round.len()]);
+    let start = starts
+        .take_while(|i| measure(&round[..*i]) <= shift)
+        .last()
+        .unwrap_or(0);
+    let from_there = format!("{}{line}", &round[start..]);
+    let ends = from_there.char_indices().map(|(i, c)| i + c.len_utf8());
+    let end = ends
+        .take_while(|i| measure(&from_there[..*i]) <= WIDTH)
+        .last()
+        .unwrap_or(0);
+    from_there[..end].to_owned()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,5 +190,18 @@ mod tests {
         assert!((at(11.4) - 297.).abs() < 0.1);
         assert_eq!(at(11.6), 0.);
         assert!((at(14.) - 30.).abs() < 0.1);
+    }
+
+    #[test]
+    fn a_long_text_moves_by_whole_characters() {
+        let measure = |text: &str| text.chars().count() as f32 * 10.;
+        let line = "an-extraordinarily-long-name";
+        let at = |shift| visible(line, shift, &measure);
+        assert_eq!(at(0.), "an-extraordinarily-");
+        assert_eq!(at(9.), "an-extraordinarily-");
+        assert_eq!(at(31.), "extraordinarily-lon");
+        // four spaces before it begins again
+        assert_eq!(at(240.), "name    an-extraord");
+        assert_eq!(at(320.), at(0.));
     }
 }

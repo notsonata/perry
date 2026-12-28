@@ -2,7 +2,7 @@ use std::{collections::HashMap, mem::size_of, ptr::null_mut};
 
 use perry_tray::{
     menu::Symbol,
-    menu_text::{GAP, Text, WIDTH},
+    menu_text::{Text, visible},
 };
 use tray_icon::menu::{ContextMenu, Menu};
 use windows::Win32::{
@@ -114,27 +114,6 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
 
-/// The part of a line that is seen, in whole characters.
-fn visible(line: &str, shift: f32, measure: &dyn Fn(&str) -> f32) -> String {
-    let mut gap = " ".to_owned();
-    while measure(&gap) < GAP {
-        gap.push(' ');
-    }
-    let round = format!("{line}{gap}");
-    let starts = round.char_indices().map(|(i, _)| i);
-    let start = starts
-        .take_while(|i| measure(&round[..*i]) <= shift)
-        .last()
-        .unwrap_or(0);
-    let from_there = format!("{}{line}", &round[start..]);
-    let ends = from_there.char_indices().map(|(i, c)| i + c.len_utf8());
-    let end = ends
-        .take_while(|i| measure(&from_there[..*i]) <= WIDTH)
-        .last()
-        .unwrap_or(0);
-    from_there[..end].to_owned()
-}
-
 fn scaled(points: f32) -> f32 {
     // SAFETY: always possible
     points * unsafe { GetDpiForSystem() } as f32 / 96.
@@ -191,6 +170,8 @@ pub fn measure() -> Box<dyn Fn(&str) -> f32> {
     let canvas = Canvas::new(menu_font());
     let point = scaled(1.);
     Box::new(move |text| {
+        // all of it, or only the handle in it would be kept
+        let canvas = &canvas;
         let text: Vec<u16> = text.encode_utf16().collect();
         let mut size = SIZE::default();
         // SAFETY: valid for the length of the text
@@ -395,20 +376,14 @@ fn coloured(alpha: u32, Colour(colour): Colour) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::time::Duration;
 
-    #[test]
-    fn a_long_text_moves_by_whole_characters() {
-        let measure = |text: &str| text.chars().count() as f32 * 10.;
-        let line = "an-extraordinarily-long-name";
-        let at = |shift| visible(line, shift, &measure);
-        assert_eq!(at(0.), "an-extraordinarily-");
-        assert_eq!(at(9.), "an-extraordinarily-");
-        assert_eq!(at(31.), "extraordinarily-lon");
-        // four spaces before it begins again
-        assert_eq!(at(240.), "name    an-extraord");
-        assert_eq!(at(320.), at(0.));
-    }
+    use perry_tray::menu::{Action, Entry};
+    use tray_icon::menu::CheckMenuItem;
+    use windows::Win32::UI::WindowsAndMessaging::GetMenuItemInfoW;
+
+    use super::*;
+    use crate::look::Look;
 
     #[test]
     fn the_texts_are_measured_in_the_font_of_menus() {
@@ -419,6 +394,51 @@ mod tests {
             one > 15. && one < 60. && (two - 2. * one).abs() < 2.,
             "{one} {two}"
         );
+    }
+
+    /// what Windows has for an item: its text and whether there is a bitmap
+    fn native(menu: HMENU, i: u32) -> (String, bool) {
+        let mut text = [0; 200];
+        let mut info = MENUITEMINFOW {
+            cbSize: size_of::<MENUITEMINFOW>() as u32,
+            fMask: MIIM_STRING | MIIM_BITMAP,
+            dwTypeData: PWSTR(text.as_mut_ptr()),
+            cch: text.len() as u32,
+            ..Default::default()
+        };
+        // SAFETY: there is room for `cch` characters
+        unsafe { GetMenuItemInfoW(menu, i, true, &mut info) }.unwrap();
+        let text = String::from_utf16_lossy(&text[..info.cch as usize]);
+        (text, !info.hbmpItem.is_invalid())
+    }
+
+    #[test]
+    fn a_long_name_moves_in_the_menu() {
+        let long = "THE-DESKTOP-WITH-AN-EXTRAORDINARILY-LONG-NAME";
+        let entry = |label: &str| Entry::Check {
+            symbol: Symbol::Device,
+            label: label.to_owned(),
+            checked: false,
+            action: Action::Quit,
+        };
+        let entries = [entry("Laptop"), entry(long)];
+        let menu = Menu::new();
+        for label in ["Laptop", long] {
+            let item = CheckMenuItem::new(label, true, false, None);
+            menu.append(&item).unwrap();
+        }
+        let handle = HMENU(menu.hpopupmenu() as _);
+        let mut look = Look::new(&menu, &entries);
+        assert!(look.moves());
+        let (before, has_symbol) = native(handle, 1);
+        assert!(has_symbol && long.starts_with(&before), "{before}");
+        assert!(before.len() > 10 && before.len() < long.len(), "{before}");
+        look.set_open(Duration::from_secs(4));
+        let (after, _) = native(handle, 1);
+        assert!(after != before && long.contains(&after), "{after}");
+        look.set_open(Duration::ZERO);
+        assert_eq!(native(handle, 1).0, before);
+        assert_eq!(native(handle, 0), ("Laptop".to_owned(), true));
     }
 
     #[test]
