@@ -1,20 +1,23 @@
-//! The devices this computer can control and those that can control it.
+//! The devices, how they stand, and all there is about the one that is selected.
 
-use std::{collections::BTreeSet, time::Instant};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Instant,
+};
 
 use device_names::Names;
 
 use eframe::egui::{
-    Align, Color32, Context, Frame, Id, Key, Label, Layout, Modal, Rect, Response, RichText, Sense,
-    Stroke, StrokeKind, TextEdit, Ui, pos2, vec2,
+    Align, Color32, Context, Frame, Id, Key, Label, Layout, Modal, Response, RichText, TextEdit,
+    Ui, vec2,
 };
 use lan_mouse_ipc::{ClientHandle, FrontendRequest, Position};
 use perry_tray::state::two_lines;
 
-use super::{View, set_focus, sync::SyncDialog, title};
+use super::{View, arrange::side, audio::capitalized, set_focus, sync::SyncDialog, title};
 use crate::window::{
     address::Address,
-    model::{Connection, Device, Effect, Identity, Os},
+    model::{Connection, Device, Effect, Identity},
     theme::{self, Row, palette},
 };
 
@@ -80,20 +83,11 @@ pub enum Next {
     Confirm,
 }
 
-const POSITIONS: [Position; 4] = [
-    Position::Left,
-    Position::Right,
-    Position::Top,
-    Position::Bottom,
-];
-
-fn side(position: Position) -> &'static str {
-    match position {
-        Position::Left => "Left of",
-        Position::Right => "Right of",
-        Position::Top => "Above",
-        Position::Bottom => "Below",
-    }
+/// what is shown below the grid
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Selected {
+    This,
+    Device(ClientHandle),
 }
 
 impl View {
@@ -109,8 +103,6 @@ impl View {
         let allowed = remote.allowed();
         let names = remote.names.clone();
         let can_rename = remote.can_rename;
-        let os = self.model.os;
-        let here = os.computer();
 
         let pending = self.model.pending();
         // measured from here, which does not move when the page is scrolled
@@ -125,40 +117,54 @@ impl View {
         self.cards
             .retain(|fingerprint, _| pending.contains(fingerprint));
 
-        theme::caption_with(ui, "Devices you can control from here", |ui| {
-            if !devices.is_empty() && theme::button(ui, "Add device…").clicked() {
-                self.add_dialog();
+        let intro = match devices.is_empty() {
+            true => "Click the side where your other computer stands to add it.",
+            false => {
+                "Arrange them the way they stand on your desk. Push the pointer past that edge of \
+                 the screen to cross over."
             }
-        });
-        theme::group(ui, |ui| {
-            if devices.is_empty() {
-                self.no_devices(ui);
+        };
+        theme::note(ui, intro);
+        let selected = self.selection(&devices);
+        self.arrangement(ui, selected);
+
+        // the one that was just clicked is shown from the next frame on
+        ui.add_space(2.);
+        match selected {
+            Selected::This => {
+                theme::group(ui, |ui| self.this_computer(ui, &names, can_rename));
             }
-            for (i, (handle, device)) in devices.iter().enumerate() {
-                if i > 0 {
-                    theme::line(ui);
+            Selected::Device(handle) => {
+                if let Some(device) = devices.get(&handle) {
+                    ui.push_id((handle, device.identity().0.text()), |ui| {
+                        theme::group(ui, |ui| self.device(ui, handle, device, allowed.as_ref()));
+                    });
                 }
-                ui.push_id(handle, |ui| self.device(ui, *handle, device));
             }
-        });
-        if !devices.is_empty() {
-            theme::note(
-                ui,
-                "Move the pointer over that edge of the screen to use the other device.",
-            );
         }
 
-        theme::caption(
-            ui,
-            match os {
-                Os::Mac => "This Mac",
-                Os::Windows => "This PC",
-            },
-        );
-        theme::group(ui, |ui| self.this_computer(ui, &names, can_rename));
+        // Those that are in the grid say it themselves.
+        let known: BTreeSet<_> = (devices.values())
+            .filter_map(|device| device.state.fingerprint.as_ref())
+            .collect();
+        let others = allowed.into_iter().flatten();
+        let others: Vec<_> = others.filter(|(_, fp)| !known.contains(fp)).collect();
+        if !others.is_empty() {
+            let here = self.model.os.computer();
+            theme::caption(ui, &format!("Others that can control {here}"));
+            theme::group(ui, |ui| self.others(ui, &others));
+        }
+    }
 
-        theme::caption(ui, &format!("Devices that can control {here}"));
-        theme::group(ui, |ui| self.allowed(ui, allowed.as_ref()));
+    /// Without a click, it is the first device that is used, and otherwise this computer.
+    fn selection(&self, devices: &BTreeMap<ClientHandle, Device>) -> Selected {
+        let first = devices.iter().find(|(_, device)| device.state.active);
+        let first = first.map_or(Selected::This, |(handle, _)| Selected::Device(*handle));
+        match self.selected {
+            Some(Selected::Device(handle)) if !devices.contains_key(&handle) => first,
+            Some(selected) => selected,
+            None => first,
+        }
     }
 
     /// What it is called, and the code that proves it.
@@ -185,7 +191,8 @@ impl View {
                     }
                 });
             });
-            theme::note(ui, "Your other devices show this name.");
+            let here = capitalized(here);
+            theme::note(ui, &format!("{here}. Your other devices show this name."));
         });
         theme::line(ui);
         theme::cell(ui, |ui| {
@@ -238,7 +245,8 @@ impl View {
                 ui.add(
                     Label::new(
                         "Allow it only if this is your device: compare this security code with \
-                         the one shown there, in Perry under Devices. Any device can have this \
+                         the one shown there, in Perry under Devices when you click the computer in \
+                         the middle. Any device can have this \
                          name, but not this code.",
                     )
                     .wrap(),
@@ -248,7 +256,7 @@ impl View {
                     Label::new(
                         RichText::new(
                             "An allowed device can control this computer. It receives what you type \
-                             while you control it, and the text you copy here.",
+                             while you control it, and what you copy here.",
                         )
                         .small()
                         .weak(),
@@ -277,190 +285,100 @@ impl View {
         });
     }
 
-    fn no_devices(&mut self, ui: &mut Ui) {
-        ui.vertical_centered(|ui| {
-            ui.add_space(22.);
-            ui.label("No devices yet");
-            ui.add_space(4.);
-            ui.weak("Add the computer you want to control with this mouse and keyboard.");
-            ui.add_space(12.);
-            if theme::primary_button(ui, "Add device…").clicked() {
-                self.add_dialog();
-            }
-            ui.add_space(22.);
-        });
-    }
-
-    fn device(&mut self, ui: &mut Ui, handle: ClientHandle, device: &Device) {
-        let (status, colour) = status(ui, device);
-        let name = self.model.name(device);
-        let position = device.config.pos;
-        let mut place = format!("{} {}", side(position), self.model.os.computer());
-        // how it is reached, unless that is its name for want of a better one
-        if device.state.fingerprint.is_some() {
-            place = format!("{place} · {}", device.address().text());
-        }
-        let picker = picker_size(1.);
-        let more = 30.;
-        let row = Row::new(&name)
-            .coloured_note(status, colour)
-            .note(&place)
-            .width(picker.x + theme::TOGGLE.x + more + 28.)
-            .height(picker.y);
-        row.show(ui, |ui| {
-            ui.spacing_mut().item_spacing.x = 14.;
-            // a menu that is open belongs to this device, not to the next one with this handle
-            ui.push_id(device.identity().0.text(), |ui| {
-                self.device_menu(ui, handle, device, &name, more)
-            });
-            let label = format!("Use {name}");
-            if theme::toggle(ui, device.state.active, &label).clicked() {
-                let request = FrontendRequest::Activate(handle, !device.state.active);
-                self.out.push(Effect::Service(request));
-            }
-            if let Some(position) = self.picker(ui, position, 1., Some(handle)) {
-                let request = FrontendRequest::UpdatePosition(handle, position);
-                self.out.push(Effect::Service(request));
-            }
-        });
-    }
-
-    fn device_menu(
+    fn device(
         &mut self,
         ui: &mut Ui,
         handle: ClientHandle,
         device: &Device,
-        name: &str,
-        width: f32,
+        allowed: Option<&BTreeSet<(String, String)>>,
     ) {
-        let (rect, response) = ui.allocate_exact_size(vec2(width, 26.), Sense::click());
-        let visuals = *ui.style().interact(&response);
-        if response.hovered() || response.has_focus() {
-            ui.painter().rect_filled(rect, 6., visuals.weak_bg_fill);
-        }
-        for x in [-5., 0., 5.] {
-            let at = rect.center() + vec2(x, 0.);
-            ui.painter().circle_filled(at, 1.6, palette(ui).weak);
-        }
-        theme::name(ui, &response, &format!("More for {name}"));
-        eframe::egui::Popup::menu(&response).show(|ui| {
-            // a click closes the menu by itself, the keyboard does not
-            if ui.button("Change address…").clicked() {
-                ui.close();
+        let here = self.model.os.computer();
+        let (status, colour) = status(ui, device);
+        let name = self.model.name(device);
+        let active = device.state.active;
+        let place = format!("{} {here}", side(device.config.pos));
+        let row = Row::new(&name).coloured_note(status, colour);
+        let row = if active { row.note(&place) } else { row };
+        row.strong().width(theme::TOGGLE.x).show(ui, |ui| {
+            if theme::toggle(ui, active, &format!("Use {name}")).clicked() {
+                // it stays in sight, also when it is the last one that was used
+                self.selected = Some(Selected::Device(handle));
+                self.model.switch(handle, !active, &mut self.out);
+            }
+        });
+
+        theme::line(ui);
+        let address = device.address().text();
+        let (change, remove) = ("Change address…", "Remove…");
+        let width = theme::button_width(ui, change) + theme::button_width(ui, remove) + 8.;
+        let row = Row::new("Address").note(&address).width(width);
+        row.show(ui, |ui| {
+            let target = || Target::new(handle, device);
+            if theme::button(ui, remove).clicked() {
+                self.dialog = Some(Dialog::Remove {
+                    target: target(),
+                    name: name.clone(),
+                });
+            }
+            if theme::button(ui, change).clicked() {
                 self.dialog = Some(Dialog::Device {
-                    target: Some(Target::new(handle, device)),
-                    address: device.address().text(),
+                    target: Some(target()),
+                    address: address.clone(),
                     position: device.config.pos,
                     error: None,
                     focus: true,
                 });
             }
-            if ui.button("Remove…").clicked() {
-                ui.close();
-                let name = name.to_owned();
-                let target = Target::new(handle, device);
-                self.dialog = Some(Dialog::Remove { target, name });
+        });
+
+        // it is not known who it is before it was connected once
+        let Some(fingerprint) = &device.state.fingerprint else {
+            return;
+        };
+        theme::line(ui);
+        let is_allowed = allowed.is_some_and(|all| all.iter().any(|(_, fp)| fp == fingerprint));
+        if is_allowed {
+            let title = format!("Can control {here}");
+            self.allowed(ui, &title, &name, fingerprint);
+        } else {
+            let title = format!("Can’t control {here}");
+            let note = "You are asked here when it tries to connect.";
+            Row::new(&title).note(note).show(ui, |_| {});
+        }
+    }
+
+    /// a device that may control this one
+    fn allowed(&mut self, ui: &mut Ui, title: &str, name: &str, fingerprint: &str) {
+        let code = device_names::short(fingerprint);
+        let code = format!("Security code starts with {code}");
+        let button = "Don’t allow…";
+        let width = theme::button_width(ui, button);
+        Row::new(title).note(&code).width(width).show(ui, |ui| {
+            let response = theme::button(ui, button);
+            theme::name(ui, &response, &format!("Don’t allow {name}…"));
+            if response.clicked() {
+                self.dialog = Some(Dialog::Disallow {
+                    fingerprint: fingerprint.to_owned(),
+                    name: name.to_owned(),
+                });
             }
         });
     }
 
-    /// The sides around this computer. Returns the one that was clicked.
-    fn picker(
-        &self,
-        ui: &mut Ui,
-        current: Position,
-        scale: f32,
-        device: Option<ClientHandle>,
-    ) -> Option<Position> {
-        let (rect, _) = ui.allocate_exact_size(picker_size(scale), Sense::hover());
-        let p = palette(ui);
-        let centre = Rect::from_center_size(rect.center(), vec2(26., 17.) * scale);
-        let stroke = Stroke::new(1., p.off);
-        ui.painter()
-            .rect(centre, 3., p.selected, stroke, StrokeKind::Inside);
-        let computer = self.model.os.computer();
-        let mut clicked = None;
-        for position in POSITIONS {
-            let gap = 3. * scale;
-            let side_size = vec2(20., 17.) * scale;
-            let end_size = vec2(26., 12.) * scale;
-            let part = match position {
-                Position::Left => Rect::from_min_size(
-                    pos2(centre.left() - gap - side_size.x, centre.top()),
-                    side_size,
-                ),
-                Position::Right => {
-                    Rect::from_min_size(pos2(centre.right() + gap, centre.top()), side_size)
-                }
-                Position::Top => Rect::from_min_size(
-                    pos2(centre.left(), centre.top() - gap - end_size.y),
-                    end_size,
-                ),
-                Position::Bottom => {
-                    Rect::from_min_size(pos2(centre.left(), centre.bottom() + gap), end_size)
-                }
-            };
-            let label = format!("{} {computer}", side(position));
-            let id = ui.id().with(("side", position));
-            let selected = current == position;
-            let response = theme::choice(ui, id, part, selected, &label);
-            let tip = match self.model.device_at(position, device) {
-                Some(other) if !selected => {
-                    format!(
-                        "{label}\nTurns off {}, which is there now",
-                        self.model.name(other)
-                    )
-                }
-                _ => label,
-            };
-            if response.on_hover_text(tip).clicked() && !selected {
-                clicked = Some(position);
-            }
-        }
-        clicked
-    }
-
-    fn allowed(&mut self, ui: &mut Ui, allowed: Option<&BTreeSet<(String, String)>>) {
-        let none = match allowed {
-            None => "Loading…",
-            Some(allowed) if allowed.is_empty() => {
-                "None yet. When a device connects for the first time, you are asked here."
-            }
-            Some(_) => "",
-        };
-        if !none.is_empty() {
-            theme::cell(ui, |ui| {
-                ui.add(Label::new(RichText::new(none).weak()).wrap());
-            });
-        }
-        let allowed = allowed.into_iter().flatten().enumerate();
-        for (i, (name, fingerprint)) in allowed {
+    fn others(&mut self, ui: &mut Ui, others: &[(String, String)]) {
+        for (i, (name, fingerprint)) in others.iter().enumerate() {
             if i > 0 {
                 theme::line(ui);
             }
-            let code = device_names::short(fingerprint);
-            let code = format!("Security code starts with {code}");
-            ui.push_id(fingerprint, |ui| {
-                let width = theme::button_width(ui, "Remove…");
-                Row::new(name).note(&code).width(width).show(ui, |ui| {
-                    let response = theme::button(ui, "Remove…");
-                    theme::name(ui, &response, &format!("Remove {name}…"));
-                    if response.clicked() {
-                        self.dialog = Some(Dialog::Disallow {
-                            fingerprint: fingerprint.clone(),
-                            name: name.to_owned(),
-                        });
-                    }
-                });
-            });
+            ui.push_id(fingerprint, |ui| self.allowed(ui, name, name, fingerprint));
         }
     }
 
-    fn add_dialog(&mut self) {
+    pub fn add_dialog(&mut self, position: Position) {
         self.dialog = Some(Dialog::Device {
             target: None,
             address: String::new(),
-            position: self.model.free_position(),
+            position,
             error: None,
             focus: true,
         });
@@ -507,17 +425,20 @@ impl View {
                     position,
                     error,
                     focus,
-                } => self.device_dialog(ui, target.is_some(), address, position, error, focus),
+                } => {
+                    let place = target.is_none().then_some(*position);
+                    self.device_dialog(ui, place, address, error, focus)
+                }
                 Dialog::Rename { name, error, focus } => self.rename_dialog(ui, name, error, focus),
                 Dialog::Remove { name, .. } => confirm(
                     ui,
-                    &format!("Remove {name}?"),
-                    "Perry forgets its address and position, and you can no longer control it \
-                     from here.",
+                    (&format!("Remove {name}?"), "Remove"),
+                    "Perry forgets its address and place, and you can no longer control it from \
+                     here.",
                 ),
                 Dialog::Disallow { name, .. } => confirm(
                     ui,
-                    &format!("Remove {name}?"),
+                    (&format!("Don’t allow {name} any more?"), "Don’t allow"),
                     "It can no longer control this computer, and nothing is sent to it any \
                      more. If it tries to connect, you are asked again.",
                 ),
@@ -635,17 +556,18 @@ impl View {
     fn device_dialog(
         &self,
         ui: &mut Ui,
-        existing: bool,
+        // of a new one
+        place: Option<Position>,
         address: &mut String,
-        position: &mut Position,
         error: &mut Option<String>,
         focus: &mut bool,
     ) -> Next {
-        let (title, action) = match existing {
-            false => ("Add device", "Add"),
-            true => ("Change address", "Save"),
+        let here = self.model.os.computer();
+        let (title, action) = match place {
+            Some(place) => (format!("Add a device {} {here}", in_text(place)), "Add"),
+            None => ("Change address".to_owned(), "Save"),
         };
-        dialog_title(ui, title);
+        dialog_title(ui, &title);
         let label = ui.label("Network name or IP address of the other device");
         let field = TextEdit::singleline(address)
             .hint_text("office-pc or 192.168.1.20")
@@ -660,28 +582,13 @@ impl View {
             let text = RichText::new(error.as_str()).small().color(palette(ui).bad);
             ui.add(Label::new(text).wrap());
         }
-        if !existing {
-            ui.add_space(6.);
-            ui.label("Where is it?");
-            ui.horizontal(|ui| {
-                if let Some(new) = self.picker(ui, *position, 1.5, None) {
-                    *position = new;
-                }
-                ui.add_space(8.);
-                ui.vertical(|ui| {
-                    ui.add_space(14.);
-                    ui.label(format!("{} {}", side(*position), self.model.os.computer()));
-                    if let Some(other) = self.model.device_at(*position, None) {
-                        let text = format!(
-                            "{} is there now and will be turned off.",
-                            self.model.name(other)
-                        );
-                        ui.add(Label::new(RichText::new(text).small().weak()).wrap());
-                    }
-                });
-            });
-            let text = "Perry must be running on the other device too. Each device asks once \
-                        whether to allow the other.";
+        if let Some(place) = place {
+            let mut text = "Perry must be running there too. Each device asks once whether to \
+                            allow the other."
+                .to_owned();
+            if !self.model.is_free(place) {
+                text.push_str(" The device that is at this side now is turned off.");
+            }
             ui.add(Label::new(RichText::new(text).small().weak()).wrap());
         }
         let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
@@ -714,8 +621,14 @@ fn code(ui: &mut Ui, text: &str, size: f32, weak: bool) {
     ui.add(Label::new(text).selectable(true).extend());
 }
 
-fn picker_size(scale: f32) -> eframe::egui::Vec2 {
-    vec2(26. + 2. * 23., 17. + 2. * 15.) * scale
+/// "to the left of"
+fn in_text(position: Position) -> &'static str {
+    match position {
+        Position::Left => "to the left of",
+        Position::Right => "to the right of",
+        Position::Top => "above",
+        Position::Bottom => "below",
+    }
 }
 
 pub fn dialog_title(ui: &mut Ui, text: &str) {
@@ -724,10 +637,10 @@ pub fn dialog_title(ui: &mut Ui, text: &str) {
     ui.add_space(4.);
 }
 
-fn confirm(ui: &mut Ui, title: &str, text: &str) -> Next {
+fn confirm(ui: &mut Ui, (title, action): (&str, &str), text: &str) -> Next {
     dialog_title(ui, title);
     ui.add(Label::new(text).wrap());
-    buttons(ui, |ui| theme::danger_button(ui, "Remove"))
+    buttons(ui, |ui| theme::danger_button(ui, action))
 }
 
 /// Cancel and the button that confirms

@@ -3,10 +3,10 @@
 use std::{ops::RangeInclusive, path::Path, sync::Arc};
 
 use eframe::egui::{
-    self, Align, Button, Color32, Context, CornerRadius, CursorIcon, FontData, FontDefinitions,
-    FontFamily, FontId, Frame, Galley, Id, Label, Layout, Margin, Painter, Rect, Response,
-    RichText, Sense, Shadow, Slider, SliderClamping, Stroke, StrokeKind, TextEdit, TextStyle,
-    Theme, Ui, UiBuilder, Vec2, WidgetInfo, WidgetType, pos2, style::HandleShape, vec2,
+    self, Align, Button, Color32, ComboBox, Context, CornerRadius, CursorIcon, FontData,
+    FontDefinitions, FontFamily, FontId, Frame, Galley, Label, Layout, Margin, Painter, Rect,
+    Response, RichText, Sense, Shadow, Slider, SliderClamping, Stroke, StrokeKind, TextEdit,
+    TextStyle, Theme, Ui, UiBuilder, Vec2, WidgetInfo, WidgetType, pos2, style::HandleShape, vec2,
 };
 use eframe::epaint::text::VariationCoords;
 
@@ -376,48 +376,6 @@ pub fn check_row(
     response
 }
 
-/// A line of a group for one of several choices. All of it can be clicked, if it is
-/// `enabled`. `label` also says what is chosen, for screen readers.
-pub fn radio_row(
-    ui: &mut Ui,
-    (enabled, selected): (bool, bool),
-    text: &str,
-    label: &str,
-) -> Response {
-    const CIRCLE: f32 = 16.;
-    let p = palette(ui);
-    let left = ROW_PADDING.x + CIRCLE + 10.;
-    let width = ui.available_width() - left - ROW_PADDING.x;
-    let font = TextStyle::Body.resolve(ui.style());
-    let galley = layout(ui, text, font, width);
-    let size = vec2(ui.available_width(), galley.size().y.max(CIRCLE) + 16.);
-    let show = |ui: &mut Ui| {
-        let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-        response.widget_info(|| {
-            WidgetInfo::selected(WidgetType::RadioButton, enabled, selected, label)
-        });
-        let centre = pos2(rect.left() + ROW_PADDING.x + CIRCLE / 2., rect.center().y);
-        let (fill, line) = match (selected, response.hovered()) {
-            (true, false) => (p.accent, p.accent),
-            (true, true) => (p.accent_hover, p.accent_hover),
-            (false, false) => (p.control, p.control_line),
-            (false, true) => (p.control_hover, p.control_line),
-        };
-        let radius = CIRCLE / 2.;
-        let painter = ui.painter();
-        painter.circle(centre, radius - 0.5, fill, Stroke::new(1., line));
-        if selected {
-            painter.circle_filled(centre, 3., Color32::WHITE);
-        }
-        let at = pos2(rect.left() + left, rect.center().y - galley.size().y / 2.);
-        painter.galley(at, galley, p.text);
-        let circle = Rect::from_center_size(centre, Vec2::splat(CIRCLE));
-        focus_ring(ui, &response, circle, radius);
-        response
-    };
-    ui.add_enabled_ui(enabled, show).inner
-}
-
 pub const TOGGLE: Vec2 = vec2(38., 22.);
 
 /// Shows `on`; the caller changes it when it is clicked.
@@ -438,6 +396,53 @@ pub fn toggle(ui: &mut Ui, on: bool, label: &str) -> Response {
         focus_ring(ui, &response, rect, radius);
     }
     response
+}
+
+/// one of the things that can be chosen in a [`dropdown`]
+pub struct Choice<T> {
+    pub value: T,
+    pub name: String,
+    pub enabled: bool,
+}
+
+const DROPDOWN: f32 = 190.;
+
+/// how much room a [`dropdown`] needs, with the words in front of it
+pub fn dropdown_width(ui: &Ui, before: &str) -> f32 {
+    let font = TextStyle::Body.resolve(ui.style());
+    let words = layout(ui, before, font, f32::INFINITY).size().x;
+    (words + ui.spacing().item_spacing.x + DROPDOWN).ceil() + 4.
+}
+
+/// One of several choices, for the right side of a [`Row`]: "plays on [This Mac]". `label` is
+/// for screen readers. Returns the one that was clicked, if it is a new one.
+pub fn dropdown<T: PartialEq>(
+    ui: &mut Ui,
+    (before, label): (&str, &str),
+    current: &T,
+    choices: Vec<Choice<T>>,
+) -> Option<T> {
+    let chosen = choices.iter().find(|c| c.value == *current);
+    let chosen = chosen.map_or_else(String::new, |c| c.name.clone());
+    let mut clicked = None;
+    let response = ComboBox::from_id_salt(label)
+        .width(DROPDOWN)
+        .truncate()
+        .selected_text(chosen)
+        .show_ui(ui, |ui| {
+            for choice in choices {
+                let selected = choice.value == *current;
+                let show = |ui: &mut Ui| ui.selectable_label(selected, &choice.name).clicked();
+                if ui.add_enabled_ui(choice.enabled, show).inner {
+                    ui.close();
+                    clicked = (!selected).then_some(choice.value);
+                }
+            }
+        })
+        .response;
+    name(ui, &response, label);
+    ui.weak(before);
+    clicked
 }
 
 /// A few choices next to each other. Returns the one that was clicked.
@@ -480,15 +485,6 @@ pub fn segments<T: Copy + PartialEq>(ui: &mut Ui, current: T, choices: &[(T, &st
 pub fn caption(ui: &mut Ui, text: &str) {
     ui.add_space(10.);
     title(ui, text);
-}
-
-/// the same with something at the right end
-pub fn caption_with(ui: &mut Ui, text: &str, right: impl FnOnce(&mut Ui)) {
-    ui.add_space(6.);
-    ui.horizontal(|ui| {
-        title(ui, text);
-        ui.with_layout(Layout::right_to_left(Align::Center), right);
-    });
 }
 
 fn title(ui: &mut Ui, text: &str) {
@@ -550,6 +546,8 @@ pub fn cell<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
 /// A setting: what it is on the left, its controls on the right and vertically centred.
 pub struct Row<'a> {
     title: &'a str,
+    /// what the whole group is about
+    strong: bool,
     /// below the title, with a colour of their own if they have one
     notes: Vec<(&'a str, Option<Color32>)>,
     /// width and least height of what is on the right
@@ -560,6 +558,7 @@ impl<'a> Row<'a> {
     pub fn new(title: &'a str) -> Self {
         Self {
             title,
+            strong: false,
             notes: Vec::new(),
             controls: vec2(0., CONTROL),
         }
@@ -581,8 +580,8 @@ impl<'a> Row<'a> {
         self
     }
 
-    pub fn height(mut self, height: f32) -> Self {
-        self.controls.y = height;
+    pub fn strong(mut self) -> Self {
+        self.strong = true;
         self
     }
 
@@ -595,7 +594,8 @@ impl<'a> Row<'a> {
         let p = palette(ui);
         let body = TextStyle::Body.resolve(ui.style());
         let small = TextStyle::Small.resolve(ui.style());
-        let mut texts = vec![(layout(ui, self.title, body, text_width), p.text)];
+        let font = if self.strong { semibold(15.) } else { body };
+        let mut texts = vec![(layout(ui, self.title, font, text_width), p.text)];
         for (note, colour) in self.notes {
             let galley = layout(ui, note, small.clone(), text_width);
             texts.push((galley, colour.unwrap_or(p.weak)));
@@ -750,26 +750,6 @@ pub fn sidebar_item(ui: &mut Ui, selected: bool, icon: Icon, text: &str) -> Resp
     ui.painter().galley(at, galley, p.text);
     focus_ring(ui, &response, rect.shrink(2.), 7.);
     response.on_hover_cursor(CursorIcon::Default)
-}
-
-/// A choice of a part of a drawing, such as a side of the screen.
-pub fn choice(ui: &mut Ui, id: Id, rect: Rect, selected: bool, label: &str) -> Response {
-    let response = ui.interact(rect, id, Sense::click());
-    let enabled = ui.is_enabled();
-    response
-        .widget_info(|| WidgetInfo::selected(WidgetType::RadioButton, enabled, selected, label));
-    let p = palette(ui);
-    let hover = response.hovered() || response.has_focus();
-    let (fill, stroke) = match (selected, hover) {
-        (true, _) => (p.accent, p.accent),
-        (false, true) => (p.control_active, p.accent_text),
-        (false, false) => (p.control, p.control_line),
-    };
-    let stroke = Stroke::new(1., stroke);
-    ui.painter()
-        .rect(rect, 3., fill, stroke, StrokeKind::Inside);
-    focus_ring(ui, &response, rect, 3.);
-    response
 }
 
 #[cfg(test)]

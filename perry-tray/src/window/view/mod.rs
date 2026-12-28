@@ -1,7 +1,7 @@
 //! Draws the [`Model`] and turns clicks into [`Effect`]s.
 
+mod arrange;
 mod audio;
-mod camera;
 mod devices;
 mod general;
 mod input;
@@ -26,11 +26,17 @@ use super::{
     model::{Availability, Effect, Fix, Model},
     theme::{self, palette},
 };
-use devices::Dialog;
+use devices::{Dialog, Selected};
 
 const SIDEBAR: f32 = 196.;
 /// wider than this, the settings are too far from their names
 const CONTENT: f32 = 640.;
+
+/// what helps when something is wrong
+const FAILED: &[(&str, ToApp)] = &[
+    ("Stop", ToApp::StopService),
+    ("Restart", ToApp::RestartService),
+];
 
 /// for how long the last sync is shown, in seconds: its time has no date
 const SYNC_SHOWN: u64 = 12 * 3600;
@@ -43,6 +49,8 @@ pub struct View {
     /// height of what is at the bottom of the sidebar
     bottom: f32,
     logs: logs::State,
+    /// what is shown below the grid of devices, once something was clicked there
+    selected: Option<Selected>,
     dialog: Option<Dialog>,
     dialog_size: Vec2,
     /// where a device waiting for approval is on the page, and since when
@@ -67,6 +75,7 @@ impl View {
             offset,
             bottom: 0.,
             logs: logs::State::default(),
+            selected: None,
             dialog: None,
             dialog_size: Vec2::ZERO,
             cards: HashMap::new(),
@@ -132,24 +141,25 @@ impl View {
                 }
             });
         ui.spacing_mut().item_spacing.y = 2.;
-        let pages: [(Page, theme::Icon, &str); 6] = [
+        let pages: [(Page, theme::Icon, &str); 4] = [
             (Page::Devices, devices_icon, "Devices"),
+            (Page::Audio, audio_icon, "Audio & camera"),
             (Page::Input, input_icon, "Mouse & keyboard"),
-            (Page::Audio, audio_icon, "Audio"),
-            (Page::Camera, camera_icon, "Camera"),
             (Page::General, general_icon, "General"),
-            (Page::Logs, logs_icon, "Logs"),
         ];
         ui.add_space(4.);
         let status = self.model.status.as_ref();
-        let no_sound = status.is_none_or(|status| status.sound.is_none());
-        let no_camera = status.is_none_or(|status| status.camera.is_none());
+        let no_audio = status.is_none_or(|s| s.sound.is_none() && s.camera.is_none());
+        let shown = match self.model.page {
+            // it is opened from there
+            Page::Logs => Page::General,
+            page => page,
+        };
         for (page, icon, text) in pages {
-            if page == Page::Audio && no_sound || page == Page::Camera && no_camera {
+            if page == Page::Audio && no_audio {
                 continue;
             }
-            let selected = self.model.page == page;
-            if theme::sidebar_item(ui, selected, icon, text).clicked() {
+            if theme::sidebar_item(ui, shown == page, icon, text).clicked() {
                 self.model.page = page;
             }
         }
@@ -268,16 +278,12 @@ impl View {
             }
             None => (colour, text, note),
         };
+        let fails = matches!(self.model.trouble(), Some(Trouble::Failing(_)));
         let buttons: &[(&str, ToApp)] = match self.model.service() {
-            Some(
-                Service::Running
-                | Service::Starting
-                | Service::NeedsPermission
-                | Service::Failed(_),
-            ) => &[
-                ("Stop", ToApp::StopService),
-                ("Restart", ToApp::RestartService),
-            ],
+            Some(Service::Failed(_)) => FAILED,
+            Some(Service::Running) if fails => FAILED,
+            // General has the other one, for when it is not known that something is wrong
+            Some(Service::Running | Service::Starting | Service::NeedsPermission) => &FAILED[..1],
             Some(Service::Stopped) => &[("Start", ToApp::StartService)],
             Some(Service::Foreign) | None => &[],
         };
@@ -330,7 +336,6 @@ impl View {
                     Page::Devices => self.devices_page(ui),
                     Page::Input => self.input_page(ui),
                     Page::Audio => self.audio_page(ui),
-                    Page::Camera => self.camera_page(ui),
                     Page::General | Page::Logs => self.general_page(ui),
                 });
                 ui.add_space(16.);
@@ -543,28 +548,12 @@ fn audio_icon(painter: &Painter, rect: Rect, stroke: Stroke) {
     }
 }
 
-/// a video camera, from the side
-fn camera_icon(painter: &Painter, rect: Rect, stroke: Stroke) {
-    let at = |x, y| rect.min + vec2(x, y);
-    let body = Rect::from_min_max(at(1., 3.75), at(10.5, 12.25));
-    painter.rect_stroke(body, 2., stroke, StrokeKind::Middle);
-    let lens = vec![at(10.5, 7.), at(15., 4.5), at(15., 11.5), at(10.5, 9.)];
-    painter.add(Shape::line(lens, stroke));
-}
-
 fn general_icon(painter: &Painter, rect: Rect, stroke: Stroke) {
     for (y, knob) in [(4., 10.5), (12., 5.5)] {
         let (y, knob) = (rect.top() + y, rect.left() + knob);
         painter.hline(rect.left() + 0.5..=knob - 2.5, y, stroke);
         painter.hline(knob + 2.5..=rect.right() - 0.5, y, stroke);
         painter.circle_stroke(pos2(knob, y), 2.5, stroke);
-    }
-}
-
-fn logs_icon(painter: &Painter, rect: Rect, stroke: Stroke) {
-    for (y, width) in [(2.5, 15.), (6.2, 11.), (9.9, 13.), (13.6, 7.)] {
-        let left = rect.left() + 0.5;
-        painter.hline(left..=left + width, rect.top() + y, stroke);
     }
 }
 

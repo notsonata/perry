@@ -1,13 +1,13 @@
-//! The dropdown as plain data. The binary turns it into native menu items. It is for
-//! daily use, short, and the same on both systems; what is set once is in the settings window.
-
-use std::iter;
+//! The dropdown as plain data. The binary turns it into native menu items. It is the same on
+//! both systems and has only what is used every day: how it is going, what needs an answer, a
+//! microphone or camera that is on, and where to listen. All that is set once is in the
+//! settings window.
 
 use lan_mouse_ipc::{ClientHandle, ClipboardStatus, Status};
 
 use crate::{
-    control::{CAMERA_AVAILABLE, Camera, CameraLink, Offer, Output, Page, Place, Sound, SoundLink},
-    state::{Connection, Health, Process, State},
+    control::{Listen, Offer, Page, Sound},
+    state::{Connection, Health, Peer, Process, State},
 };
 
 /// the longest line sets the width of the menu
@@ -17,19 +17,12 @@ const MAX_ERROR_CHARS: usize = 60;
 pub enum Action {
     SetActive(ClientHandle, bool),
     Approve(String),
-    ShareClipboard(bool),
-    /// where the sound of this computer is played
-    PlaySoundOn(Output),
-    /// ask the device with this fingerprint to play its sound there
-    PlaySoundOf(String, Place),
-    /// let the device with this fingerprint use the microphone of this computer, or none
-    OfferMicrophone(Option<String>),
-    /// do not use the microphone of the device with this fingerprint any more
-    StopMicrophoneOf(String),
-    /// let the device with this fingerprint use the camera of this computer, or none
-    OfferCamera(Option<String>),
-    /// do not use the camera of the device with this fingerprint any more
-    StopCameraOf(String),
+    /// where the sound of all devices is played
+    Listen(Listen),
+    /// nobody may use the microphone of this computer any more
+    StopMicrophone,
+    /// nobody may use the camera of this computer any more
+    StopCamera,
     /// open the System Settings pane for access to what other apps copied
     GrantClipboard,
     /// open the Accessibility pane of System Settings
@@ -110,8 +103,6 @@ fn same_target(a: &Action, b: &Action) -> bool {
     match (a, b) {
         // the flag follows the check mark; the item stays the peer's
         (Action::SetActive(a, _), Action::SetActive(b, _)) => a == b,
-        // the same item, whichever way a click would go
-        (Action::ShareClipboard(_), Action::ShareClipboard(_)) => true,
         _ => a == b,
     }
 }
@@ -160,14 +151,13 @@ fn connection_label(state: &State, connection: &Connection) -> String {
     let mut peers = state.peers().map(|(_, peer)| state.peer_name(peer));
     let only = peers.next().filter(|_| peers.next().is_none());
     match connection {
-        // its name is right below
-        Connection::Connected(names) if only.is_some_and(|only| *names == [only]) => {
-            "Connected".to_owned()
-        }
         Connection::Controlling(Some(name)) => format!("Controlling {name}"),
         Connection::Controlling(None) => "Controlling another device".to_owned(),
         Connection::Connected(names) => format!("Connected to {}", names.join(", ")),
-        Connection::Nobody => "Not connected".to_owned(),
+        Connection::Nobody => match only {
+            Some(only) => format!("Not connected to {only}"),
+            None => "Not connected".to_owned(),
+        },
     }
 }
 
@@ -214,172 +204,56 @@ fn remedies(state: &State, health: &Health) -> Vec<Entry> {
     entries
 }
 
-/// Nothing where the service cannot use the clipboard.
-fn clipboard_entry(status: ClipboardStatus) -> Option<Entry> {
-    let on = match status {
-        ClipboardStatus::Unsupported => return None,
-        ClipboardStatus::Disabled => false,
-        ClipboardStatus::Enabled | ClipboardStatus::AccessDenied => true,
-    };
-    Some(Entry::Check {
-        label: "Share clipboard".to_owned(),
-        checked: on,
+const HERE: &str = if cfg!(windows) { "this PC" } else { "this Mac" };
+
+/// Who uses a microphone or camera now, on both sides: whoever is near it has to be able to
+/// see that, and to end it.
+fn use_entries(state: &State) -> Vec<Entry> {
+    let mut entries = vec![];
+    let sound = &state.sound().links;
+    for link in sound.iter().filter(|link| link.listens) {
+        let name = state.name_of(&link.device);
+        entries.push(Entry::Label(format!("Microphone on: {name} is listening")));
+        entries.push(item("Stop sharing the microphone", Action::StopMicrophone));
+    }
+    let cameras = &state.camera().links;
+    for link in cameras.iter().filter(|link| link.films) {
+        let name = state.name_of(&link.device);
+        entries.push(Entry::Label(format!("Camera on: {name} is using it")));
+        entries.push(item("Stop sharing the camera", Action::StopCamera));
+    }
+    for link in sound.iter().filter(|l| l.microphone == Offer::InUse) {
+        let name = state.name_of(&link.device);
+        entries.push(Entry::Label(format!("Using {name}’s microphone")));
+    }
+    for link in cameras.iter().filter(|l| l.camera == Offer::InUse) {
+        let name = state.name_of(&link.device);
+        entries.push(Entry::Label(format!("Using {name}’s camera")));
+    }
+    entries
+}
+
+/// One choice for all devices. Which one plays where, each by itself, is in the window.
+fn sound_entry(state: &State, sound: &Sound) -> Option<Entry> {
+    let all = sound.listens();
+    let several = sound.links.len() > 1;
+    let entries = all.into_iter().map(|listen| Entry::Check {
+        label: match &listen {
+            Listen::Apart => "Each device plays its own".to_owned(),
+            Listen::Here => format!("All on {HERE}"),
+            Listen::On(device) => format!("All on {}", state.name_of(device)),
+            Listen::Everywhere if several => "All on every device".to_owned(),
+            Listen::Everywhere => "All on both".to_owned(),
+        },
+        checked: sound.is(&listen),
         enabled: true,
-        action: Action::ShareClipboard(!on),
+        action: Action::Listen(listen),
+    });
+    let entries: Vec<_> = entries.collect();
+    (!entries.is_empty()).then(|| Entry::Submenu {
+        label: "Sound".to_owned(),
+        entries,
     })
-}
-
-const HERE: &str = if cfg!(windows) { "This PC" } else { "This Mac" };
-
-/// Where the sound of each device is played, and who may use the microphone. Nothing before
-/// there is another one.
-fn sound_entries(state: &State, sound: &Sound) -> Vec<Entry> {
-    let settings = &sound.settings;
-    let is_first = settings.output == Output::Here && settings.microphone.is_none();
-    if !settings.shared || sound.links.is_empty() && is_first {
-        return vec![];
-    }
-    let mut entries = vec![];
-    if let Some(problem) = &sound.problem {
-        entries.push(Entry::Label(format!("Problem: {}", shortened(problem))));
-    }
-    let this = if cfg!(windows) { "this PC" } else { "this Mac" };
-    // whoever speaks near it has to be able to see this
-    for link in &sound.links {
-        let name = state.name_of(&link.device);
-        if link.listens {
-            entries.push(Entry::Label(format!("Microphone on: {name} is listening")));
-        }
-        if link.microphone == Offer::InUse {
-            entries.push(Entry::Label(format!("Microphone of {name} is on")));
-        }
-    }
-    let play_on = || Entry::Label("Play on".to_owned());
-    let outputs = sound.outputs().into_iter().map(|(output, is_there)| {
-        let label = match &output {
-            Output::Here => HERE.to_owned(),
-            Output::Only(device) if is_there => state.name_of(device),
-            Output::Only(device) => format!("{} (not connected)", state.name_of(device)),
-            Output::Everywhere => "Everywhere".to_owned(),
-        };
-        Entry::Check {
-            label,
-            checked: output == settings.output,
-            enabled: is_there,
-            action: Action::PlaySoundOn(output),
-        }
-    });
-    entries.push(Entry::Submenu {
-        label: format!("Sound of {this}"),
-        entries: iter::once(play_on()).chain(outputs).collect(),
-    });
-    for link in &sound.links {
-        let name = state.name_of(&link.device);
-        let outputs = link.outputs().into_iter().map(|place| Entry::Check {
-            label: match place {
-                Place::Itself => name.clone(),
-                Place::Here => HERE.to_owned(),
-                Place::Everywhere => "Everywhere".to_owned(),
-                Place::Elsewhere => "Another device".to_owned(),
-            },
-            checked: place == link.output,
-            enabled: place != Place::Elsewhere,
-            action: Action::PlaySoundOf(link.device.clone(), place),
-        });
-        entries.push(Entry::Submenu {
-            label: format!("Sound of {name}"),
-            entries: iter::once(play_on()).chain(outputs).collect(),
-        });
-    }
-    let mut microphone = vec![Entry::Label(format!("Use {this}’s microphone on"))];
-    let current = &settings.microphone;
-    let listeners = sound.listeners();
-    microphone.extend(offers(state, listeners, current, Action::OfferMicrophone));
-    let offered = |link: &&SoundLink| link.microphone != Offer::Private;
-    let mut others = sound.links.iter().filter(offered).peekable();
-    if others.peek().is_some() {
-        microphone.push(Entry::Separator);
-    }
-    microphone.extend(others.map(|link| {
-        item(
-            format!("Stop using {}’s microphone", state.name_of(&link.device)),
-            Action::StopMicrophoneOf(link.device.clone()),
-        )
-    }));
-    entries.push(Entry::Submenu {
-        label: "Microphone".to_owned(),
-        entries: microphone,
-    });
-    entries
-}
-
-/// One of these devices, or none, may use something of this computer.
-fn offers<'a>(
-    state: &'a State,
-    devices: Vec<(Option<String>, bool)>,
-    current: &'a Option<String>,
-    action: fn(Option<String>) -> Action,
-) -> impl Iterator<Item = Entry> + 'a {
-    devices.into_iter().map(move |(device, is_there)| {
-        let label = match &device {
-            None => "No other device".to_owned(),
-            Some(device) if is_there => state.name_of(device),
-            Some(device) => format!("{} (not connected)", state.name_of(device)),
-        };
-        Entry::Check {
-            label,
-            checked: device == *current,
-            // it can always be taken back
-            enabled: is_there,
-            action: action(device),
-        }
-    })
-}
-
-/// Who may use the camera, and whose is used here. Nothing before one can be.
-fn camera_entries(state: &State, camera: &Camera) -> Vec<Entry> {
-    let offered = |link: &&CameraLink| link.camera != Offer::Private;
-    let others: Vec<_> = camera.links.iter().filter(offered).collect();
-    let viewers = camera.viewers();
-    let can_offer = CAMERA_AVAILABLE && viewers.len() > 1;
-    if !can_offer && others.is_empty() {
-        return vec![];
-    }
-    let mut entries = vec![];
-    if let Some(problem) = &camera.problem {
-        entries.push(Entry::Label(format!("Problem: {}", shortened(problem))));
-    }
-    // whoever sits in front of it has to be able to see this
-    for link in &camera.links {
-        let name = state.name_of(&link.device);
-        if link.films {
-            entries.push(Entry::Label(format!("Camera on: {name} is using it")));
-        }
-        if link.camera == Offer::InUse {
-            entries.push(Entry::Label(format!("Camera of {name} is on")));
-        }
-    }
-    let mut inside = vec![];
-    if can_offer {
-        let this = if cfg!(windows) { "this PC" } else { "this Mac" };
-        inside.push(Entry::Label(format!("Use {this}’s camera on")));
-        let current = &camera.offered_to;
-        inside.extend(offers(state, viewers, current, Action::OfferCamera));
-    }
-    if !inside.is_empty() && !others.is_empty() {
-        inside.push(Entry::Separator);
-    }
-    inside.extend(others.into_iter().map(|link| {
-        item(
-            format!("Stop using {}’s camera", state.name_of(&link.device)),
-            Action::StopCameraOf(link.device.clone()),
-        )
-    }));
-    entries.push(Entry::Submenu {
-        label: "Camera".to_owned(),
-        entries: inside,
-    });
-    entries
 }
 
 /// The window has all of this at any time. Here it is what is needed now.
@@ -414,8 +288,13 @@ pub fn menu_model(state: &State, settled: bool) -> Vec<Entry> {
         ));
     }
 
-    let mut devices: Vec<Entry> = state
-        .peers()
+    first.extend(use_entries(state));
+
+    // A single one that is on is in the first line already.
+    let is_on = |(_, peer): &(ClientHandle, &Peer)| peer.state.active;
+    let choose = state.peers().count() > 1 || !state.peers().all(|peer| is_on(&peer));
+    let devices = state.peers().filter(|_| choose);
+    let mut daily: Vec<Entry> = devices
         .map(|(handle, peer)| Entry::Check {
             label: state.peer_name(peer),
             checked: peer.state.active,
@@ -424,10 +303,10 @@ pub fn menu_model(state: &State, settled: bool) -> Vec<Entry> {
         })
         .collect();
     // only once the service has told that there are none
-    if devices.is_empty() && state.synced() {
-        devices.push(item("Set up a device…", Action::OpenWindow(Page::Devices)));
+    if state.synced() && state.peers().next().is_none() {
+        daily.push(item("Set up a device…", Action::OpenWindow(Page::Devices)));
     }
-    devices.extend(state.clipboard().and_then(clipboard_entry));
+    daily.extend(sound_entry(state, state.sound()));
 
     let mut last = vec![item("Settings…", Action::OpenWindow(Page::default()))];
     if matches!(health, Health::Failing(_)) || state.error().is_some() {
@@ -435,9 +314,7 @@ pub fn menu_model(state: &State, settled: bool) -> Vec<Entry> {
     }
     last.extend(service_entries(state.process(), &health));
     last.push(item("Quit Perry", Action::Quit));
-    let mut sound = sound_entries(state, state.sound());
-    sound.extend(camera_entries(state, state.camera()));
-    [first, devices, sound, last]
+    [first, daily, last]
         .into_iter()
         .filter(|group| !group.is_empty())
         .collect::<Vec<_>>()
@@ -452,7 +329,12 @@ mod tests {
 
     use super::*;
     use crate::permissions::Permissions;
-    use crate::{control::VirtualCamera, state::Shared};
+    use crate::{
+        control::{Camera, CameraLink, Output, Place, SoundLink, VirtualCamera},
+        state::Shared,
+    };
+
+    const PC: &str = "ab:cd:ef:01:02";
 
     /// all entries, those of a submenu after it
     fn flat(menu: &[Entry]) -> Vec<&Entry> {
@@ -462,7 +344,7 @@ mod tests {
                     Entry::Submenu { entries, .. } => flat(entries),
                     _ => vec![],
                 };
-                iter::once(entry).chain(inner)
+                std::iter::once(entry).chain(inner)
             })
             .collect()
     }
@@ -556,10 +438,7 @@ mod tests {
         state.apply(peer(3, true));
         state.apply(FrontendEvent::ClipboardStatus(ClipboardStatus::Enabled));
         let with = [
-            "Not connected",
-            "-",
-            "windows-pc",
-            "Share clipboard",
+            "Not connected to windows-pc",
             "-",
             "Settings…",
             "Stop Perry",
@@ -634,9 +513,17 @@ mod tests {
         let mut state = running();
         state.apply(peer(3, true));
         let menu = menu_model(&state, true);
-        assert!(actions(&menu).contains(&Action::SetActive(3, false)));
+        // with one that is on there is nothing to choose
+        assert!(!actions(&menu).contains(&Action::SetActive(3, false)));
         assert!(!labels(&menu).contains(&"Set up a device…"));
+        state.apply(peer(4, false));
+        let both = actions(&menu_model(&state, true));
+        assert!(both.contains(&Action::SetActive(3, false)));
+        assert!(both.contains(&Action::SetActive(4, true)));
         state.apply(FrontendEvent::Deleted(3));
+        let off = actions(&menu_model(&state, true));
+        assert!(off.contains(&Action::SetActive(4, true)));
+        state.apply(FrontendEvent::Deleted(4));
         assert!(labels(&menu_model(&state, true)).contains(&"Set up a device…"));
     }
 
@@ -710,7 +597,7 @@ mod tests {
         client.fingerprint = Some(fp.clone());
         state.apply(FrontendEvent::Created(handle, config, client));
         let before = menu_model(&state, true);
-        let unnamed = device_names::unnamed(&fp).to_string();
+        let unnamed = format!("Not connected to {}", device_names::unnamed(&fp));
         assert!(labels(&before).contains(&unnamed.as_str()));
 
         state.apply(FrontendEvent::DeviceNames {
@@ -720,14 +607,13 @@ mod tests {
         });
         state.apply(FrontendEvent::Controlling(true));
         let menu = menu_model(&state, true);
-        assert!(labels(&menu).contains(&"Studio"));
         assert!(labels(&menu).contains(&"Controlling Studio"));
         // an open menu is not replaced
         assert_eq!(menu_update(Some(&before), &menu), Update::InPlace);
         // typed on this computer
         let keys = [(fp, "Desk".to_owned())].into();
         state.apply(FrontendEvent::AuthorizedUpdated(keys));
-        assert!(labels(&menu_model(&state, true)).contains(&"Desk"));
+        assert!(labels(&menu_model(&state, true)).contains(&"Controlling Desk"));
     }
 
     #[test]
@@ -838,65 +724,42 @@ mod tests {
     }
 
     #[test]
-    fn the_clipboard_item_follows_the_service() {
-        let entry = |state: &State| {
-            menu_model(state, true).into_iter().find(|entry| {
-                matches!(entry, Entry::Check { label, .. } if label.starts_with("Share clipboard"))
-            })
-        };
+    fn what_was_denied_can_be_allowed() {
         let mut state = running();
-        assert_eq!(entry(&state), None);
-        let mut set = |status| {
+        let mut offered = |status| {
             state.apply(FrontendEvent::ClipboardStatus(status));
-            (entry(&state), menu_model(&state, true))
+            actions(&menu_model(&state, true)).contains(&Action::GrantClipboard)
         };
-        let check = |checked| {
-            Some(Entry::Check {
-                label: "Share clipboard".to_owned(),
-                checked,
-                enabled: true,
-                action: Action::ShareClipboard(!checked),
-            })
-        };
-
-        assert_eq!(set(ClipboardStatus::Unsupported).0, None);
-        let (on, shown) = set(ClipboardStatus::Enabled);
-        assert_eq!(on, check(true));
-        let (off, next) = set(ClipboardStatus::Disabled);
-        assert_eq!(off, check(false));
-        assert_eq!(menu_update(Some(&shown), &next), Update::InPlace);
-        // it can still be switched off, and there is a way to allow it
-        let (denied, menu) = set(ClipboardStatus::AccessDenied);
-        assert_eq!(denied, check(true));
-        assert!(actions(&menu).contains(&Action::GrantClipboard));
-        assert!(!actions(&shown).contains(&Action::GrantClipboard));
-
-        // a new service has to report it again
-        state.disconnected();
-        assert_eq!(entry(&state), None);
+        assert!(!offered(ClipboardStatus::Enabled));
+        assert!(offered(ClipboardStatus::AccessDenied));
+        assert!(!offered(ClipboardStatus::Disabled));
     }
 
     #[test]
-    fn the_output_of_each_device_can_be_chosen() {
-        const PC: &str = "ab:cd:ef:01:02";
+    fn all_sound_can_be_heard_in_one_place() {
         let entries = |sound: &Sound| {
             let mut state = running();
             state.set_sound(sound.clone());
             let menu = menu_model(&state, true);
-            let checked = flat(&menu).into_iter().filter_map(|entry| match entry {
-                Entry::Check {
-                    checked: true,
-                    enabled,
-                    action,
-                    ..
-                } => Some((action.clone(), *enabled)),
+            let sound = menu.into_iter().find_map(|entry| match entry {
+                Entry::Submenu { label, entries } if label == "Sound" => Some(entries),
                 _ => None,
             });
-            let labels = labels(&menu).into_iter().map(str::to_owned);
-            (
-                labels.collect::<Vec<_>>().join("|"),
-                checked.collect::<Vec<_>>(),
-            )
+            let entries = sound.into_iter().flatten().map(|entry| match entry {
+                Entry::Check {
+                    label,
+                    checked,
+                    action: Action::Listen(listen),
+                    ..
+                } => (label, checked, listen),
+                other => panic!("{other:?}"),
+            });
+            entries.collect::<Vec<_>>()
+        };
+        let checked = |sound: &Sound| {
+            let entries = entries(sound).into_iter();
+            let checked = entries.filter(|(_, checked, _)| *checked);
+            checked.map(|(_, _, listen)| listen).collect::<Vec<_>>()
         };
         let mut sound = Sound::default();
         sound.links.push(SoundLink {
@@ -904,135 +767,94 @@ mod tests {
             output: Place::Itself,
             ..Default::default()
         });
-        assert!(!entries(&sound).0.contains("Sound"), "not shared");
+        assert_eq!(entries(&sound), [], "not shared");
         sound.settings.shared = true;
-        let pc = "Device ab:cd:ef:01";
-        let (labels, checked) = entries(&sound);
-        let own = format!(
-            "Sound of this {}|Play on|{HERE}|{pc}|Everywhere|Sound of",
-            &HERE[5..]
-        );
-        assert!(labels.contains(&own), "{labels}");
-        let others = format!("Sound of {pc}|Play on|{pc}|{HERE}|Everywhere|Microphone|Use ");
-        assert!(labels.contains(&others), "{labels}");
-        let itself = (Action::PlaySoundOf(PC.to_owned(), Place::Itself), true);
-        let nobody = (Action::OfferMicrophone(None), true);
-        assert_eq!(
-            checked,
-            [
-                (Action::PlaySoundOn(Output::Here), true),
-                itself.clone(),
-                nobody.clone()
-            ]
-        );
+        let labels: Vec<_> = entries(&sound).into_iter().map(|(l, _, _)| l).collect();
+        let expected = [
+            "Each device plays its own".to_owned(),
+            format!("All on {HERE}"),
+            "All on Device ab:cd:ef:01".to_owned(),
+            "All on both".to_owned(),
+        ];
+        assert_eq!(labels, expected);
+        assert_eq!(checked(&sound), [Listen::Apart]);
 
         sound.settings.output = Output::Only(PC.to_owned());
-        let only = Action::PlaySoundOn(sound.settings.output.clone());
-        assert_eq!(
-            entries(&sound).1,
-            [(only.clone(), true), itself, nobody.clone()]
-        );
-        sound.links[0].output = Place::Elsewhere;
-        assert!(
-            entries(&sound)
-                .0
-                .contains("Everywhere|Another device|Microphone|")
-        );
-        // it is still what is chosen
-        sound.links.clear();
-        let (labels, checked) = entries(&sound);
-        assert!(labels.contains(&format!("|{pc} (not connected)|Everywhere|Microphone|")));
-        assert_eq!(checked, [(only, false), nobody]);
+        assert_eq!(checked(&sound), [Listen::On(PC.to_owned())]);
         sound.settings.output = Output::Here;
-        assert!(
-            !entries(&sound).0.contains("Sound"),
-            "there is nothing to choose"
-        );
+        sound.links[0].output = Place::Here;
+        assert_eq!(checked(&sound), [Listen::Here]);
+        sound.settings.output = Output::Everywhere;
+        sound.links[0].output = Place::Everywhere;
+        assert_eq!(checked(&sound), [Listen::Everywhere]);
+        // each one's is played by the other: that is none of these
+        sound.settings.output = Output::Only(PC.to_owned());
+        sound.links[0].output = Place::Here;
+        assert_eq!(checked(&sound), []);
+
+        sound.links.clear();
+        assert_eq!(entries(&sound), [], "nowhere else to hear it");
     }
 
     #[test]
-    fn a_microphone_that_is_on_is_shown() {
-        const PC: &str = "ab:cd:ef:01:02";
+    fn a_microphone_or_camera_that_is_on_is_shown() {
         let pc = "Device ab:cd:ef:01";
-        let menu = |sound: &Sound| {
-            let mut state = running();
-            state.set_sound(sound.clone());
-            menu_model(&state, true)
-        };
         let mut sound = Sound::default();
         sound.settings.shared = true;
+        sound.settings.microphone = Some(PC.to_owned());
         sound.links.push(SoundLink {
             device: PC.to_owned(),
+            microphone: Offer::Offered,
             ..Default::default()
         });
-        let offer = Action::OfferMicrophone(Some(PC.to_owned()));
-        let is_offered = |menu: &[Entry]| {
-            flat(menu).into_iter().any(|entry| {
-                matches!(entry, Entry::Check { checked: true, action, .. } if *action == offer)
-            })
+        let mut camera = Camera {
+            offered_to: Some(PC.to_owned()),
+            ..Default::default()
         };
-        let first = menu(&sound);
-        let labels_of = |menu: &[Entry]| labels(menu).join("|");
-        assert!(labels_of(&first).contains(&format!("’s microphone on|No other device|{pc}|")));
-        assert!(!is_offered(&first));
-        assert!(!labels_of(&first).contains("listening"));
-        assert!(!labels_of(&first).contains("Stop using"));
-
-        sound.settings.microphone = Some(PC.to_owned());
-        sound.links[0].listens = true;
-        sound.links[0].microphone = Offer::InUse;
-        let both = menu(&sound);
-        assert!(is_offered(&both));
-        for text in [
-            format!("Microphone on: {pc} is listening"),
-            format!("Microphone of {pc} is on"),
-            format!("Stop using {pc}’s microphone"),
-        ] {
-            assert!(labels_of(&both).contains(&text), "{text}");
-        }
-        // whoever speaks near it sees that without opening anything
-        let top: Vec<_> = both.iter().map(label).collect();
-        assert!(top.contains(&format!("Microphone on: {pc} is listening").as_str()));
-        assert!(top.len() <= 13, "short: {top:?}");
-        assert_eq!(menu_update(Some(&first), &first.clone()), Update::Keep);
-        // it can be taken back while the device is away
-        sound.links.clear();
-        let away = labels_of(&menu(&sound));
-        assert!(away.contains(&format!("|No other device|{pc} (not connected)")));
-    }
-
-    #[test]
-    fn a_camera_that_is_on_is_shown() {
-        const PC: &str = "ab:cd:ef:01:02";
-        let pc = "Device ab:cd:ef:01";
-        let menu = |camera: &Camera| {
-            let mut state = running();
-            state.set_camera(camera.clone());
-            menu_model(&state, true)
-        };
-        let mut camera = Camera::default();
-        assert!(!labels(&menu(&camera)).join("|").contains("Camera"));
         camera.links.push(CameraLink {
             device: PC.to_owned(),
+            camera: Offer::Offered,
             virtual_camera: VirtualCamera::Installed,
             ..Default::default()
         });
-        let offered = menu(&camera);
-        let offer = Action::OfferCamera(Some(PC.to_owned()));
-        assert_eq!(actions(&offered).contains(&offer), CAMERA_AVAILABLE);
+        let mut state = running();
+        // that they are shared is no news
+        state.set_sound(sound.clone());
+        state.set_camera(camera.clone());
+        let before = labels(&menu_model(&state, true)).join("|");
+        assert!(!before.contains("icrophone") && !before.contains("amera"));
 
-        camera.offered_to = Some(PC.to_owned());
+        sound.links[0].listens = true;
         camera.links[0].films = true;
+        state.set_sound(sound.clone());
+        state.set_camera(camera.clone());
+        let menu = menu_model(&state, true);
+        // whoever is near it sees that without opening anything else
+        let top: Vec<_> = menu.iter().map(label).collect();
+        let expected = [
+            &format!("Microphone on: {pc} is listening"),
+            "Stop sharing the microphone",
+            &format!("Camera on: {pc} is using it"),
+            "Stop sharing the camera",
+            "-",
+        ];
+        assert_eq!(top[1..6], expected);
+        assert!(actions(&menu).contains(&Action::StopMicrophone));
+        assert!(actions(&menu).contains(&Action::StopCamera));
+
+        // the other way round
+        sound.links[0].listens = false;
+        sound.links[0].microphone = Offer::InUse;
+        camera.links[0].films = false;
         camera.links[0].camera = Offer::InUse;
-        let both = menu(&camera);
-        let top: Vec<_> = both.iter().map(label).collect();
-        for text in [
-            format!("Camera on: {pc} is using it"),
-            format!("Camera of {pc} is on"),
-        ] {
-            assert!(top.contains(&text.as_str()), "{text}");
-        }
-        assert!(actions(&both).contains(&Action::StopCameraOf(PC.to_owned())));
+        state.set_sound(sound);
+        state.set_camera(camera);
+        let menu = menu_model(&state, true);
+        let expected = [
+            format!("Using {pc}’s microphone"),
+            format!("Using {pc}’s camera"),
+        ];
+        assert_eq!(labels(&menu)[1..3], expected);
     }
 
     #[test]
@@ -1081,6 +903,7 @@ mod tests {
     fn unchanged_structure_updates_in_place() {
         let mut state = running();
         state.apply(peer(1, false));
+        state.apply(peer(2, false));
         let before = menu_model(&state, true);
         assert_eq!(menu_update(None, &before), Update::Replace);
         assert_eq!(menu_update(Some(&before), &before), Update::Keep);

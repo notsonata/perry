@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use eframe::egui::{Align, ComboBox, Label, Layout, RichText, Ui, vec2};
+use eframe::egui::{Align, ComboBox, Layout, Ui, vec2};
 use lan_mouse_ipc::{IncomingSettings, ModifierKey};
 
 use super::{View, devices::Dialog, sync::SyncDialog};
@@ -51,12 +51,8 @@ impl View {
         }
         let os = self.model.os;
         let here = os.computer();
-        let text = format!(
-            "These settings apply when another device controls {here}. To change how {here}’s own \
-             mouse and keyboard work on the other device, open Perry there, or use Sync settings \
-             to give it the same settings."
-        );
-        ui.add(Label::new(RichText::new(text).weak()).wrap());
+        let text = format!("How {here} reacts while another device controls it.");
+        theme::note(ui, &text);
         let remote = self.model.ready();
         let Some(current) = remote.and_then(|r| r.input.get()).cloned() else {
             theme::caption(ui, "Loading…");
@@ -110,10 +106,6 @@ impl View {
 
         theme::caption(ui, "Modifier keys");
         theme::group(ui, |ui| keys(ui, os, &mut new));
-        theme::note(
-            ui,
-            "A device with its own section in the config file keeps the settings written there.",
-        );
 
         if new != current {
             self.model.edit_input(new, Instant::now());

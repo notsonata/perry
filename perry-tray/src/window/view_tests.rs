@@ -116,6 +116,12 @@ fn click(window: &mut Window, label: &str) {
     window.run();
 }
 
+/// opens a dropdown and takes one of its choices
+fn choose(window: &mut Window, dropdown: &str, choice: &str) {
+    click(window, dropdown);
+    click(window, choice);
+}
+
 fn event(window: &mut Window, event: FrontendEvent) {
     let View { model, out, .. } = &mut window.state_mut().view;
     model.event(event, Instant::now(), out);
@@ -151,17 +157,19 @@ fn the_service_is_controlled_from_every_page() {
         Page::Devices,
         Page::Input,
         Page::Audio,
-        Page::Camera,
         Page::General,
         Page::Logs,
     ] {
         let mut window = on_page(Os::Mac, page);
         assert!(shows(&window, "Perry is running"));
         click(&mut window, "Stop");
-        click(&mut window, "Restart");
-        let expected = [ToApp::StopService, ToApp::RestartService].map(Effect::App);
-        assert_eq!(sent(&mut window), expected);
+        assert_eq!(sent(&mut window), [Effect::App(ToApp::StopService)]);
+        // for when something is wrong
+        assert_eq!(shows(&window, "Restart"), page == Page::General);
     }
+    let mut window = on_page(Os::Mac, Page::General);
+    click(&mut window, "Restart");
+    assert_eq!(sent(&mut window), [Effect::App(ToApp::RestartService)]);
 }
 
 #[test]
@@ -235,33 +243,90 @@ fn a_stopped_service_shows_nothing_to_change() {
 }
 
 #[test]
-fn devices_are_switched_and_moved() {
+fn devices_are_switched() {
     let mut window = on_page(Os::Mac, Page::Devices);
     click(&mut window, "Use office-pc");
-    click(&mut window, "Use 192.0.2.31");
-    assert_eq!(
-        sent(&mut window),
-        [
-            service(FrontendRequest::Activate(1, false)),
-            service(FrontendRequest::Activate(2, true)),
-        ]
-    );
-    // the first device's
-    let above = window.get_all_by_label("Above this Mac").next().unwrap();
-    above.click();
-    window.run();
-    // it is there already
-    let right = window.get_all_by_label("Right of this Mac").next().unwrap();
-    right.click();
-    window.run();
-    let request = FrontendRequest::UpdatePosition(1, Position::Top);
+    let request = FrontendRequest::Activate(1, false);
     assert_eq!(sent(&mut window), [service(request)]);
+    // it stays in sight
+    let pc = device("office-pc", Position::Right, false);
+    event(&mut window, FrontendEvent::State(1, pc.config, pc.state));
+    assert!(shows(&window, "Use office-pc"));
+    assert!(shows(&window, "office-pc, not in use"));
+    assert!(shows(&window, "Right of this Mac: empty"));
+
+    click(&mut window, "192.0.2.31, not in use");
+    click(&mut window, "Use 192.0.2.31");
+    let request = FrontendRequest::Activate(2, true);
+    assert_eq!(sent(&mut window), [service(request)]);
+}
+
+#[test]
+fn a_device_is_chosen_for_a_place() {
+    let place = |position| service(FrontendRequest::UpdatePosition(1, position));
+    let mut window = on_page(Os::Mac, Page::Devices);
+    choose(&mut window, "Above this Mac: empty", "office-pc");
+    assert_eq!(sent(&mut window), [place(Position::Top)]);
+    // it is there already
+    let change = "Change what is right of this Mac";
+    choose(&mut window, change, "office-pc");
+    assert_eq!(sent(&mut window), []);
+    // the one that was not used takes the place, and is what is shown now
+    choose(&mut window, change, "192.0.2.31");
+    let expected = [
+        service(FrontendRequest::UpdatePosition(2, Position::Right)),
+        service(FrontendRequest::Activate(2, true)),
+    ];
+    assert_eq!(sent(&mut window), expected);
+    assert!(shows(&window, "Use 192.0.2.31"));
+}
+
+#[test]
+fn a_device_is_dragged_to_its_place() {
+    let drag = |window: &mut Window, from: &str, to: &str| {
+        let [from, to] = [from, to].map(|label| control(window, label).rect().center());
+        window.drag_at(from);
+        window.run();
+        window.hover_at(to);
+        window.run();
+        window.drop_at(to);
+        window.run();
+    };
+    let place = |handle, position| service(FrontendRequest::UpdatePosition(handle, position));
+    let used = |handle| service(FrontendRequest::Activate(handle, true));
+    let mut window = open(several(Os::Mac));
+    let (pc, mac) = ("office-pc, right of this Mac", "studio-mac, above this Mac");
+    drag(&mut window, pc, "Below this Mac: empty");
+    assert_eq!(sent(&mut window), [place(1, Position::Bottom)]);
+    // they change places
+    drag(&mut window, mac, pc);
+    let expected = [place(3, Position::Right), place(1, Position::Top), used(1)];
+    assert_eq!(sent(&mut window), expected);
+    assert!(shows(&window, "Use studio-mac"));
+    // from below the grid
+    let unused = "192.0.2.31, not in use";
+    drag(&mut window, unused, "Left of this Mac: empty");
+    assert_eq!(sent(&mut window), [used(2)]);
+    // nowhere
+    drag(&mut window, pc, "This Mac");
+    assert_eq!(sent(&mut window), []);
+}
+
+#[test]
+fn the_first_device_is_added_where_it_stands() {
+    let mut model = ready(Os::Mac);
+    let none = FrontendEvent::Enumerate(vec![]);
+    model.event(none, Instant::now(), &mut vec![]);
+    let mut window = open(model);
+    assert!(contains(&window, "where your other computer stands"));
+    click(&mut window, "Left of this Mac: empty");
+    assert!(shows(&window, "Add a device to the left of this Mac"));
 }
 
 #[test]
 fn a_device_is_added() {
     let mut window = on_page(Os::Mac, Page::Devices);
-    click(&mut window, "Add device…");
+    choose(&mut window, "Above this Mac: empty", "Add a device…");
     let field = "Network name or IP address of the other device";
     assert!(control(&window, field).is_focused());
     control(&window, field).type_text("http://pc");
@@ -289,7 +354,6 @@ fn a_device_is_added() {
 #[test]
 fn an_address_is_changed() {
     let mut window = on_page(Os::Mac, Page::Devices);
-    click(&mut window, "More for office-pc");
     click(&mut window, "Change address…");
     let field = control(&window, "Network name or IP address of the other device");
     assert_eq!(field.value().as_deref(), Some("office-pc"));
@@ -312,7 +376,6 @@ fn an_address_is_changed() {
 fn removing_is_confirmed() {
     let mut window = on_page(Os::Mac, Page::Devices);
     for (answer, removed) in [("Cancel", false), ("Remove", true)] {
-        click(&mut window, "More for office-pc");
         click(&mut window, "Remove…");
         // a new list does not end the question
         event(&mut window, snapshot(Os::Mac).remove(0));
@@ -320,8 +383,8 @@ fn removing_is_confirmed() {
         let expected = removed.then(|| service(FrontendRequest::Delete(1)));
         assert_eq!(sent(&mut window), Vec::from_iter(expected));
 
-        click(&mut window, "Remove Office PC…");
-        click(&mut window, answer);
+        click(&mut window, "Don’t allow Office PC…");
+        click(&mut window, if removed { "Don’t allow" } else { answer });
         let expected =
             removed.then(|| service(FrontendRequest::RemoveAuthorizedKey(FP_PC.to_owned())));
         assert_eq!(sent(&mut window), Vec::from_iter(expected));
@@ -332,7 +395,6 @@ fn removing_is_confirmed() {
 fn a_question_is_about_the_device_it_was_asked_for() {
     let mut window = on_page(Os::Mac, Page::Devices);
     let asked = |window: &mut Window, item: &str| {
-        click(window, "More for office-pc");
         click(window, item);
         assert!(shows(window, "Cancel"));
     };
@@ -387,19 +449,11 @@ fn a_question_is_about_the_device_it_was_asked_for() {
         assert!(!shows(&window, "Cancel"), "{item}");
         event(&mut window, snapshot(Os::Mac).remove(0));
     }
-
-    // also the open menu
-    click(&mut window, "More for office-pc");
-    assert!(shows(&window, "Remove…"));
-    new(&mut window, &|c, _| c.hostname = Some("laptop".into()));
-    assert!(!shows(&window, "Remove…"));
-    assert!(sent(&mut window).is_empty());
 }
 
 #[test]
 fn a_question_ends_with_the_connection_it_is_about() {
     let mut window = on_page(Os::Mac, Page::Devices);
-    click(&mut window, "More for office-pc");
     click(&mut window, "Remove…");
     window.state_mut().view.model.connected();
     window.run();
@@ -442,13 +496,19 @@ fn a_new_device_with_the_name_of_another_one_is_told_apart() {
 fn a_device_has_one_name_everywhere() {
     let mut window = open(known(Os::Mac, None, &[]));
     let [pc, laptop] = [FP_PC, FP_LAPTOP].map(device_names::unnamed);
-    for name in [&pc, &laptop] {
-        assert!(shows(&window, &format!("Use {name}")));
-        assert!(shows(&window, &format!("Remove {name}…")));
-    }
-    // how it is reached can still be seen
-    assert!(shows(&window, "Right of this Mac · office-pc"));
-    assert!(shows(&window, "Left of this Mac · 192.0.2.31"));
+    let select = |window: &mut Window, laptop: &str| {
+        click(window, &format!("{laptop}, not in use"));
+        assert!(shows(window, &format!("Use {laptop}")));
+        assert!(shows(window, &format!("Don’t allow {laptop}…")));
+        // how it is reached can still be seen
+        assert!(shows(window, "192.0.2.31"));
+    };
+    assert!(shows(&window, &format!("Use {pc}")));
+    assert!(shows(&window, "office-pc"));
+    // each has its place in the grid, and says there that it is allowed
+    assert!(!contains(&window, "Others that can control"));
+    select(&mut window, &laptop);
+    click(&mut window, "This Mac");
     assert!(shows(&window, COMPUTER));
 
     let names = |name: &str| FrontendEvent::DeviceNames {
@@ -457,14 +517,14 @@ fn a_device_has_one_name_everywhere() {
         given: [(FP_PC.to_owned(), name.to_owned())].into(),
     };
     event(&mut window, names("Studio"));
-    assert!(shows(&window, "Use Studio") && shows(&window, "Remove Studio…"));
+    click(&mut window, "Studio, right of this Mac");
+    assert!(shows(&window, "Use Studio") && shows(&window, "Don’t allow Studio…"));
     // two that call themselves the same
     event(&mut window, names(&laptop));
     let both = format!("{laptop} (a4:07:5d:c2)");
     assert!(shows(&window, &format!("Use {both}")));
     // the dialogs as well
     event(&mut window, names("Studio"));
-    click(&mut window, "More for Studio");
     click(&mut window, "Remove…");
     assert!(shows(&window, "Remove Studio?"));
     click(&mut window, "Cancel");
@@ -484,6 +544,7 @@ fn this_computer_is_renamed() {
         window.run();
     };
     let set = |name: Option<&str>| service(FrontendRequest::SetName(name.map(str::to_owned)));
+    click(&mut window, "This PC");
     click(&mut window, "Rename…");
     assert!(control(&window, "Name").is_focused());
     let name = control(&window, "Name").value();
@@ -522,7 +583,8 @@ fn a_service_without_names_does_not_offer_to_change_them() {
             model.event(event, Instant::now(), &mut vec![]);
         }
     }
-    let window = open(model);
+    let mut window = open(model);
+    click(&mut window, "This Mac");
     assert!(shows(&window, &device_names::unnamed(FP_OWN)));
     assert!(!shows(&window, "Rename…"));
 }
@@ -580,6 +642,7 @@ fn a_new_device_is_ignored() {
 #[test]
 fn the_own_code_is_copied() {
     let mut window = on_page(Os::Mac, Page::Devices);
+    click(&mut window, "This Mac");
     control(&window, "Copy").click();
     window.run_steps(3);
     assert_eq!(sent(&mut window), [Effect::Copy(FP_OWN.to_owned())]);
@@ -1010,16 +1073,15 @@ fn general_settings() {
     click(&mut window, "Share clipboard");
     click(&mut window, "Open Perry at login");
     click(&mut window, "Open config file");
-    click(&mut window, "Relaunch Perry");
     assert_eq!(
         sent(&mut window),
         [
             service(FrontendRequest::ShareClipboard(false)),
             Effect::App(ToApp::SetLaunchAtLogin(false)),
             Effect::App(ToApp::OpenConfig),
-            Effect::App(ToApp::Relaunch),
         ]
     );
+    assert!(!shows(&window, "Permissions"), "nothing is missing");
     assert!(!shows(&window, "Allow input on UAC prompts"));
 
     let denied = ClipboardStatus::AccessDenied;
@@ -1040,10 +1102,12 @@ fn general_settings() {
     click(&mut window, "Open Settings…");
     click(&mut window, "Open Login Items…");
     click(&mut window, "Grant Input Monitoring…");
+    click(&mut window, "Relaunch Perry");
     let expected = [
         ToApp::GrantClipboard,
         ToApp::OpenLoginItems,
         ToApp::GrantInputMonitoring,
+        ToApp::Relaunch,
     ];
     assert_eq!(sent(&mut window), expected.map(Effect::App));
 }
@@ -1097,66 +1161,60 @@ fn dragging_files_is_switched_on_where_it_is_possible() {
     assert_eq!(sent(&mut window), [Effect::App(ToApp::SetDragFiles(false))]);
 }
 
+fn with_sound(os: Os, sound: &Sound) -> Window {
+    let mut model = known(os, None, &[(FP_PC, "Office PC")]);
+    let sound = sound.clone();
+    model.app(with_status(os, |status| status.sound = Some(sound)));
+    model.page = Page::Audio;
+    open(model)
+}
+
 #[test]
 fn the_output_of_the_sound_is_chosen_for_each_device() {
-    let with_sound = |os, sound: &Sound| {
-        let mut model = ready(os);
-        let sound = sound.clone();
-        model.app(with_status(os, |status| status.sound = Some(sound)));
-        model.page = Page::Audio;
-        open(model)
-    };
-    let own = "Play this Mac’s sound on";
+    let own = "This Mac plays on";
     let mut sound = Sound::default();
     let mut window = with_sound(Os::Mac, &sound);
     assert!(!shows(&window, own));
     click(&mut window, "Share audio");
     assert_eq!(sent(&mut window), [Effect::App(ToApp::ShareSound(true))]);
 
+    // there is nothing to choose without another device
     sound.settings.shared = true;
     let window = with_sound(Os::Mac, &sound);
-    assert!(shows(&window, own));
-    assert!(contains(&window, "No other device that shares sound"));
+    assert!(!shows(&window, own) && !shows(&window, "Microphones"));
+    assert!(contains(&window, "No other device that shares audio"));
 
     sound.links = vec![SoundLink {
         device: FP_PC.to_owned(),
         ..Default::default()
     }];
     let mut window = with_sound(Os::Mac, &sound);
-    click(&mut window, "Play this Mac’s sound on Office PC");
+    choose(&mut window, own, "Office PC");
     let only = Output::Only(FP_PC.to_owned());
     let request = ToApp::PlaySoundOn(only.clone());
     assert_eq!(sent(&mut window), [Effect::App(request)]);
-
-    let mut window = with_sound(Os::Mac, &sound);
-    click(&mut window, "Play Office PC’s sound on This Mac");
+    choose(&mut window, "Office PC plays on", "Both");
     let request = ToApp::PlaySoundOf {
         device: FP_PC.to_owned(),
-        on: Place::Here,
+        on: Place::Everywhere,
     };
     assert_eq!(sent(&mut window), [Effect::App(request)]);
+    assert!(!shows(&window, "Playing"));
 
     sound.settings.output = only;
-    assert!(contains(
-        &with_sound(Os::Mac, &sound),
-        "This Mac stays silent."
-    ));
-    assert!(contains(
-        &with_sound(Os::Windows, &sound),
-        "This PC is muted"
-    ));
     sound.links[0].output = Place::Everywhere;
     (sound.links[0].heard_there, sound.links[0].heard_here) = (true, true);
     sound.problem = Some("The sound cannot be played: no.".to_owned());
     let window = with_sound(Os::Mac, &sound);
-    assert!(contains(&window, "Playing on Office PC."));
-    assert!(contains(&window, "Playing here."));
+    assert_eq!(window.query_all_by_label("Playing").count(), 2);
     assert!(contains(&window, "The sound cannot be played: no."));
+    // what is chosen can be seen and changed while that device is away
     sound.links.clear();
-    assert!(contains(
-        &with_sound(Os::Mac, &sound),
-        "so this Mac plays it"
-    ));
+    let mut window = with_sound(Os::Mac, &sound);
+    assert!(contains(&window, "Not connected, so this Mac plays it."));
+    choose(&mut window, own, "This Mac");
+    let request = ToApp::PlaySoundOn(Output::Here);
+    assert_eq!(sent(&mut window), [Effect::App(request)]);
 }
 
 #[test]
@@ -1303,14 +1361,14 @@ fn the_app_log_is_followed_when_chosen() {
     click(&mut window, "App");
     assert_eq!(file(&window).as_deref(), Some("perry.log"));
     // nothing is read for the other pages
-    click(&mut window, "General");
+    click(&mut window, "Back to General");
     assert_eq!(file(&window), None);
 }
 
 #[test]
 fn escape_closes_what_is_in_front() {
     let mut window = on_page(Os::Mac, Page::Devices);
-    click(&mut window, "Add device…");
+    choose(&mut window, "Above this Mac: empty", "Add a device…");
     let escape = |window: &mut Window| {
         window.key_down(Key::Escape);
         window.step();
@@ -1323,7 +1381,8 @@ fn escape_closes_what_is_in_front() {
     assert!(!shows(&window, "Cancel"));
     assert!(escape(&mut window));
 
-    click(&mut window, "Logs");
+    click(&mut window, "General");
+    click(&mut window, "Show logs");
     control(&window, "Search").focus();
     window.run();
     assert!(!escape(&mut window));
@@ -1345,7 +1404,6 @@ fn an_idle_window_does_not_draw() {
         Page::Devices,
         Page::Input,
         Page::Audio,
-        Page::Camera,
         Page::General,
         Page::Logs,
     ] {
@@ -1357,13 +1415,7 @@ fn an_idle_window_does_not_draw() {
 
 #[test]
 fn microphones_are_offered_where_they_are_and_stopped_from_both_sides() {
-    let with_sound = |os, sound: &Sound| {
-        let mut model = ready(os);
-        let sound = sound.clone();
-        model.app(with_status(os, |status| status.sound = Some(sound)));
-        model.page = Page::Audio;
-        open(model)
-    };
+    let own = "Microphone of this Mac shared with";
     let mut sound = Sound::default();
     sound.settings.shared = true;
     sound.links = vec![SoundLink {
@@ -1371,8 +1423,12 @@ fn microphones_are_offered_where_they_are_and_stopped_from_both_sides() {
         ..Default::default()
     }];
     let mut window = with_sound(Os::Mac, &sound);
-    assert!(contains(&window, "choose this Mac under Audio"));
-    click(&mut window, "Use this Mac’s microphone on Office PC");
+    assert!(contains(
+        &window,
+        "Not shared. Turn it on in Perry on Office PC."
+    ));
+    assert!(!shows(&window, "Stop using"));
+    choose(&mut window, own, "Office PC");
     let device = Some(FP_PC.to_owned());
     let request = ToApp::OfferMicrophone(device.clone());
     assert_eq!(sent(&mut window), [Effect::App(request)]);
@@ -1385,8 +1441,8 @@ fn microphones_are_offered_where_they_are_and_stopped_from_both_sides() {
     assert!(contains(&window, "Steam Streaming Microphone"));
     sound.links[0].listens = true;
     let mut window = with_sound(Os::Mac, &sound);
-    assert!(contains(&window, "a program on Office PC is listening"));
-    click(&mut window, "Use this Mac’s microphone on No other device");
+    assert!(shows(&window, "On: Office PC is listening"));
+    choose(&mut window, own, "No one");
     let request = ToApp::OfferMicrophone(None);
     assert_eq!(sent(&mut window), [Effect::App(request)]);
 
@@ -1394,69 +1450,72 @@ fn microphones_are_offered_where_they_are_and_stopped_from_both_sides() {
     sound.links[0].microphone = Offer::Offered;
     let window = with_sound(Os::Windows, &sound);
     assert!(contains(&window, "install VB-CABLE"));
-    assert!(contains(
-        &with_sound(Os::Mac, &sound),
-        "install BlackHole 2ch"
-    ));
+    let window = with_sound(Os::Mac, &sound);
+    assert!(contains(&window, "install BlackHole 2ch"));
     sound.virtual_microphone = Some(VirtualMicrophone::BlackHole);
     let mut window = with_sound(Os::Mac, &sound);
     assert!(contains(&window, "choose “BlackHole 2ch”"));
-    click(&mut window, "Don’t use");
+    click(&mut window, "Stop using");
     let request = ToApp::StopMicrophoneOf(FP_PC.to_owned());
     assert_eq!(sent(&mut window), [Effect::App(request)]);
     sound.links[0].microphone = Offer::InUse;
     let window = with_sound(Os::Mac, &sound);
-    assert!(contains(&window, "A program on this Mac is listening."));
+    assert!(shows(&window, "On: a program here is listening"));
     sound.links[0].microphone = Offer::Locked;
     let window = with_sound(Os::Mac, &sound);
-    assert!(contains(&window, "that device was locked"));
+    assert!(contains(&window, "because it was locked"));
 
+    // it can be taken back while that device is away
     sound.links.clear();
-    let window = with_sound(Os::Mac, &sound);
-    assert!(contains(&window, "Office PC is not connected"));
+    let mut window = with_sound(Os::Mac, &sound);
+    assert!(shows(&window, "Not connected"));
+    choose(&mut window, own, "No one");
+    let request = ToApp::OfferMicrophone(None);
+    assert_eq!(sent(&mut window), [Effect::App(request)]);
 }
 
 fn with_camera(os: Os, camera: &Camera) -> Window {
     let mut model = known(os, None, &[(FP_PC, "DESKTOP-4F7K2")]);
     let camera = camera.clone();
     model.app(with_status(os, |status| status.camera = Some(camera)));
-    model.page = Page::Camera;
+    model.page = Page::Audio;
     open(model)
 }
 
 #[test]
 fn the_camera_is_offered_on_the_mac() {
+    let own = "Camera of this Mac shared with";
     let mut camera = Camera::default();
     let window = with_camera(Os::Mac, &camera);
-    assert!(contains(&window, "No PC with this version"));
+    assert!(!shows(&window, "Camera"), "nobody could use it");
     camera.links = vec![CameraLink {
         device: FP_PC.to_owned(),
         virtual_camera: VirtualCamera::Missing,
         ..Default::default()
     }];
     let mut window = with_camera(Os::Mac, &camera);
-    click(&mut window, "Use this Mac’s camera on DESKTOP-4F7K2");
+    choose(&mut window, own, "DESKTOP-4F7K2");
     let device = Some(FP_PC.to_owned());
     let request = ToApp::OfferCamera(device.clone());
     assert_eq!(sent(&mut window), [Effect::App(request)]);
 
     camera.offered_to = device;
     let window = with_camera(Os::Mac, &camera);
-    assert!(contains(&window, "needs the virtual camera first"));
+    assert!(contains(&window, "needs a virtual camera first"));
     camera.links[0].virtual_camera = VirtualCamera::Installed;
     let window = with_camera(Os::Mac, &camera);
-    assert!(contains(&window, "choose “Perry Camera” as the camera"));
+    assert!(contains(&window, "On DESKTOP-4F7K2, choose “Perry Camera”"));
     camera.links[0].films = true;
     camera.problem = Some("The camera of this computer cannot be used: no.".to_owned());
     let mut window = with_camera(Os::Mac, &camera);
-    assert!(contains(&window, "a program on DESKTOP-4F7K2 is using it"));
+    assert!(shows(&window, "On: DESKTOP-4F7K2 is using it"));
     assert!(contains(&window, "cannot be used: no."));
-    click(&mut window, "Use this Mac’s camera on No other device");
+    choose(&mut window, own, "No one");
     let request = ToApp::OfferCamera(None);
     assert_eq!(sent(&mut window), [Effect::App(request)]);
     camera.links.clear();
     let window = with_camera(Os::Mac, &camera);
-    assert!(contains(&window, "is not connected"));
+    assert!(shows(&window, "Not connected"));
 }
 
 #[test]
@@ -1469,110 +1528,125 @@ fn the_virtual_camera_is_installed_on_the_pc() {
         device: FP_PC.to_owned(),
         ..Default::default()
     }];
+    let window = with_camera(Os::Windows, &camera);
+    assert!(contains(&window, "Not shared. Turn it on in Perry on"));
+    assert!(!shows(&window, "Install…"), "there is no use for it yet");
+    camera.links[0].camera = Offer::Offered;
     let mut window = with_camera(Os::Windows, &camera);
-    assert!(contains(&window, "choose this PC under Camera"));
+    assert!(contains(&window, "Needs the virtual camera"));
     click(&mut window, "Install…");
     let request = ToApp::InstallVirtualCamera;
-    assert_eq!(sent(&mut window), [Effect::App(request)]);
-    camera.links[0].camera = Offer::Offered;
-    let window = with_camera(Os::Windows, &camera);
-    assert!(contains(&window, "This PC needs the virtual camera first"));
+    assert_eq!(sent(&mut window), [Effect::App(request.clone())]);
     camera.virtual_camera = VirtualCamera::Outdated;
     let mut window = with_camera(Os::Windows, &camera);
     click(&mut window, "Update…");
-    let request = ToApp::InstallVirtualCamera;
     assert_eq!(sent(&mut window), [Effect::App(request)]);
+    camera.busy = true;
+    let mut window = with_camera(Os::Windows, &camera);
+    click(&mut window, "Update…");
+    assert_eq!(sent(&mut window), []);
+    camera.busy = false;
 
     camera.virtual_camera = VirtualCamera::Installed;
     let mut window = with_camera(Os::Windows, &camera);
-    assert!(contains(&window, "choose “Perry Camera” as the camera"));
-    click(&mut window, "Remove…");
-    click(&mut window, "Don’t use");
+    assert!(contains(&window, "choose “Perry Camera”"));
+    click(&mut window, "Stop using");
     let stop = ToApp::StopCameraOf(FP_PC.to_owned());
-    let requests = [ToApp::RemoveVirtualCamera, stop].map(Effect::App);
-    assert_eq!(sent(&mut window), requests);
+    assert_eq!(sent(&mut window), [Effect::App(stop)]);
+    let remove = "Remove the virtual camera…";
+    click(&mut window, "General");
+    click(&mut window, remove);
+    let request = Effect::App(ToApp::RemoveVirtualCamera);
+    assert_eq!(sent(&mut window), [request]);
     camera.busy = true;
     let mut window = with_camera(Os::Windows, &camera);
-    click(&mut window, "Remove…");
+    click(&mut window, "General");
+    click(&mut window, remove);
     assert_eq!(sent(&mut window), []);
     camera.links[0].camera = Offer::InUse;
     let window = with_camera(Os::Windows, &camera);
-    assert!(contains(&window, "A program on this PC is using it."));
+    assert!(shows(&window, "On: a program here is using it"));
     camera.links[0].camera = Offer::Locked;
     let window = with_camera(Os::Windows, &camera);
-    assert!(contains(&window, "that device was locked"));
+    assert!(contains(&window, "because it was locked"));
 }
 
-/// Not a test: like `window_shots`, the camera.
+/// Not a test: like `window_shots`, a Mac and a PC that share everything.
 #[test]
 #[ignore = "draws pictures to look at"]
-fn camera_shots() {
+fn shared_shots() {
     let dir = std::env::var("PERRY_SHOTS").expect("PERRY_SHOTS is a directory");
-    let link = CameraLink {
-        device: FP_PC.to_owned(),
-        camera: Offer::Offered,
-        films: true,
-        virtual_camera: VirtualCamera::Installed,
-    };
-    let camera = Camera {
-        offered_to: Some(FP_PC.to_owned()),
-        links: vec![link],
-        virtual_camera: VirtualCamera::Installed,
-        ..Default::default()
-    };
     for os in [Os::Mac, Os::Windows] {
-        let image = with_camera(os, &camera).render().unwrap();
-        image.save(format!("{dir}/camera-{os:?}.png")).unwrap();
-    }
-}
-
-/// Not a test: like `window_shots`, the sound while it is shared.
-#[test]
-#[ignore = "draws pictures to look at"]
-fn sound_shots() {
-    let dir = std::env::var("PERRY_SHOTS").expect("PERRY_SHOTS is a directory");
-    let link = SoundLink {
-        device: FP_PC.to_owned(),
-        output: Place::Here,
-        heard_there: false,
-        heard_here: true,
-        ..Default::default()
-    };
-    let sound = Sound {
-        settings: SoundSettings {
-            shared: true,
-            output: Output::Only(FP_PC.to_owned()),
-            microphone: Some(FP_PC.to_owned()),
-        },
-        links: vec![link],
-        ..Default::default()
-    };
-    for os in [Os::Mac, Os::Windows] {
-        let looks = [
-            ("off", Theme::Dark, false, [1100., 900.]),
-            ("on", Theme::Light, true, [1100., 900.]),
-            ("small", Theme::Light, true, [900., 600.]),
+        let is_mac = os == Os::Mac;
+        let sound = Sound {
+            settings: SoundSettings {
+                shared: true,
+                output: Output::Here,
+                microphone: is_mac.then(|| FP_PC.to_owned()),
+            },
+            links: vec![SoundLink {
+                device: FP_PC.to_owned(),
+                output: if is_mac { Place::Here } else { Place::Itself },
+                heard_here: is_mac,
+                microphone: if is_mac {
+                    Offer::Private
+                } else {
+                    Offer::Offered
+                },
+                virtual_microphone: Some(VirtualMicrophone::Steam),
+                ..Default::default()
+            }],
+            virtual_microphone: Some(VirtualMicrophone::Steam),
+            ..Default::default()
+        };
+        let camera = Camera {
+            offered_to: is_mac.then(|| FP_PC.to_owned()),
+            links: vec![CameraLink {
+                device: FP_PC.to_owned(),
+                camera: if is_mac {
+                    Offer::Private
+                } else {
+                    Offer::Offered
+                },
+                virtual_camera: VirtualCamera::Installed,
+                ..Default::default()
+            }],
+            virtual_camera: match is_mac {
+                true => VirtualCamera::Unavailable,
+                false => VirtualCamera::Installed,
+            },
+            ..Default::default()
+        };
+        let pages = [
+            ("devices", Page::Devices),
+            ("audio", Page::Audio),
+            ("input", Page::Input),
+            ("general", Page::General),
         ];
-        for (name, theme, on, size) in looks {
-            let mut model = known(os, None, &[(FP_PC, "DESKTOP-4F7K2")]);
-            let mut sound = sound.clone();
-            let link = &mut sound.links[0];
-            if on {
-                (link.listens, link.microphone) = (true, Offer::InUse);
-                sound.virtual_microphone = Some(VirtualMicrophone::BlackHole);
+        for ((name, page), theme) in pages
+            .into_iter()
+            .flat_map(|p| [Theme::Light, Theme::Dark].map(|t| (p, t)))
+        {
+            let other = if is_mac {
+                "DESKTOP-4F7K2"
             } else {
-                link.virtual_microphone = Some(VirtualMicrophone::Steam);
-                link.microphone = Offer::Private;
-            }
-            model.app(with_status(os, |status| status.sound = Some(sound)));
-            model.page = Page::Audio;
+                "MacBook Air"
+            };
+            let mut model = known(os, None, &[(FP_PC, other)]);
+            model.event(FrontendEvent::Deleted(2), Instant::now(), &mut vec![]);
+            let (sound, camera) = (sound.clone(), camera.clone());
+            model.app(with_status(os, |status| {
+                (status.sound, status.camera) = (Some(sound), Some(camera));
+                status.files = Some(Files::default());
+            }));
+            model.page = page;
             let look = Look {
                 theme,
-                size,
                 ..Default::default()
             };
-            let image = open_as(model, &look).render().unwrap();
-            let file = format!("{dir}/sound-{os:?}-{name}.png");
+            let mut window = open_as(model, &look);
+            let image = window.render().unwrap();
+            let file = format!("{dir}/shared-{os:?}-{name}-{theme:?}.png");
             image.save(file).unwrap();
         }
     }
@@ -1687,6 +1761,9 @@ fn window_shots() {
             for (what, own) in [("rename", None), ("rename-back", Some(own))] {
                 let look = sized([1100., 760.]);
                 let mut window = open_as(known(os, own, &[(FP_PC, "Studio")]), &look);
+                let this = if os == Os::Mac { "This Mac" } else { "This PC" };
+                control(&window, this).click_accesskit();
+                window.run();
                 control(&window, "Rename…").click_accesskit();
                 window.run();
                 save(&mut window, &name(what));
@@ -1801,11 +1878,15 @@ fn window_shots() {
     }
     shoot("state-empty", model, Page::Devices, &look);
 
-    let dialogs: [(&str, &[&str]); 4] = [
-        ("dialog-add", &["Add device…"]),
-        ("dialog-disallow", &["Remove Office PC…"]),
-        ("menu-device", &["More for office-pc"]),
-        ("dialog-edit", &["More for 192.0.2.31", "Change address…"]),
+    let dialogs: [(&str, &[&str]); 5] = [
+        ("dialog-add", &["Above this Mac: empty", "Add a device…"]),
+        ("menu-place", &["Above this Mac: empty"]),
+        ("dialog-disallow", &["Don’t allow Office PC…"]),
+        ("this-computer", &["This Mac"]),
+        (
+            "dialog-edit",
+            &["192.0.2.31, not in use", "Change address…"],
+        ),
     ];
     for (name, clicks) in dialogs {
         for (suffix, theme) in [("light", Theme::Light), ("dark", Theme::Dark)] {

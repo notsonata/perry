@@ -20,9 +20,10 @@ pub enum Page {
     #[default]
     Devices,
     Input,
+    /// and cameras
     Audio,
-    Camera,
     General,
+    /// part of General
     Logs,
 }
 
@@ -286,6 +287,19 @@ pub enum Place {
     Elsewhere,
 }
 
+/// One choice for the sound of all devices, for the menu.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Listen {
+    /// each device plays its own
+    Apart,
+    /// this computer plays everything
+    Here,
+    /// the only other device, with this fingerprint, plays everything
+    On(String),
+    /// each device plays everything
+    Everywhere,
+}
+
 /// Kept by the app. The switch is not offered to other programs or devices; the output can
 /// also be chosen on the other devices that share sound.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -483,6 +497,37 @@ impl Sound {
         }
         outputs.push((Output::Everywhere, true));
         outputs
+    }
+
+    /// What can be chosen for all devices at once. Nothing while there is no other one, or none
+    /// may share.
+    pub fn listens(&self) -> Vec<Listen> {
+        if !self.settings.shared || self.links.is_empty() {
+            return vec![];
+        }
+        let mut all = vec![Listen::Apart, Listen::Here];
+        // a device cannot be told to play its sound on a third one
+        if let [only] = &self.links[..] {
+            all.push(Listen::On(only.device.clone()));
+        }
+        all.push(Listen::Everywhere);
+        all
+    }
+
+    /// what that means for this computer and for each of the others
+    pub fn outputs_for(&self, listen: &Listen) -> (Output, Place) {
+        match listen {
+            Listen::Apart => (Output::Here, Place::Itself),
+            Listen::Here => (Output::Here, Place::Here),
+            Listen::On(device) => (Output::Only(device.clone()), Place::Itself),
+            Listen::Everywhere => (Output::Everywhere, Place::Everywhere),
+        }
+    }
+
+    /// whether it is like this now
+    pub fn is(&self, listen: &Listen) -> bool {
+        let (own, others) = self.outputs_for(listen);
+        self.settings.output == own && self.links.iter().all(|link| link.output == others)
     }
 
     /// Who can be given the microphone of this computer, where `None` is nobody, and whether

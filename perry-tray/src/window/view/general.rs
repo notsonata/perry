@@ -1,9 +1,9 @@
-//! Clipboard, start, permissions and the rest.
+//! What is set once: sharing, start, what is installed, and help when something is wrong.
 
 use eframe::egui::{Label, RichText, Ui};
 use lan_mouse_ipc::{ClipboardStatus, FrontendRequest};
 use perry_tray::{
-    control::{Files, Status, ToApp, UacHelper},
+    control::{Files, Page, Service, Status, ToApp, UacHelper, VirtualCamera},
     permissions::Permissions,
 };
 
@@ -18,107 +18,170 @@ const PROJECT: &str = "https://github.com/notsonata/perry";
 impl View {
     pub fn general_page(&mut self, ui: &mut Ui) {
         title(ui, "General");
-        self.clipboard(ui);
-        let Some(status) = self.model.status.clone() else {
-            return;
-        };
-        if let Some(files) = &status.files {
-            self.files(ui, files);
-        }
-        self.start(ui, &status);
-        if let Some(helper) = status.uac_helper {
-            self.uac(ui, helper);
-        }
-        if let Some(permissions) = status.permissions {
+        let status = self.model.status.clone();
+        // the one thing here that stops everything
+        let missing = status.as_ref().and_then(|s| s.permissions);
+        if let Some(permissions) = missing.filter(|p| p.missing().is_some()) {
             self.permissions(ui, permissions);
         }
-        theme::caption(ui, "About");
+        self.sharing(ui, status.as_ref().and_then(|s| s.files.as_ref()));
+        let Some(status) = status else {
+            return;
+        };
+        self.start(ui, &status);
+        self.windows(ui, &status);
+        self.trouble_shooting(ui, &status);
+        ui.add_space(8.);
+        let version = concat!("Perry ", env!("CARGO_PKG_VERSION"), " · ");
+        let about = RichText::new(format!("{version}{PROJECT}")).small().weak();
+        ui.add(Label::new(about).selectable(true));
+    }
+
+    fn trouble_shooting(&mut self, ui: &mut Ui, status: &Status) {
+        theme::caption(ui, "If something is wrong");
         theme::group(ui, |ui| {
-            let open = theme::button_width(ui, "Open config file");
-            Row::new("Config file")
-                .note("For settings that are not in this window")
-                .width(open)
+            let restart = "Restart";
+            let running = matches!(
+                status.service,
+                Service::Running | Service::Starting | Service::Failed(_)
+            );
+            if running {
+                let note = "The devices are connected again within seconds.";
+                self.action(ui, ("Restart Perry", note), restart, ToApp::RestartService);
+                theme::line(ui);
+            }
+            let show = "Show logs";
+            let width = theme::button_width(ui, show);
+            Row::new("Logs")
+                .note("What Perry did, to find a problem")
+                .width(width)
                 .show(ui, |ui| {
-                    if theme::button(ui, "Open config file").clicked() {
-                        self.out.push(Effect::App(ToApp::OpenConfig));
+                    if theme::button(ui, show).clicked() {
+                        self.model.page = Page::Logs;
                     }
                 });
             theme::line(ui);
-            theme::cell(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 3.;
-                ui.label(concat!("Perry ", env!("CARGO_PKG_VERSION")));
-                let project = RichText::new(PROJECT).small().weak();
-                ui.add(Label::new(project).selectable(true));
+            let note = "For settings that are not in this window";
+            self.action(
+                ui,
+                ("Config file", note),
+                "Open config file",
+                ToApp::OpenConfig,
+            );
+        });
+    }
+
+    /// what is installed in the system
+    fn windows(&mut self, ui: &mut Ui, status: &Status) {
+        let camera = status.camera.as_ref();
+        let camera = camera.filter(|c| c.virtual_camera == VirtualCamera::Installed);
+        if status.uac_helper.is_none() && camera.is_none() {
+            return;
+        }
+        theme::caption(ui, "Windows");
+        theme::group(ui, |ui| {
+            if let Some(helper) = status.uac_helper {
+                self.uac(ui, helper);
+            }
+            let Some(camera) = camera else {
+                return;
+            };
+            if status.uac_helper.is_some() {
+                theme::line(ui);
+            }
+            let button = "Remove…";
+            let width = theme::button_width(ui, button);
+            let note = "Programs use the camera of another device through it.";
+            let row = Row::new("Virtual camera").note(note).width(width);
+            row.show(ui, |ui| {
+                ui.add_enabled_ui(!camera.busy, |ui| {
+                    let response = theme::button(ui, button);
+                    theme::name(ui, &response, "Remove the virtual camera…");
+                    if response.clicked() {
+                        self.out.push(Effect::App(ToApp::RemoveVirtualCamera));
+                    }
+                });
             });
+        });
+    }
+
+    /// what goes from one device to the other, apart from sound
+    fn sharing(&mut self, ui: &mut Ui, files: Option<&Files>) {
+        let status = self.model.ready().and_then(|r| r.clipboard);
+        let clipboard = status != Some(ClipboardStatus::Unsupported);
+        if !clipboard && files.is_none() {
+            return;
+        }
+        theme::caption(ui, "Sharing");
+        theme::group(ui, |ui| {
+            if clipboard {
+                self.clipboard(ui);
+            }
+            if let Some(files) = files {
+                if clipboard {
+                    theme::line(ui);
+                }
+                self.files(ui, files);
+            }
         });
     }
 
     fn clipboard(&mut self, ui: &mut Ui) {
         let status = self.model.ready().and_then(|r| r.clipboard);
-        if status == Some(ClipboardStatus::Unsupported) {
-            return;
-        }
-        theme::caption(ui, "Clipboard");
-        theme::group(ui, |ui| {
-            let on = status.is_some_and(|s| s != ClipboardStatus::Disabled);
-            let mut note = "What you copy on one device can be pasted on the other: text, images \
-                            and files. It is sent encrypted, and only to devices you allowed. Files \
-                            that arrive are deleted after a day unless you paste them."
-                .to_owned();
-            if status.is_none() {
-                note.push_str("\nThis can be changed while Perry is running.");
+        let on = status.is_some_and(|s| s != ClipboardStatus::Disabled);
+        let note = match status {
+            None => "This can be changed while Perry is running.",
+            Some(_) => {
+                "Copy on one device and paste on the other: text, images and files. Only devices \
+                 you allowed get it."
             }
-            let title = "Share clipboard";
-            let row = Row::new(title).note(&note).width(TOGGLE.x);
-            row.show(ui, |ui| {
-                ui.add_enabled_ui(status.is_some(), |ui| {
-                    if theme::toggle(ui, on, title).clicked() {
-                        let request = FrontendRequest::ShareClipboard(!on);
-                        self.out.push(Effect::Service(request));
-                    }
-                });
+        };
+        let title = "Share clipboard";
+        let row = Row::new(title).note(note).width(TOGGLE.x);
+        row.show(ui, |ui| {
+            ui.add_enabled_ui(status.is_some(), |ui| {
+                if theme::toggle(ui, on, title).clicked() {
+                    let request = FrontendRequest::ShareClipboard(!on);
+                    self.out.push(Effect::Service(request));
+                }
             });
-            if status == Some(ClipboardStatus::AccessDenied) {
-                theme::line(ui);
-                let note = "What comes from other devices still arrives. To share what you copy here, \
-                            choose “Always Allow” for Perry in System Settings.";
-                self.action(
-                    ui,
-                    ("macOS doesn’t let Perry read the clipboard", note),
-                    "Open Settings…",
-                    ToApp::GrantClipboard,
-                );
-            }
-            let files = self.model.status.as_ref().and_then(|s| s.files.as_ref());
-            let problem = files.and_then(|files| files.problem.as_ref());
-            if let Some(problem) = problem.filter(|_| on) {
-                theme::line(ui);
-                Row::new("Only short texts can be pasted right now")
-                    .note(problem)
-                    .show(ui, |_| {});
-            }
         });
+        if status == Some(ClipboardStatus::AccessDenied) {
+            theme::line(ui);
+            let note = "What comes from other devices still arrives. To share what you copy here, \
+                        choose “Always Allow” for Perry in System Settings.";
+            self.action(
+                ui,
+                ("macOS doesn’t let Perry read the clipboard", note),
+                "Open Settings…",
+                ToApp::GrantClipboard,
+            );
+        }
+        let files = self.model.status.as_ref().and_then(|s| s.files.as_ref());
+        let problem = files.and_then(|files| files.problem.as_ref());
+        if let Some(problem) = problem.filter(|_| on) {
+            theme::line(ui);
+            Row::new("Only short texts can be pasted right now")
+                .note(problem)
+                .show(ui, |_| {});
+        }
     }
 
     fn files(&mut self, ui: &mut Ui, files: &Files) {
-        theme::caption(ui, "Files");
-        theme::group(ui, |ui| {
-            let title = "Drag files between devices";
-            let note = "Hold files at the edge where the other device is, and go on there. This \
-                        has to be on there, too.";
-            Row::new(title).note(note).width(TOGGLE.x).show(ui, |ui| {
-                if theme::toggle(ui, files.enabled, title).clicked() {
-                    self.out
-                        .push(Effect::App(ToApp::SetDragFiles(!files.enabled)));
-                }
-            });
-            if let Some(problem) = files.problem.as_ref().filter(|_| files.enabled) {
-                theme::line(ui);
-                Row::new("No files can be dragged right now")
-                    .note(problem)
-                    .show(ui, |_| {});
+        let title = "Drag files between devices";
+        let note = "Drag them over the edge of the screen. Turn this on on both.";
+        Row::new(title).note(note).width(TOGGLE.x).show(ui, |ui| {
+            if theme::toggle(ui, files.enabled, title).clicked() {
+                let request = ToApp::SetDragFiles(!files.enabled);
+                self.out.push(Effect::App(request));
             }
         });
+        if let Some(problem) = files.problem.as_ref().filter(|_| files.enabled) {
+            theme::line(ui);
+            Row::new("No files can be dragged right now")
+                .note(problem)
+                .show(ui, |_| {});
+        }
     }
 
     /// something that needs attention, with the button that helps
@@ -162,42 +225,38 @@ impl View {
     }
 
     fn uac(&mut self, ui: &mut Ui, helper: UacHelper) {
-        theme::caption(ui, "Administrator prompts");
-        theme::group(ui, |ui| {
-            let title = "Allow input on UAC prompts";
-            let note = "Lets the device that controls this PC also answer UAC prompts and use \
-                        administrator windows.\nThat device, and any program running under your \
-                        account, can then get administrator rights by clicking Yes. Leave this \
-                        off if you share this PC with people you don’t trust.";
-            Row::new(title).note(note).width(TOGGLE.x).show(ui, |ui| {
-                ui.add_enabled_ui(!helper.busy, |ui| {
-                    if theme::toggle(ui, helper.installed, title).clicked() {
-                        let message = if helper.installed {
-                            ToApp::RemoveUacHelper
-                        } else {
-                            ToApp::InstallUacHelper
-                        };
-                        self.out.push(Effect::App(message));
-                    }
-                });
+        let title = "Allow input on UAC prompts";
+        let note = "The device that controls this PC can also answer administrator prompts. Any \
+                    program under your account could then do so, too: leave it off if you share \
+                    this PC with people you don’t trust.";
+        Row::new(title).note(note).width(TOGGLE.x).show(ui, |ui| {
+            ui.add_enabled_ui(!helper.busy, |ui| {
+                if theme::toggle(ui, helper.installed, title).clicked() {
+                    let message = if helper.installed {
+                        ToApp::RemoveUacHelper
+                    } else {
+                        ToApp::InstallUacHelper
+                    };
+                    self.out.push(Effect::App(message));
+                }
             });
-            if helper.busy {
-                theme::line(ui);
-                theme::cell(ui, |ui| ui.weak("Waiting for Windows…"));
-            } else if helper.installed && !helper.running {
-                theme::line(ui);
-                self.action(
-                    ui,
-                    (
-                        "The helper is installed but not running",
-                        "Until it is repaired, UAC prompts only accept this PC’s own mouse and \
-                         keyboard.",
-                    ),
-                    "Repair…",
-                    ToApp::InstallUacHelper,
-                );
-            }
         });
+        if helper.busy {
+            theme::line(ui);
+            theme::cell(ui, |ui| ui.weak("Waiting for Windows…"));
+        } else if helper.installed && !helper.running {
+            theme::line(ui);
+            self.action(
+                ui,
+                (
+                    "The helper is installed but not running",
+                    "Until it is repaired, UAC prompts only accept this PC’s own mouse and \
+                     keyboard.",
+                ),
+                "Repair…",
+                ToApp::InstallUacHelper,
+            );
+        }
     }
 
     fn permissions(&mut self, ui: &mut Ui, permissions: Permissions) {

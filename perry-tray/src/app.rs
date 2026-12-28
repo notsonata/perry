@@ -13,7 +13,9 @@ use lan_mouse_ipc::{FrontendEvent, FrontendRequest};
 #[cfg(windows)]
 use perry_tray::uac_helper;
 use perry_tray::{
-    control::{CAMERA_AVAILABLE, FILES_AVAILABLE, Page, SOUND_AVAILABLE, SoundSettings, ToApp},
+    control::{
+        CAMERA_AVAILABLE, FILES_AVAILABLE, Listen, Page, SOUND_AVAILABLE, SoundSettings, ToApp,
+    },
     icon::{IconState, Settle, icon_state},
     menu::{Action, menu_model},
     paths,
@@ -651,6 +653,17 @@ impl App {
         self.media.set(self.settings.sound.clone());
     }
 
+    /// where the sound of all devices is played
+    fn listen(&mut self, listen: &Listen) {
+        let sound = self.state.sound();
+        let (own, others) = sound.outputs_for(listen);
+        let devices: Vec<_> = sound.links.iter().map(|l| l.device.clone()).collect();
+        self.set_sound(|sound| sound.output = own);
+        for device in devices {
+            self.media.choose(device, others);
+        }
+    }
+
     fn offer_camera(&mut self, to: Option<String>) {
         let to = to.filter(|_| CAMERA_AVAILABLE);
         self.change_settings(|settings| settings.camera = to.clone());
@@ -921,15 +934,9 @@ impl App {
             Action::GrantAccessibility => platform::open_accessibility_settings(),
             Action::GrantInputMonitoring => platform::open_input_monitoring_settings(),
             Action::GrantClipboard => platform::open_clipboard_settings(),
-            Action::ShareClipboard(enabled) => {
-                self.request(FrontendRequest::ShareClipboard(enabled));
-            }
-            Action::PlaySoundOn(output) => self.set_sound(|sound| sound.output = output),
-            Action::PlaySoundOf(device, place) => self.media.choose(device, place),
-            Action::OfferMicrophone(device) => self.set_sound(|sound| sound.microphone = device),
-            Action::StopMicrophoneOf(device) => self.media.stop_microphone_of(device),
-            Action::OfferCamera(device) => self.offer_camera(device),
-            Action::StopCameraOf(device) => self.media.stop_camera_of(device),
+            Action::Listen(listen) => self.listen(&listen),
+            Action::StopMicrophone => self.set_sound(|sound| sound.microphone = None),
+            Action::StopCamera => self.offer_camera(None),
             Action::SetActive(handle, active) => {
                 self.request(FrontendRequest::Activate(handle, active));
             }

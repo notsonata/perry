@@ -296,11 +296,13 @@ To check on both machines: a button of the taskbar and its preview, a link or a 
 - **Files**: perry-tray/src/{cover/,app.rs}, input-capture/src/macos.rs
 - **Status**: Done, confirmed by the user on 2026-12-27
 
-### [P1] A short menu
+### [P1] A short menu, and settings with an order
 
-One status line, the devices by name, and submenus for sound and the microphone. Restart and the logs appear only when something is wrong. A microphone in use stays visible at the top level (ADR 0007).
+Asked for 2026-12-29: the menu was still too full, and the settings repeated it without an order. Design: [ADR 0005](decisions/0005-menu-and-settings-window.md), item 9.
 
-- **Files**: perry-tray/src/{menu,tray}.rs
+To check on both machines: put the other device at another side, by a click and by dragging, and cross over there; the choice under "Sound" in the menu; the dropdowns under Audio & camera; that a microphone or camera that is on can be stopped from the menu.
+
+- **Files**: perry-tray/src/{menu,app,control}.rs, perry-tray/src/window/
 - **Status**: Being tested
 
 ### [P1] Everything in the clipboard, in both directions

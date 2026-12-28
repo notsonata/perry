@@ -6,7 +6,7 @@ use eframe::egui::{
     self, Align, ComboBox, FontId, Frame, Label, Layout, RichText, ScrollArea, Stroke, TextEdit,
     TextFormat, Ui, text::LayoutJob, vec2,
 };
-use perry_tray::control::{Status, ToApp};
+use perry_tray::control::{Page, Status, ToApp};
 
 use super::{View, title};
 use crate::window::{
@@ -60,7 +60,14 @@ const LEVELS: [(Level, &str); 4] = [
 
 impl View {
     pub fn logs_page(&mut self, ui: &mut Ui) {
-        title(ui, "Logs");
+        ui.horizontal(|ui| {
+            let back = theme::button(ui, "‹");
+            theme::name(ui, &back, "Back to General");
+            if back.clicked() {
+                self.model.page = Page::General;
+            }
+            title(ui, "Logs");
+        });
         ui.add_space(2.);
         self.log_filter(ui);
         ui.add_space(2.);

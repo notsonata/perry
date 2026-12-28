@@ -6,7 +6,7 @@
 
 ## Decision
 
-1. **Offered where it is, to one device.** "Use this Mac's microphone on" on the Audio page and in Perry's menu, "No other device" at first. "Share audio" has to be on at both ends. The other device can only say that it does not want the microphone any more, which sets this back; it can never turn it on.
+1. **Offered where it is, to one device.** "This Mac, shared with" under Microphones on the page Audio & camera, "No one" at first. "Share audio" has to be on at both ends. The other device can only say that it does not want the microphone any more, which sets this back; it can never turn it on.
 2. **The real microphone is only open while a program there listens** to the virtual one. So it does not have to be turned on and off for each call, the light of the system shows when somebody can hear, and programs that only play do not count.
    - On the Mac: a process with a running input on BlackHole, from the process objects of Core Audio.
    - On Windows: an active session of the virtual microphone's recording side. It appears within about 60 ms and ends within 80.

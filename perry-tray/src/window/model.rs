@@ -466,26 +466,54 @@ impl Model {
     }
 
     /// the device that is on at this side; the service turns it off for another one
-    pub fn device_at(&self, position: Position, except: Option<ClientHandle>) -> Option<&Device> {
+    fn device_at(&self, position: Position) -> Option<ClientHandle> {
         let devices = self.ready()?.devices.as_ref()?;
         let mut at = devices
             .iter()
-            .filter(|(h, d)| d.state.active && d.config.pos == position && Some(**h) != except);
-        at.next().map(|(_, device)| device)
+            .filter(|(_, d)| d.state.active && d.config.pos == position);
+        at.next().map(|(handle, _)| *handle)
     }
 
-    /// where a new device is most likely to be
-    pub fn free_position(&self) -> Position {
+    pub fn is_free(&self, position: Position) -> bool {
+        self.device_at(position).is_none()
+    }
+
+    /// Use this device, at this side. The one that is there takes its place, if it had one.
+    pub fn place(&self, handle: ClientHandle, position: Position, out: &mut Vec<Effect>) {
+        let devices = self.ready().and_then(|r| r.devices.as_ref());
+        let Some(device) = devices.and_then(|d| d.get(&handle)) else {
+            return;
+        };
+        let (active, from) = (device.state.active, device.config.pos);
+        let other = self.device_at(position).filter(|other| *other != handle);
+        let mut send = |request| out.push(Effect::Service(request));
+        if from != position {
+            send(FrontendRequest::UpdatePosition(handle, position));
+        }
+        if !active {
+            send(FrontendRequest::Activate(handle, true));
+        } else if let Some(other) = other {
+            // the service has turned it off
+            send(FrontendRequest::UpdatePosition(other, from));
+            send(FrontendRequest::Activate(other, true));
+        }
+    }
+
+    /// Use this device or not. It comes back where it was, or where nothing is.
+    pub fn switch(&self, handle: ClientHandle, on: bool, out: &mut Vec<Effect>) {
+        let devices = self.ready().and_then(|r| r.devices.as_ref());
+        let was = devices.and_then(|d| d.get(&handle)).map(|d| d.config.pos);
         let order = [
             Position::Right,
             Position::Left,
             Position::Top,
             Position::Bottom,
         ];
-        let free = order
-            .into_iter()
-            .find(|p| self.device_at(*p, None).is_none());
-        free.unwrap_or(Position::Right)
+        let mut free = was.into_iter().chain(order).filter(|p| self.is_free(*p));
+        match free.next().or(was) {
+            Some(position) if on => self.place(handle, position, out),
+            _ => out.push(Effect::Service(FrontendRequest::Activate(handle, on))),
+        }
     }
 
     pub fn problem(&self) -> Option<Problem> {

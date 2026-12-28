@@ -228,24 +228,67 @@ fn connections() {
     assert_eq!(d.connection(), Connection::Connected);
 }
 
+fn placed(model: &Model, handle: u64, position: Position) -> Vec<Effect> {
+    let mut out = vec![];
+    model.place(handle, position, &mut out);
+    out
+}
+
+fn switched(model: &Model, handle: u64, on: bool) -> Vec<Effect> {
+    let mut out = vec![];
+    model.switch(handle, on, &mut out);
+    out
+}
+
 #[test]
-fn a_new_device_is_suggested_where_there_is_room() {
+fn a_device_is_placed() {
+    use FrontendRequest::{Activate, UpdatePosition};
+    // 1 is used on the right, 2 is not used and was on the left
     let mut model = ready(Os::Mac);
-    // the one on the right is on
-    assert_eq!(model.free_position(), Position::Left);
-    assert_eq!(
-        model
-            .device_at(Position::Right, None)
-            .map(|d| model.name(d)),
-        Some("office-pc".to_owned())
-    );
-    assert!(model.device_at(Position::Right, Some(1)).is_none());
-    model.event(
-        FrontendEvent::Enumerate(vec![]),
-        Instant::now(),
-        &mut vec![],
-    );
-    assert_eq!(model.free_position(), Position::Right);
+    let to = |requests: &[FrontendRequest]| {
+        let effects = requests.iter().cloned().map(Effect::Service);
+        effects.collect::<Vec<_>>()
+    };
+    let top = Position::Top;
+    assert_eq!(placed(&model, 1, top), to(&[UpdatePosition(1, top)]));
+    assert_eq!(placed(&model, 1, Position::Right), []);
+    assert_eq!(placed(&model, 9, top), [], "it is gone");
+    // the place decides whether it is used
+    let left = Position::Left;
+    assert_eq!(placed(&model, 2, left), to(&[Activate(2, true)]));
+    let right = Position::Right;
+    let requests = [UpdatePosition(2, right), Activate(2, true)];
+    assert_eq!(placed(&model, 2, right), to(&requests));
+
+    // two that are used swap: the service turns off the one that was there
+    let laptop = device("laptop", left, true);
+    let on = FrontendEvent::State(2, laptop.config, laptop.state);
+    model.event(on, Instant::now(), &mut vec![]);
+    let requests = [
+        UpdatePosition(1, left),
+        UpdatePosition(2, right),
+        Activate(2, true),
+    ];
+    assert_eq!(placed(&model, 1, left), to(&requests));
+}
+
+#[test]
+fn a_device_that_is_switched_on_takes_no_place_away() {
+    use FrontendRequest::{Activate, UpdatePosition};
+    let mut model = ready(Os::Mac);
+    let to = |requests: &[FrontendRequest]| {
+        let effects = requests.iter().cloned().map(Effect::Service);
+        effects.collect::<Vec<_>>()
+    };
+    assert_eq!(switched(&model, 1, false), to(&[Activate(1, false)]));
+    // where it was
+    assert_eq!(switched(&model, 2, true), to(&[Activate(2, true)]));
+    let laptop = device("laptop", Position::Right, false);
+    let off = FrontendEvent::State(2, laptop.config, laptop.state);
+    model.event(off, Instant::now(), &mut vec![]);
+    let left = Position::Left;
+    let requests = [UpdatePosition(2, left), Activate(2, true)];
+    assert_eq!(switched(&model, 2, true), to(&requests));
 }
 
 #[test]

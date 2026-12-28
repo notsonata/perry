@@ -26,6 +26,12 @@
    - A device that is switched off in Perry cannot be chosen. Connecting to it would also start to share the clipboard with it.
    The last sync (with whom, when, what failed) is shown above the service's state on both sides, also if the window is opened later (`FrontendEvent::LastSync`, kept until the service ends, shown for 12 hours). The dialog closes when all has worked.
 
+9. **Each setting has one place** (2026-12-29, replaces the lists in 1 and 3). The user found the menu too full, and settings that repeated it hard to follow.
+   - The menu has only what is used every day: the status, one choice for the sound of all devices, "Settings…", Stop and Quit. A microphone or camera that is on is shown with a way to stop it (ADR 0007). Switches per device appear only if there is something to choose, Restart and the logs only if something is wrong. The clipboard, and who may use a microphone or camera, are in the window only.
+   - Pages: Devices, Audio & camera, Mouse & keyboard, General. Logs belong to General. Stop is on all of them, Restart in General and wherever something is wrong.
+   - Devices is a grid like the desk: this computer in the middle, a place at each side. A device is chosen for a place or dragged to it, and two devices change places. Below is all about the one that is selected, once. A device that is not used has no place.
+   - A computer shows only what it can use or decide. Permissions appear while one is missing, the camera once another device can use it, and the virtual camera once a camera is offered.
+
 ## Consequences
 
 - `perry` grows by the GUI toolkit, also for those who never open the window. The menu's process does not initialise it.

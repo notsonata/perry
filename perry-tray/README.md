@@ -51,16 +51,20 @@ the terminal.
 The same on both systems, from one model (`src/menu.rs`); see
 [ADR 0005](../docs/decisions/0005-menu-and-settings-window.md):
 
-- A status line, and one for the connection: "Controlling …", "Connected to …" or "No
-  device connected". The connection line is left out when it cannot be told, for example for
-  connections made before Perry connected to a running daemon. The daemon does not report
-  when its own connections begin or end, so it is asked for the device list every 5 s.
+- One status line: "Controlling …", "Connected to …", "Not connected to …", or what is wrong.
+  The daemon does not report when its own connections begin or end, so it is asked for the
+  device list every 5 s.
 - When needed: the last problem, missing permissions, "Relaunch Perry", access to the
   clipboard, "Approve new device …", and "Try again" for a daemon Perry cannot restart.
-- A switch per device, by its name ([ADR 0006](../docs/decisions/0006-device-names.md)), and
-  "Share clipboard text". Without a device: "Set up a device…".
-- "Start", or "Stop" and "Restart"; none of them for a daemon Perry did not start.
-- "Settings…", "Logs…", "Quit Perry".
+- While a microphone or camera is used: which, by whom, and "Stop sharing …".
+- With several devices, or one that is off: a switch per device, by its name
+  ([ADR 0006](../docs/decisions/0006-device-names.md)). Without a device: "Set up a device…".
+- "Sound": where the sound of all devices is played, while audio is shared.
+- "Settings…", "Start" or "Stop" (neither for a daemon Perry did not start), "Quit Perry".
+  "Restart" and "Logs…" only while something is wrong.
+
+Everything else is in the settings window. A setting is in one of the two, not in both; only
+the sound is, as one choice for all here and for each device there.
 
 ## Settings window
 
@@ -69,6 +73,14 @@ stdin and stdout (`src/control.rs`). `src/window_host.rs` is the app's side. The
 window at most. It is told the status first and after every change. If it does not read, only
 the latest status is kept for it. On Quit its input is closed, and it is killed if it has not
 ended after 1 s. Its stderr goes to `perry.log`.
+
+- **Devices**: a grid with this computer in the middle and a place at each side
+  (`src/window/view/arrange.rs`). A click on a place chooses the device for it, or it is dragged
+  there; two devices change places. Below is what belongs to the selected one.
+- **Audio & camera**: a row per device and one choice in it. What only the other computer can
+  decide is said, without a control.
+- **Mouse & keyboard**: how this computer reacts while it is controlled.
+- **General**: clipboard and files, startup, what is installed in Windows, restart, logs.
 
 ## Behavior
 
