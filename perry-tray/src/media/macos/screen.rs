@@ -126,7 +126,7 @@ impl Viewers {
             is_on: false,
             known,
             was_tried: false,
-            ask_patiently: now,
+            ask_patiently: now + ASK_PATIENTLY,
             ask_patiently_after: ASK_PATIENTLY,
             changes: 0,
             ask: now,
