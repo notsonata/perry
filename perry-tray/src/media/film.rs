@@ -1,4 +1,4 @@
-//! Sends the pictures of the camera to the device that uses it.
+//! Sends the pictures of the camera to the devices that use it, to each in its own size and rate.
 
 use std::{
     sync::{
@@ -23,7 +23,7 @@ pub struct Take {
     pub bits_per_second: u32,
 }
 
-/// what the camera gives its pictures to
+/// one device that gets the pictures of the camera
 pub struct Film {
     connection: Connection,
     runtime: Handle,
@@ -77,11 +77,6 @@ impl Film {
         }
     }
 
-    /// at first
-    pub fn bits_per_second(&self) -> u32 {
-        self.state().pace.bits()
-    }
-
     pub fn needs_whole(&self) {
         self.state().whole = true;
     }
@@ -129,6 +124,114 @@ impl Film {
         match stream.stopped().await {
             Ok(None) => Some(()),
             _ => None,
+        }
+    }
+}
+
+/// Who gets the pictures of the camera, which can change meanwhile.
+#[derive(Default)]
+pub struct Audience(Mutex<Vec<Arc<Film>>>);
+
+impl Audience {
+    pub fn set(&self, films: Vec<Arc<Film>>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = films;
+    }
+
+    pub fn films(&self) -> Vec<Arc<Film>> {
+        let films = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        films.clone()
+    }
+
+    /// The largest that is wanted, for the camera. The encoders make it smaller for the others.
+    pub fn size(&self) -> Size {
+        let sizes = self.films().into_iter().map(|film| film.size());
+        sizes.max_by_key(|size| size.height).unwrap_or(Size::ALL[0])
+    }
+}
+
+/// is given each picture, in order, from any thread
+pub type Done = Box<dyn Fn(Encoded) + Send + Sync>;
+
+/// makes H.264 of the pictures of the camera, in this size
+pub trait Encode: Sized {
+    /// as the camera gives it, in any size
+    type Picture: ?Sized;
+
+    fn start(size: Size, bits_per_second: u32, done: Done) -> Result<Self, String>;
+    fn set_rate(&mut self, bits_per_second: u32) -> Result<(), String>;
+    /// `whole`: so that it can be shown without the ones before
+    fn encode(&mut self, picture: &Self::Picture, whole: bool) -> Result<(), String>;
+}
+
+/// one encoder for each device that gets the pictures
+pub struct Encoders<E> {
+    audience: Arc<Audience>,
+    all: Vec<One<E>>,
+}
+
+struct One<E> {
+    film: Arc<Film>,
+    size: Size,
+    bits_per_second: u32,
+    encoder: E,
+}
+
+impl<E: Encode> Encoders<E> {
+    pub fn new(audience: Arc<Audience>) -> Self {
+        let all = Vec::new();
+        Self { audience, all }
+    }
+
+    /// For each picture of the camera. It is an error if none can be encoded at all.
+    pub fn encode(&mut self, picture: &E::Picture) -> Result<(), String> {
+        let films = self.audience.films();
+        self.all.retain(|one| {
+            let mut films = films.iter();
+            films.any(|film| Arc::ptr_eq(film, &one.film) && film.size() == one.size)
+        });
+        for film in films {
+            let Some(take) = film.take() else {
+                continue;
+            };
+            let known = (self.all.iter()).position(|one| Arc::ptr_eq(&one.film, &film));
+            let at = match known {
+                Some(at) => at,
+                None => {
+                    self.all.push(One::start(film, take.bits_per_second)?);
+                    self.all.len() - 1
+                }
+            };
+            self.all[at].encode(picture, take);
+        }
+        Ok(())
+    }
+}
+
+impl<E: Encode> One<E> {
+    fn start(film: Arc<Film>, bits_per_second: u32) -> Result<Self, String> {
+        let size = film.size();
+        let done: Done = Box::new({
+            let film = film.clone();
+            move |encoded| film.send(size, encoded)
+        });
+        Ok(Self {
+            encoder: E::start(size, bits_per_second, done)?,
+            film,
+            size,
+            bits_per_second,
+        })
+    }
+
+    fn encode(&mut self, picture: &E::Picture, take: Take) {
+        let bits_per_second = take.bits_per_second;
+        if std::mem::replace(&mut self.bits_per_second, bits_per_second) != bits_per_second {
+            log::info!("the camera gets {} kbit/s", bits_per_second / 1000);
+            if let Err(e) = self.encoder.set_rate(bits_per_second) {
+                log::warn!("{e}");
+            }
+        }
+        if let Err(e) = self.encoder.encode(picture, take.whole) {
+            log::warn!("{e}");
         }
     }
 }

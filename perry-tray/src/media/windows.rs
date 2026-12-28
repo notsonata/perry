@@ -20,7 +20,7 @@ use std::{
     time::Duration,
 };
 
-use perry_tray::control::VirtualCamera;
+use perry_tray::control::{CamerasHere, VirtualCamera};
 use sound_stream::{Frame, RATE};
 use tokio::runtime::Handle;
 use windows::Win32::{
@@ -47,12 +47,17 @@ use windows::Win32::{
 };
 use windows_core::{HRESULT, IUnknown, Interface, PCWSTR, Ref, implement};
 
-use super::system::{Control, Fill, Heard, Running, Show, System, Trouble, Watch, run};
+use super::{
+    film::Audience,
+    system::{Control, Fill, Heard, Running, Show, System, Trouble, Watch, WatchCameras, run},
+};
 
 /// how long the system may take to begin
 const BEGIN: Duration = Duration::from_secs(5);
 /// How often to look whether it has to end. The sound itself wakes it.
 const LOOK: Duration = Duration::from_millis(100);
+/// how often to look whether there is a camera, or the virtual one was installed
+const LOOK_AT_CAMERAS: Duration = Duration::from_secs(2);
 /// what the system may hold back at most, in units of 100 ns
 const BUFFER: i64 = 200_000;
 /// what is recorded: [`Frame`]s
@@ -111,8 +116,30 @@ impl System for Windows {
         microphone::is_locked()
     }
 
-    fn virtual_camera(&self) -> VirtualCamera {
-        virtual_camera()
+    fn film(&self, _: Arc<Audience>, trouble: Trouble) -> Running {
+        run("filming", trouble, |_| {
+            Err("it cannot be shared from Windows yet".to_owned())
+        })
+    }
+
+    fn ask_to_film(&self) {}
+
+    fn watch_cameras(&self, report: WatchCameras) -> Running {
+        run("watching the cameras", Box::new(|_| {}), move |control| {
+            let mut last = None;
+            loop {
+                let here = CamerasHere {
+                    is_there: false,
+                    virtual_camera: virtual_camera(),
+                };
+                if last.replace(here) != Some(here) {
+                    report(here);
+                }
+                if control.stopped_within(LOOK_AT_CAMERAS) {
+                    return Ok(());
+                }
+            }
+        })
     }
 
     fn show(&self, show: Show, trouble: Trouble) -> Running {

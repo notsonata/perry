@@ -34,8 +34,8 @@ use sound_stream::RATE;
 use objc2_core_audio::AudioObjectID;
 
 use super::{
-    film::Film,
-    system::{Fill, Heard, Running, System, Trouble, Watch, run},
+    film::Audience,
+    system::{Fill, Heard, Running, Show, System, Trouble, Watch, WatchCameras, run},
 };
 
 pub struct Mac;
@@ -107,16 +107,29 @@ impl System for Mac {
         microphone::is_locked()
     }
 
-    fn film(&self, film: Arc<Film>, trouble: Trouble) -> Running {
+    fn film(&self, audience: Arc<Audience>, trouble: Trouble) -> Running {
         run("filming", trouble, move |control| {
             // somebody is in front of it
             let _playing = Playing::new();
-            camera::film(&film, control)
+            camera::film(&audience, control)
         })
     }
 
     fn ask_to_film(&self) {
         let _ = permission::CAMERA.check();
+    }
+
+    fn watch_cameras(&self, report: WatchCameras) -> Running {
+        run("watching the cameras", Box::new(|_| {}), move |control| {
+            camera::watch(&report, control);
+            Ok(())
+        })
+    }
+
+    fn show(&self, _: Show, trouble: Trouble) -> Running {
+        run("the virtual camera", trouble, |_| {
+            Err("there is none for the Mac yet".to_owned())
+        })
     }
 }
 

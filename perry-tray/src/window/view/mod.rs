@@ -2,10 +2,12 @@
 
 mod arrange;
 mod audio;
+mod camera;
 mod devices;
 mod general;
 mod input;
 mod logs;
+mod offers;
 mod sync;
 
 use std::{
@@ -141,24 +143,30 @@ impl View {
                 }
             });
         ui.spacing_mut().item_spacing.y = 2.;
-        let pages: [(Page, theme::Icon, &str); 4] = [
+        let pages: [(Page, theme::Icon, &str); 5] = [
             (Page::Devices, devices_icon, "Devices"),
-            (Page::Audio, audio_icon, "Audio & camera"),
+            (Page::Audio, audio_icon, "Audio"),
+            (Page::Camera, camera_icon, "Camera"),
             (Page::Input, input_icon, "Mouse & keyboard"),
             (Page::General, general_icon, "General"),
         ];
         ui.add_space(4.);
         let status = self.model.status.as_ref();
-        let no_audio = status.is_none_or(|s| s.sound.is_none() && s.camera.is_none());
+        let is_there = |page| match page {
+            Page::Audio => status.is_some_and(|status| status.sound.is_some()),
+            Page::Camera => status.is_some_and(|status| status.camera.is_some()),
+            _ => true,
+        };
+        let pages: Vec<_> = pages
+            .into_iter()
+            .filter(|(page, ..)| is_there(*page))
+            .collect();
         let shown = match self.model.page {
             // it is opened from there
             Page::Logs => Page::General,
             page => page,
         };
         for (page, icon, text) in pages {
-            if page == Page::Audio && no_audio {
-                continue;
-            }
             if theme::sidebar_item(ui, shown == page, icon, text).clicked() {
                 self.model.page = page;
             }
@@ -336,6 +344,7 @@ impl View {
                     Page::Devices => self.devices_page(ui),
                     Page::Input => self.input_page(ui),
                     Page::Audio => self.audio_page(ui),
+                    Page::Camera => self.camera_page(ui),
                     Page::General | Page::Logs => self.general_page(ui),
                 });
                 ui.add_space(16.);
@@ -546,6 +555,15 @@ fn audio_icon(painter: &Painter, rect: Rect, stroke: Stroke) {
         let wave = (-4..=4).map(|i| middle + radius * Vec2::angled(i as f32 * 0.2));
         painter.line(wave.collect(), stroke);
     }
+}
+
+/// one for video, seen from the side
+fn camera_icon(painter: &Painter, rect: Rect, stroke: Stroke) {
+    let body = Rect::from_min_size(rect.min + vec2(0.75, 3.5), vec2(9.75, 9.));
+    painter.rect_stroke(body, 2., stroke, StrokeKind::Middle);
+    let lens = [(10.5, 7.), (15.25, 4.25), (15.25, 11.75), (10.5, 9.)];
+    let lens = lens.map(|(x, y)| rect.min + vec2(x, y)).to_vec();
+    painter.add(Shape::line(lens, stroke));
 }
 
 fn general_icon(painter: &Painter, rect: Rect, stroke: Stroke) {

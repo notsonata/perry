@@ -11,7 +11,7 @@ pub const LIBRARY: &str = "perry_camera.dll";
 pub fn state(registered: Option<u32>, needed: u32) -> VirtualCamera {
     match registered {
         None => VirtualCamera::Missing,
-        Some(version) if version == needed => VirtualCamera::Installed,
+        Some(version) if version == needed => VirtualCamera::Perry,
         Some(_) => VirtualCamera::Outdated,
     }
 }
@@ -48,7 +48,7 @@ mod tests {
         assert_eq!(state(None, 2), VirtualCamera::Missing);
         assert_eq!(state(Some(1), 2), VirtualCamera::Outdated);
         assert_eq!(state(Some(3), 2), VirtualCamera::Outdated);
-        assert_eq!(state(Some(2), 2), VirtualCamera::Installed);
+        assert_eq!(state(Some(2), 2), VirtualCamera::Perry);
     }
 
     #[test]

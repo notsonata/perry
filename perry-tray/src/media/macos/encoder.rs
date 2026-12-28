@@ -33,6 +33,8 @@ use objc2_video_toolbox::{
     kVTScalingMode_Trim, kVTVideoEncoderSpecification_EnableLowLatencyRateControl,
 };
 
+use crate::media::film::{Done as OnEncoded, Encode};
+
 type Done = RcBlock<dyn Fn(i32, VTEncodeInfoFlags, *mut CMSampleBuffer)>;
 
 pub struct Encoder {
@@ -200,6 +202,22 @@ impl Encoder {
     pub fn finish(&self) {
         // SAFETY: a plain call
         unsafe { self.session.complete_frames(kCMTimeInvalid) };
+    }
+}
+
+impl Encode for Encoder {
+    type Picture = CVImageBuffer;
+
+    fn start(size: Size, bits_per_second: u32, done: OnEncoded) -> Result<Self, String> {
+        Self::new(size, bits_per_second, done)
+    }
+
+    fn set_rate(&mut self, bits_per_second: u32) -> Result<(), String> {
+        Self::set_rate(self, bits_per_second)
+    }
+
+    fn encode(&mut self, picture: &CVImageBuffer, whole: bool) -> Result<(), String> {
+        Self::encode(self, picture, whole)
     }
 }
 

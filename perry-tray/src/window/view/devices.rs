@@ -17,7 +17,7 @@ use lan_mouse_ipc::{
 };
 use perry_tray::state::two_lines;
 
-use super::{View, arrange::sentence, audio::capitalized, set_focus, sync::SyncDialog, title};
+use super::{View, arrange::sentence, offers::capitalized, set_focus, sync::SyncDialog, title};
 use crate::window::{
     address::Address,
     model::{Connection, Device, Effect, Identity},

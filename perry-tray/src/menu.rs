@@ -351,7 +351,7 @@ fn use_entries(state: &State) -> Vec<Entry> {
     for link in cameras.iter().filter(|link| link.films) {
         let name = name_of(state, &link.device);
         let text = format!("Camera on: {name} is using it");
-        entries.push(info(Symbol::Camera, text, Page::Audio));
+        entries.push(info(Symbol::Camera, text, Page::Camera));
         entries.push(item(
             Symbol::NoCamera,
             "Stop sharing the camera",
@@ -366,7 +366,7 @@ fn use_entries(state: &State) -> Vec<Entry> {
     for link in cameras.iter().filter(|l| l.camera == Offer::InUse) {
         let name = name_of(state, &link.device);
         let text = format!("Using {name}’s camera");
-        entries.push(info(Symbol::Camera, text, Page::Audio));
+        entries.push(info(Symbol::Camera, text, Page::Camera));
     }
     entries
 }
@@ -483,7 +483,9 @@ mod tests {
     use super::*;
     use crate::permissions::Permissions;
     use crate::{
-        control::{Camera, CameraLink, Output, Place, SoundLink, VirtualCamera},
+        control::{
+            Access, Camera, CameraLink, CameraSettings, Output, Place, SoundLink, VirtualCamera,
+        },
         state::Shared,
     };
 
@@ -949,20 +951,24 @@ mod tests {
         let pc = &menu_text::name("Device ab:cd:ef:01");
         let mut sound = Sound::default();
         sound.settings.shared = true;
-        sound.settings.microphone = Some(PC.to_owned());
+        sound.settings.microphone = Access::Only(PC.to_owned());
         sound.links.push(SoundLink {
             device: PC.to_owned(),
             microphone: Offer::Offered,
             ..Default::default()
         });
         let mut camera = Camera {
-            offered_to: Some(PC.to_owned()),
+            settings: CameraSettings {
+                shared: Some(true),
+                offered_to: Access::Only(PC.to_owned()),
+                ..Default::default()
+            },
             ..Default::default()
         };
         camera.links.push(CameraLink {
             device: PC.to_owned(),
             camera: Offer::Offered,
-            virtual_camera: VirtualCamera::Installed,
+            virtual_camera: VirtualCamera::Perry,
             ..Default::default()
         });
         let mut state = running();

@@ -1,9 +1,9 @@
 //! The camera of this Mac.
 
 use std::{
-    cell::Cell,
+    cell::RefCell,
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicU64, Ordering::Relaxed},
     },
     time::{Duration, Instant},
@@ -28,13 +28,20 @@ use objc2_core_video::{
 };
 use objc2_foundation::{NSDictionary, NSNumber, NSObject, NSObjectProtocol, NSString};
 
+use perry_tray::control::{CamerasHere, VirtualCamera};
+
 use super::{encoder::Encoder, permission};
-use crate::media::{film::Film, system::Control};
+use crate::media::{
+    film::{Audience, Encoders},
+    system::{Control, WatchCameras},
+};
 
 /// how often to look whether it has to end, or another size is wanted
 const LOOK: Duration = Duration::from_millis(100);
 /// how often to look whether there is another camera
 const LOOK_AT_DEVICE: Duration = Duration::from_secs(1);
+/// how often to look whether there is one at all
+const LOOK_AT_CAMERAS: Duration = Duration::from_secs(2);
 /// how long the camera may take to give a picture
 const PATIENCE: Duration = Duration::from_secs(10);
 
@@ -49,26 +56,47 @@ fn camera() -> Result<Retained<AVCaptureDevice>, String> {
     chosen.ok_or_else(|| "this Mac has none".to_owned())
 }
 
+/// Tell whether there is one.
+pub fn watch(report: &WatchCameras, control: &Control) {
+    let mut last = None;
+    loop {
+        let here = CamerasHere {
+            is_there: autoreleasepool(|_| camera().is_ok()),
+            virtual_camera: VirtualCamera::Unavailable,
+        };
+        if last.replace(here) != Some(here) {
+            report(here);
+        }
+        if control.stopped_within(LOOK_AT_CAMERAS) {
+            return;
+        }
+    }
+}
+
 /// Until it has to end, moving along when another camera or size is chosen.
-pub fn film(film: &Arc<Film>, control: &Control) -> Result<(), String> {
+pub fn film(audience: &Arc<Audience>, control: &Control) -> Result<(), String> {
     permission::CAMERA.check()?;
     // `false`: it has to end
-    while autoreleasepool(|_| film_one(film, control))? {}
+    while autoreleasepool(|_| film_one(audience, control))? {}
     Ok(())
 }
 
 /// Returns whether it goes on, with another camera or size.
-fn film_one(film: &Arc<Film>, control: &Control) -> Result<bool, String> {
-    let (device, size) = (camera()?, film.size());
+fn film_one(audience: &Arc<Audience>, control: &Control) -> Result<bool, String> {
+    let (device, size) = (camera()?, audience.size());
     // SAFETY: a plain call
     let id = unsafe { device.uniqueID() };
-    let capture = Capture::start(&device, size, film)?;
+    let capture = Capture::start(&device, size, audience)?;
     log::info!("filming at {} x {}", size.width, size.height);
     let (mut seen, mut last) = (0, Instant::now());
     let mut look = Instant::now() + LOOK_AT_DEVICE;
     loop {
         if control.stopped_within(LOOK) {
             return Ok(false);
+        }
+        let problem = capture.problem.lock();
+        if let Some(problem) = problem.unwrap_or_else(PoisonError::into_inner).take() {
+            return Err(problem);
         }
         let now = capture.pictures.load(Relaxed);
         if now != seen {
@@ -89,7 +117,7 @@ fn film_one(film: &Arc<Film>, control: &Control) -> Result<bool, String> {
             look = Instant::now() + LOOK_AT_DEVICE;
             !is_same()
         };
-        if is_other || film.size() != size {
+        if is_other || audience.size() != size {
             log::info!("another camera or size is wanted");
             return Ok(true);
         }
@@ -103,21 +131,22 @@ struct Capture {
     queue: DispatchRetained<DispatchQueue>,
     /// how many there were
     pictures: Arc<AtomicU64>,
+    /// why they cannot be encoded
+    problem: Arc<Mutex<Option<String>>>,
     _receiver: Retained<Receiver>,
 }
 
 impl Capture {
-    fn start(device: &AVCaptureDevice, size: Size, film: &Arc<Film>) -> Result<Self, String> {
-        let rate = film.bits_per_second();
-        let encoder = Encoder::new(size, rate, {
-            let film = film.clone();
-            move |encoded| film.send(size, encoded)
-        })?;
+    fn start(
+        device: &AVCaptureDevice,
+        size: Size,
+        audience: &Arc<Audience>,
+    ) -> Result<Self, String> {
         let pictures = Arc::new(AtomicU64::new(0));
+        let problem = Arc::<Mutex<_>>::default();
         let receiver = Receiver::new(Inside {
-            film: film.clone(),
-            encoder,
-            rate: Cell::new(rate),
+            encoders: RefCell::new(Encoders::new(audience.clone())),
+            problem: problem.clone(),
             pictures: pictures.clone(),
         });
         let queue = DispatchQueue::new("io.github.notsonata.perry.camera", None);
@@ -160,6 +189,7 @@ impl Capture {
                 output,
                 queue,
                 pictures,
+                problem,
                 _receiver: receiver,
             };
             this.session.startRunning();
@@ -205,10 +235,8 @@ fn limit_rate(device: &AVCaptureDevice) {
 }
 
 struct Inside {
-    film: Arc<Film>,
-    encoder: Encoder,
-    /// of the encoder
-    rate: Cell<u32>,
+    encoders: RefCell<Encoders<Encoder>>,
+    problem: Arc<Mutex<Option<String>>>,
     pictures: Arc<AtomicU64>,
 }
 
@@ -245,18 +273,12 @@ impl Receiver {
             return;
         };
         inside.pictures.fetch_add(1, Relaxed);
-        let Some(take) = inside.film.take() else {
-            return;
-        };
-        let rate = take.bits_per_second;
-        if inside.rate.replace(rate) != rate {
-            log::info!("the camera gets {} kbit/s", rate / 1000);
-            if let Err(e) = inside.encoder.set_rate(rate) {
-                log::warn!("{e}");
-            }
-        }
-        if let Err(e) = inside.encoder.encode(&picture, take.whole) {
-            log::warn!("{e}");
+        // one after the other, so nobody else has it
+        if let Err(e) = inside.encoders.borrow_mut().encode(&picture) {
+            *inside
+                .problem
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(e);
         }
     }
 }

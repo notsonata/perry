@@ -4,8 +4,8 @@
 use std::{io, process::Command};
 
 use perry_tray::control::{
-    Camera, CameraLink, FromMedia, Output, Place, Sound, SoundLink, SoundSettings, ToMedia,
-    VirtualCamera, VirtualMicrophone,
+    Camera, CameraLink, CameraSettings, CamerasHere, Driver, FromMedia, Output, Place, Sound,
+    SoundLink, SoundSettings, ToMedia, VirtualCamera, VirtualMicrophone,
 };
 
 use crate::{
@@ -24,13 +24,25 @@ pub struct MediaHost {
     links: Vec<SoundLink>,
     problem: Option<String>,
     virtual_microphone: Option<VirtualMicrophone>,
-    /// who may use the camera of this computer
-    camera: Option<String>,
+    /// Perry's own
+    driver: Driver,
+    /// it is being installed or removed
+    changing_driver: bool,
+    camera: CameraSettings,
     cameras: Vec<CameraLink>,
     camera_problem: Option<String>,
+    /// as the helper has told
+    here: Option<CamerasHere>,
     virtual_camera: VirtualCamera,
-    /// the virtual camera is being installed or removed
-    changing: bool,
+    /// it is being installed or removed
+    changing_camera: bool,
+}
+
+/// what can be installed for the whole computer
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Installs {
+    Microphone,
+    Camera,
 }
 
 /// what another device has changed about [`SoundSettings`] or the camera
@@ -51,11 +63,14 @@ impl MediaHost {
             links: Vec::new(),
             problem: None,
             virtual_microphone: None,
-            camera: None,
+            driver: Driver::Unavailable,
+            changing_driver: false,
+            camera: CameraSettings::default(),
             cameras: Vec::new(),
             camera_problem: None,
+            here: None,
             virtual_camera: VirtualCamera::Unavailable,
-            changing: false,
+            changing_camera: false,
         }
     }
 
@@ -66,17 +81,22 @@ impl MediaHost {
             links: self.links.clone(),
             problem: problem.map(str::to_owned),
             virtual_microphone: self.virtual_microphone,
+            driver: self.driver,
+            busy: self.changing_driver,
         }
     }
 
     pub fn camera(&self) -> Camera {
         let problem = self.host.problem().or(self.camera_problem.as_deref());
         Camera {
-            offered_to: self.camera.clone(),
+            settings: self.camera.clone(),
             links: self.cameras.clone(),
             problem: problem.map(str::to_owned),
-            virtual_camera: self.virtual_camera,
-            busy: self.changing,
+            here: self.here.unwrap_or(CamerasHere {
+                is_there: false,
+                virtual_camera: self.virtual_camera,
+            }),
+            busy: self.changing_camera,
         }
     }
 
@@ -85,31 +105,35 @@ impl MediaHost {
         self.changed(|pending, this| pending.settings = Some(this.settings.clone()));
     }
 
-    /// who may use the camera of this computer
-    pub fn offer_camera(&mut self, to: Option<String>) {
-        self.camera = to;
+    pub fn set_camera(&mut self, settings: CameraSettings) {
+        self.camera = settings;
         self.changed(|pending, this| pending.camera = Some(this.camera.clone()));
     }
 
-    /// whether it is there, which may have changed; the helper looks for itself
+    /// Whether it is there, which may have changed. The helper finds out by itself, but later.
     pub fn set_virtual_camera(&mut self, state: VirtualCamera) {
         self.virtual_camera = state;
-        self.changed(|pending, this| pending.camera = Some(this.camera.clone()));
+        if let Some(here) = &mut self.here {
+            here.virtual_camera = state;
+        }
     }
 
-    pub fn set_changing(&mut self, changing: bool) {
-        self.changing = changing;
+    /// likewise
+    pub fn set_driver(&mut self, state: Driver) {
+        self.driver = state;
     }
 
-    pub fn is_changing(&self) -> bool {
-        self.changing
+    /// what is being installed or removed
+    pub fn changing(&mut self, what: Installs) -> &mut bool {
+        match what {
+            Installs::Microphone => &mut self.changing_driver,
+            Installs::Camera => &mut self.changing_camera,
+        }
     }
 
-    /// It runs while sound or the camera is shared, or that of another device can be used here.
+    /// It runs while sound or cameras are shared.
     fn changed(&mut self, tell: impl FnOnce(&mut Pending, &Self)) {
-        let enabled = self.settings.shared
-            || self.camera.is_some()
-            || self.virtual_camera == VirtualCamera::Installed;
+        let enabled = self.settings.shared || self.camera.is_shared();
         let first = Pending::first(&self.settings, &self.camera);
         if self.host.set_enabled(enabled, || first) {
             self.stopped();
@@ -124,6 +148,7 @@ impl MediaHost {
         self.links.clear();
         self.cameras.clear();
         self.virtual_microphone = None;
+        self.here = None;
     }
 
     /// ask the device to play its sound there
@@ -162,6 +187,7 @@ impl MediaHost {
             Happened::Said(FromMedia::Cameras(cameras)) => self.cameras = cameras,
             Happened::Said(FromMedia::CameraProblem(problem)) => self.camera_problem = problem,
             Happened::Said(FromMedia::CameraStopped) => return Some(Changed::CameraStopped),
+            Happened::Said(FromMedia::CamerasHere(here)) => self.here = Some(here),
             Happened::Stopped => self.stopped(),
         }
         None
@@ -186,14 +212,14 @@ struct Pending {
     choice: Option<(String, Place)>,
     /// whose microphone is not to be used
     stop: Option<String>,
-    camera: Option<Option<String>>,
+    camera: Option<CameraSettings>,
     /// whose camera is not to be used
     stop_camera: Option<String>,
     connect: bool,
 }
 
 impl Pending {
-    fn first(settings: &SoundSettings, camera: &Option<String>) -> Self {
+    fn first(settings: &SoundSettings, camera: &CameraSettings) -> Self {
         Self {
             settings: Some(settings.clone()),
             choice: None,
@@ -218,8 +244,8 @@ impl child::Pending for Pending {
         if let Some(device) = self.stop.take() {
             return Some(ToMedia::StopMicrophoneOf(device));
         }
-        if let Some(offered_to) = self.camera.take() {
-            return Some(ToMedia::Camera(offered_to));
+        if let Some(settings) = self.camera.take() {
+            return Some(ToMedia::Camera(settings));
         }
         if let Some(device) = self.stop_camera.take() {
             return Some(ToMedia::StopCameraOf(device));

@@ -3,7 +3,7 @@
 //!
 //! # Between two helpers
 //!
-//! A helper runs where sound or a camera is shared. Whoever says where its sound is played may be
+//! A helper runs where sound or cameras are shared. Whoever says where its sound is played may be
 //! sent sound, and plays it. Each side opens one stream in one direction, and says there where its own sound
 //! is played, so that the other can show it, and what it wants the other to do:
 //!
@@ -17,14 +17,16 @@
 //!     0x22            likewise, but it stays off until you have said 0x30, as I was locked
 //!     0x30, 0x31      no program here listens to your microphone, or one does
 //!     0x40            I do not want your microphone any more
-//!     0x50 to 0x53    programs here can choose no virtual microphone, BlackHole, that of
-//!                     Steam, VB-CABLE
+//!     0x50 to 0x54    programs here can choose no virtual microphone, BlackHole, that of
+//!                     Steam, VB-CABLE, Perry's own
 //!     0x60 to 0x62    like 0x20 to 0x22, for my camera, which is on while you say 0x71 or 0x72
+//!     0x63            I have no camera
 //!     0x70            no program here uses your camera
 //!     0x71, 0x72      one does, in 1280 x 720 or 1920 x 1080
 //!     0x73            send a picture that can be shown without the ones before
 //!     0x80            I do not want your camera any more
-//!     0x90 to 0x92    there is no virtual camera for my system, it is not installed, or it is
+//!     0x90 to 0x93    there is no virtual camera for my system or I do not share cameras, it is
+//!                     not installed, Perry's own is, or that of OBS
 //! ```
 //!
 //! What is not known is skipped, so more can be added.
@@ -43,7 +45,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering::Relaxed},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use camera_stream::Size;
@@ -52,8 +54,8 @@ use peer_link::{Config, Connection, Fingerprint, Identity, Traffic};
 use perry_tray::{
     backoff::Backoff,
     control::{
-        CameraLink, FromMedia, Offer, Output, Place, SoundLink, SoundSettings, ToMedia,
-        VirtualMicrophone,
+        Access, CameraLink, CamerasHere, FromMedia, Offer, Output, Place, SoundLink, SoundSettings,
+        ToMedia, VirtualMicrophone,
     },
 };
 use sound_stream::Source;
@@ -93,7 +95,8 @@ const LISTENS: u8 = 0x31;
 const UNWANTED: u8 = 0x40;
 /// which virtual microphone there is
 const NONE: u8 = 0x50;
-const VIRTUAL: [(u8, VirtualMicrophone); 3] = [
+const VIRTUAL: [(u8, VirtualMicrophone); 4] = [
+    (0x54, VirtualMicrophone::Perry),
     (0x51, VirtualMicrophone::BlackHole),
     (0x52, VirtualMicrophone::Steam),
     (0x53, VirtualMicrophone::Cable),
@@ -107,6 +110,10 @@ const FAREWELL: Duration = Duration::from_millis(300);
 const RESTORE: Duration = Duration::from_millis(300);
 /// how often to look whether something is to be heard, for the window
 const LOOK: Duration = Duration::from_millis(500);
+
+/// How long a virtual microphone or camera stays when the other device is gone, so that a
+/// program that uses it does not lose it.
+const STAY: Duration = Duration::from_secs(120);
 
 /// after so many bytes that are said, there is a pause
 const TOLD: (u32, Duration) = (100, Duration::from_millis(100));
@@ -134,6 +141,7 @@ pub enum Event {
     Trouble(Part, Option<String>),
     /// the virtual microphone of this computer
     Watched(Watched),
+    CamerasHere(CamerasHere),
     /// what a program here wants of the virtual camera, of which this is the number
     Viewed(u64, Option<Size>),
     /// the connections could not be set up; try again
@@ -185,6 +193,38 @@ impl Link {
     }
 }
 
+/// Who has the microphone or the camera of this computer, apart from what the user has chosen.
+#[derive(Default)]
+struct Given {
+    /// This computer was locked. What was in use then stays off until the program there has ended,
+    /// also when the other device was gone meanwhile.
+    was_locked: bool,
+    /// No program there has used it since then, or one has ended.
+    since: HashSet<Fingerprint>,
+    /// They do not want it, though everyone may use it.
+    declined: HashSet<Fingerprint>,
+}
+
+impl Given {
+    /// the user has chosen something else
+    fn begin_anew(&mut self) {
+        *self = Self::default();
+    }
+
+    fn is_locked_for(&self, device: Fingerprint) -> bool {
+        self.was_locked && !self.since.contains(&device)
+    }
+
+    fn lock(&mut self, unused_by: HashSet<Fingerprint>) {
+        self.was_locked = true;
+        self.since = unused_by;
+    }
+
+    fn is_unused_by(&mut self, device: Fingerprint) {
+        self.since.insert(device);
+    }
+}
+
 impl Drop for Link {
     fn drop(&mut self) {
         self.connection.close();
@@ -222,11 +262,12 @@ pub struct Engine {
     listening: Option<Running>,
     /// like `recorded`
     listened: Option<Ending>,
-    /// This computer was locked since somebody listened. The microphone stays off until nobody
-    /// listens any more, also when the other device was gone meanwhile.
-    microphone_locked: bool,
-    /// as long as another device is there
+    microphone_access: Given,
+    /// whose microphone the programs here get
+    speaker: Option<Fingerprint>,
+    /// as long as another device is there, and [`STAY`] longer
     watching: Option<Running>,
+    watching_until: Option<Instant>,
     watched: Watched,
     /// it was told since
     is_watched: bool,
@@ -267,8 +308,10 @@ impl Engine {
             speech: Outgoing::new(Source::Microphone),
             listening: None,
             listened: None,
-            microphone_locked: false,
+            microphone_access: Given::default(),
+            speaker: None,
             watching: None,
+            watching_until: None,
             watched: Watched::default(),
             is_watched: false,
             cameras: camera::Cameras::default(),
@@ -296,6 +339,10 @@ impl Engine {
         }
         self.listening = None;
         self.end_cameras();
+        // which may take the virtual microphone away
+        if let Some(watching) = self.watching.take() {
+            watching.end(RESTORE);
+        }
         if let Some(recording) = self.recording.take() {
             recording.end(RESTORE);
         }
@@ -322,10 +369,10 @@ impl Engine {
             Any::App(ToMedia::Sound(settings)) => {
                 if settings.microphone != self.settings.microphone {
                     // while somebody is there to answer
-                    if settings.shared && settings.microphone.is_some() {
+                    if settings.shared && settings.microphone != Access::NoOne {
                         self.system.ask_to_listen();
                     }
-                    self.microphone_locked = false;
+                    self.microphone_access.begin_anew();
                 }
                 self.settings = settings;
                 self.update();
@@ -336,7 +383,7 @@ impl Engine {
                     let _ = link.tell.send(UNWANTED);
                 }
             }
-            Any::App(ToMedia::Camera(offered_to)) => self.offer_camera(offered_to),
+            Any::App(ToMedia::Camera(settings)) => self.set_cameras(settings),
             Any::App(ToMedia::StopCameraOf(device)) => self.stop_camera_of(&device),
             Any::App(ToMedia::Choose { device, on }) => self.choose(&device, on),
             // see `run`
@@ -356,12 +403,14 @@ impl Engine {
     /// if there is anything new
     fn tell_app(&mut self) {
         let is_sounding = self.recording.is_some() && self.outgoing.is_sounding();
-        let speaker = self.speaker();
+        let speaker = self.speaker;
         let links = self.links.iter().filter_map(|(device, link)| {
             let output = link.output?;
-            let is_used = speaker == Some(*device) && self.watched.used;
+            let is_chosen = speaker == Some(*device);
+            let is_used = is_chosen && self.watched.used;
             Some(SoundLink {
                 output,
+                is_chosen,
                 heard_there: is_sounding && self.is_sent_to(*device, link),
                 heard_here: self.is_played(link) && link.incoming.last.is_recent(),
                 microphone: match link.offer {
@@ -555,6 +604,7 @@ impl Engine {
                 self.is_watched = true;
                 self.update();
             }
+            Event::CamerasHere(here) => self.cameras_here(here),
             Event::Viewed(screen, size) => self.viewed(screen, size),
             Event::Retry => self.connect(),
         }
@@ -635,17 +685,20 @@ impl Engine {
             PRIVATE | OFFERED | LOCKED => link.offer = Some(byte),
             IDLE => {
                 link.listens = false;
-                if self.settings.microphone == Some(device.to_string()) {
-                    self.microphone_locked = false;
-                }
+                self.microphone_access.is_unused_by(*device);
             }
             LISTENS => link.listens = true,
             UNWANTED => {
-                if self.settings.microphone == Some(device.to_string()) {
+                let device = *device;
+                if self.is_offered(device) {
                     log::info!("{} does not want the microphone any more", device.short());
-                    self.settings.microphone = None;
-                    // which keeps it
-                    (self.app)(FromMedia::MicrophoneStopped);
+                    if self.settings.microphone == Access::Everyone {
+                        self.microphone_access.declined.insert(device);
+                    } else {
+                        self.settings.microphone = Access::NoOne;
+                        // which keeps it
+                        (self.app)(FromMedia::MicrophoneStopped);
+                    }
                 }
             }
             NONE => link.virtual_microphone = None,
@@ -706,64 +759,99 @@ impl Engine {
 
     /// whether that device may have the microphone of this computer, and wants it
     fn may_listen(&self, device: Fingerprint, link: &Link) -> bool {
-        self.is_offered(device) && link.listens && !self.microphone_locked
+        self.is_offered(device) && link.listens && !self.microphone_access.is_locked_for(device)
     }
 
     fn is_offered(&self, device: Fingerprint) -> bool {
-        self.settings.shared && self.settings.microphone == Some(device.to_string())
+        self.settings.shared
+            && self.settings.microphone.includes(&device.to_string())
+            && !self.microphone_access.declined.contains(&device)
     }
 
-    /// The device whose microphone the programs here get. There is one virtual microphone, so
-    /// it is only one.
-    fn speaker(&self) -> Option<Fingerprint> {
-        let offered = self
-            .links
-            .iter()
-            .filter(|(_, link)| !matches!(link.offer, None | Some(PRIVATE)));
-        let devices = offered.map(|(device, _)| *device);
-        devices.min()
+    /// The device whose microphone the programs here get. There is one virtual microphone, so it
+    /// is only one. If none was chosen, it stays the same.
+    fn find_speaker(&self) -> Option<Fingerprint> {
+        self.choose_one(&self.settings.microphone_of, self.speaker, |link| {
+            !matches!(link.offer, None | Some(PRIVATE))
+        })
+        .filter(|_| self.settings.shared)
+    }
+
+    /// of those that offer something: the chosen one, the one it was, or any
+    fn choose_one(
+        &self,
+        chosen: &Option<String>,
+        now: Option<Fingerprint>,
+        offers: impl Fn(&Link) -> bool,
+    ) -> Option<Fingerprint> {
+        let is_there = |device: &Fingerprint| self.links.get(device).is_some_and(&offers);
+        let chosen = chosen.as_ref().and_then(|device| device.parse().ok());
+        let first = || self.links.keys().copied().filter(is_there).min();
+        (chosen.filter(is_there))
+            .or_else(|| now.filter(is_there))
+            .or_else(first)
+    }
+
+    /// Whether a lock changes anything: at first, and then if a device whose programs did not use
+    /// it does so again, or is gone, so that it is not known what they do.
+    fn could_use(&self, given: &Given, uses: impl Fn(&Link) -> bool) -> bool {
+        let mut free = given.since.iter();
+        !given.was_locked || free.any(|device| self.links.get(device).is_none_or(&uses))
+    }
+
+    /// the connected devices whose programs do not use it
+    fn without(&self, uses: impl Fn(&Link) -> bool) -> HashSet<Fingerprint> {
+        let idle = self.links.iter().filter(|(_, link)| !uses(link));
+        idle.map(|(device, _)| *device).collect()
     }
 
     /// A microphone or camera that is on is turned off when the computer is locked, and none is turned
     /// on then.
     fn look_at_lock(&mut self) {
-        let microphone = self.settings.microphone.as_ref();
-        let microphone = microphone.filter(|_| self.settings.shared && !self.microphone_locked);
-        let microphone = microphone.is_some_and(|device| {
-            let link = self.link_to(device);
-            link.is_none_or(|link| link.listens)
-        });
+        let listens = |link: &Link| link.listens;
+        let is_offered = self.is_microphone_offered();
+        let microphone = is_offered && self.could_use(&self.microphone_access, listens);
         let camera = self.could_film();
         if (microphone || camera) && self.system.is_locked() {
             log::info!("the microphone and the camera stay off, as this computer is locked");
-            self.microphone_locked |= microphone;
-            self.cameras.locked |= camera;
+            if microphone {
+                let unused = self.without(listens);
+                self.microphone_access.lock(unused);
+            }
+            if camera {
+                self.lock_camera();
+            }
             self.update();
         }
     }
 
-    fn link_to(&self, device: &str) -> Option<&Link> {
-        self.links.get(&device.parse().ok()?)
+    fn is_microphone_offered(&self) -> bool {
+        self.settings.shared && self.settings.microphone != Access::NoOne
     }
 
     /// whether something can change that nobody tells
     fn has_to_look(&self) -> bool {
-        let is_offered = self.settings.shared && self.settings.microphone.is_some();
         let has_to_end = self.recorded.is_some() || self.listened.is_some();
-        !self.links.is_empty() || is_offered || has_to_end || self.has_to_look_at_cameras()
+        !self.links.is_empty()
+            || self.is_microphone_offered()
+            || has_to_end
+            || self.watching_until.is_some()
+            || self.has_to_look_at_cameras()
     }
 
     /// whether what had to end before something else can begin is over
     fn look_at_what_ended(&mut self) {
         let recorded = is_over(&mut self.recorded);
         let listened = is_over(&mut self.listened);
-        if self.look_at_cameras() || recorded || listened {
+        let is_late = (self.watching_until).is_some_and(|until| until <= Instant::now());
+        if self.look_at_cameras() || recorded || listened || is_late {
             self.update();
         }
     }
 
     fn update_microphones(&mut self) {
-        let speaker = self.speaker().filter(|_| self.settings.shared);
+        self.speaker = self.find_speaker();
+        let speaker = self.speaker;
         let mut targets = Vec::new();
         let virtual_microphone = self.watched.microphone;
         let is_there = |(_, there): &&(u8, _)| virtual_microphone == Some(*there);
@@ -774,11 +862,12 @@ impl Engine {
         let devices: Vec<_> = self.links.keys().copied().collect();
         for device in devices {
             let is_offered = self.is_offered(device);
+            let is_locked = self.microphone_access.is_locked_for(device);
             let is_used = speaker == Some(device) && self.watched.used;
             let Some(link) = self.links.get_mut(&device) else {
                 continue;
             };
-            link.tell(match (is_offered, self.microphone_locked) {
+            link.tell(match (is_offered, is_locked) {
                 (false, _) => PRIVATE,
                 (true, false) => OFFERED,
                 (true, true) => LOCKED,
@@ -789,7 +878,7 @@ impl Engine {
                 link.tell(if is_used { LISTENS } else { IDLE });
             }
             link.microphone.wanted.store(is_used, Relaxed);
-            if is_offered && link.listens && !self.microphone_locked {
+            if is_offered && link.listens && !is_locked {
                 targets.push(link.connection.clone());
             }
         }
@@ -810,12 +899,19 @@ impl Engine {
         if !self.watched.used {
             self.set_problem(Part::VirtualMicrophone, None);
         }
-        if self.links.is_empty() || !self.settings.shared {
+        let now = Instant::now();
+        self.watching_until = match self.links.is_empty() && self.watching.is_some() {
+            true => self.watching_until.or(Some(now + STAY)),
+            false => None,
+        };
+        let is_late = self.watching_until.is_some_and(|until| until <= now);
+        if is_late || !self.settings.shared {
             self.watching = None;
+            self.watching_until = None;
             // what programs do meanwhile is not known
             self.watched.used = false;
             self.is_watched = false;
-        } else if self.watching.is_none() {
+        } else if self.watching.is_none() && !self.links.is_empty() {
             let events = self.events.clone();
             self.watching = Some(self.system.watch(Box::new(move |watched| {
                 events.send(Any::Link(Event::Watched(watched)));

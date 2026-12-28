@@ -3,7 +3,7 @@
 use eframe::egui::{Label, RichText, Ui};
 use lan_mouse_ipc::{ClipboardStatus, FrontendRequest};
 use perry_tray::{
-    control::{Files, Page, Service, Status, ToApp, UacHelper, VirtualCamera},
+    control::{Driver, Files, Page, Service, Status, ToApp, UacHelper, VirtualCamera},
     permissions::Permissions,
 };
 
@@ -74,34 +74,46 @@ impl View {
     /// what is installed in the system
     fn windows(&mut self, ui: &mut Ui, status: &Status) {
         let camera = status.camera.as_ref();
-        let camera = camera.filter(|c| c.virtual_camera == VirtualCamera::Installed);
-        if status.uac_helper.is_none() && camera.is_none() {
+        // that of OBS is not Perry's to remove
+        let camera = camera.filter(|c| c.here.virtual_camera == VirtualCamera::Perry);
+        let sound = status.sound.as_ref();
+        let microphone = sound.filter(|sound| sound.driver == Driver::Installed);
+        if status.uac_helper.is_none() && camera.is_none() && microphone.is_none() {
             return;
         }
-        theme::caption(ui, "Windows");
+        theme::caption(ui, "Installed for this computer");
         theme::group(ui, |ui| {
             if let Some(helper) = status.uac_helper {
                 self.uac(ui, helper);
             }
-            let Some(camera) = camera else {
-                return;
-            };
-            if status.uac_helper.is_some() {
-                theme::line(ui);
-            }
-            let button = "Remove…";
-            let width = theme::button_width(ui, button);
-            let note = "Programs use the camera of another device through it.";
-            let row = Row::new("Virtual camera").note(note).width(width);
-            row.show(ui, |ui| {
-                ui.add_enabled_ui(!camera.busy, |ui| {
-                    let response = theme::button(ui, button);
-                    theme::name(ui, &response, "Remove the virtual camera…");
-                    if response.clicked() {
-                        self.out.push(Effect::App(ToApp::RemoveVirtualCamera));
-                    }
-                });
+            let mut is_first = status.uac_helper.is_none();
+            let microphone = microphone.map(|sound| {
+                let note = "Programs use the microphone of another device through it.";
+                let request = ToApp::RemoveVirtualMicrophone;
+                ("microphone", note, sound.busy, request)
             });
+            let camera = camera.map(|camera| {
+                let note = "Programs use the camera of another device through it.";
+                ("camera", note, camera.busy, ToApp::RemoveVirtualCamera)
+            });
+            for (what, note, busy, request) in microphone.into_iter().chain(camera) {
+                if !std::mem::take(&mut is_first) {
+                    theme::line(ui);
+                }
+                let button = "Remove…";
+                let width = theme::button_width(ui, button);
+                let title = format!("Virtual {what}");
+                let row = Row::new(&title).note(note).width(width);
+                row.show(ui, |ui| {
+                    ui.add_enabled_ui(!busy, |ui| {
+                        let response = theme::button(ui, button);
+                        theme::name(ui, &response, &format!("Remove the virtual {what}…"));
+                        if response.clicked() {
+                            self.out.push(Effect::App(request));
+                        }
+                    });
+                });
+            }
         });
     }
 

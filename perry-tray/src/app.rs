@@ -14,7 +14,8 @@ use lan_mouse_ipc::{FrontendEvent, FrontendRequest};
 use perry_tray::uac_helper;
 use perry_tray::{
     control::{
-        CAMERA_AVAILABLE, FILES_AVAILABLE, Listen, Page, SOUND_AVAILABLE, SoundSettings, ToApp,
+        Access, CameraSettings, FILES_AVAILABLE, Listen, Page, SOUND_AVAILABLE, SoundSettings,
+        ToApp,
     },
     icon::{IconState, Settle, icon_state},
     menu::{Action, menu_model},
@@ -40,7 +41,7 @@ use crate::{
     files,
     files_host::{self, FilesHost},
     instance, ipc, logging, look,
-    media_host::{self, Changed, MediaHost},
+    media_host::{self, Changed, Installs, MediaHost},
     platform::{self, Decision},
     supervisor::{self, Supervisor},
     tray::Tray,
@@ -68,7 +69,7 @@ enum UserEvent {
     Files(u64, files_host::Event),
     Media(u64, media_host::Event),
     /// it was installed or removed, or that failed
-    VirtualCameraDone(Result<(), String>),
+    Installed(Installs, Result<(), String>),
     /// ask the daemon about its connections
     Poll,
     /// the answer to a dialog opened during `session`
@@ -332,9 +333,15 @@ impl App {
         self.files
             .set_drag(FILES_AVAILABLE && self.settings.drag_files);
         self.media.set(self.settings.sound.clone());
-        let camera = self.settings.camera.clone();
-        self.media.offer_camera(camera.filter(|_| CAMERA_AVAILABLE));
-        self.media.set_virtual_camera(platform::virtual_camera());
+        self.media.set_driver(platform::virtual_microphone());
+        let virtual_camera = platform::virtual_camera();
+        self.media.set_virtual_camera(virtual_camera);
+        // it was no choice of its own before
+        let was_shared = self.settings.camera.offered_to != Access::NoOne
+            || cfg!(windows) && virtual_camera.is_installed();
+        self.set_camera(|camera| {
+            camera.shared.get_or_insert(was_shared);
+        });
         #[cfg(target_os = "macos")]
         self.watch_permissions();
         self.watch_login_item();
@@ -552,15 +559,15 @@ impl App {
                 let device = device_names::short(device);
                 log::info!("window: play the sound of {device}: {on:?}");
             }
-            ToApp::OfferMicrophone(device) => {
-                let device = device.as_deref().map(device_names::short);
-                log::info!("window: the microphone may be used by {device:?}");
+            ToApp::OfferMicrophone(access) => {
+                log::info!("window: the microphone may be used by {}", short(access));
             }
+            ToApp::UseMicrophoneOf(_) => log::info!("window: use another microphone"),
             ToApp::StopMicrophoneOf(_) => log::info!("window: stop using a microphone"),
-            ToApp::OfferCamera(device) => {
-                let device = device.as_deref().map(device_names::short);
-                log::info!("window: the camera may be used by {device:?}");
+            ToApp::OfferCamera(access) => {
+                log::info!("window: the camera may be used by {}", short(access));
             }
+            ToApp::UseCameraOf(_) => log::info!("window: use another camera"),
             ToApp::StopCameraOf(_) => log::info!("window: stop using a camera"),
             other => {
                 log::info!("window: {other:?}");
@@ -579,12 +586,23 @@ impl App {
             }
             ToApp::PlaySoundOn(output) => self.set_sound(|sound| sound.output = output),
             ToApp::PlaySoundOf { device, on } => self.media.choose(device, on),
-            ToApp::OfferMicrophone(device) => self.set_sound(|sound| sound.microphone = device),
+            ToApp::OfferMicrophone(access) => self.set_sound(|sound| sound.microphone = access),
+            ToApp::UseMicrophoneOf(device) => {
+                self.set_sound(|sound| sound.microphone_of = Some(device));
+            }
             ToApp::StopMicrophoneOf(device) => self.media.stop_microphone_of(device),
-            ToApp::OfferCamera(device) => self.offer_camera(device),
+            ToApp::InstallVirtualMicrophone => self.install(Installs::Microphone, true),
+            ToApp::RemoveVirtualMicrophone => self.install(Installs::Microphone, false),
+            ToApp::ShareCamera(shared) => {
+                self.set_camera(|camera| camera.shared = Some(shared && SOUND_AVAILABLE));
+            }
+            ToApp::OfferCamera(access) => self.set_camera(|camera| camera.offered_to = access),
+            ToApp::UseCameraOf(device) => {
+                self.set_camera(|camera| camera.camera_of = Some(device));
+            }
             ToApp::StopCameraOf(device) => self.media.stop_camera_of(device),
-            ToApp::InstallVirtualCamera => self.change_virtual_camera(true),
-            ToApp::RemoveVirtualCamera => self.change_virtual_camera(false),
+            ToApp::InstallVirtualCamera => self.install(Installs::Camera, true),
+            ToApp::RemoveVirtualCamera => self.install(Installs::Camera, false),
             ToApp::SetLaunchAtLogin(enabled) => self.set_launch_at_login(enabled),
             ToApp::OpenLoginItems => autostart::open_approval_settings(),
             ToApp::InstallUacHelper => self.change_uac_helper(Command::Install),
@@ -680,22 +698,24 @@ impl App {
         }
     }
 
-    fn offer_camera(&mut self, to: Option<String>) {
-        let to = to.filter(|_| CAMERA_AVAILABLE);
-        self.change_settings(|settings| settings.camera = to.clone());
-        self.media.offer_camera(to);
+    fn set_camera(&mut self, change: impl FnOnce(&mut CameraSettings)) {
+        self.change_settings(|settings| change(&mut settings.camera));
+        self.media.set_camera(self.settings.camera.clone());
     }
 
-    /// Windows asks for permission, which is waited for on another thread.
-    fn change_virtual_camera(&mut self, install: bool) {
-        if self.media.is_changing() {
+    /// Install or remove it. The system asks for permission, which is waited for on another
+    /// thread.
+    fn install(&mut self, what: Installs, install: bool) {
+        if std::mem::replace(self.media.changing(what), true) {
             return;
         }
-        self.media.set_changing(true);
         let proxy = self.proxy.clone();
         thread::spawn(move || {
-            let done = platform::change_virtual_camera(install);
-            let _ = proxy.send_event(UserEvent::VirtualCameraDone(done));
+            let done = match what {
+                Installs::Microphone => platform::change_virtual_microphone(install),
+                Installs::Camera => platform::change_virtual_camera(install),
+            };
+            let _ = proxy.send_event(UserEvent::Installed(what, done));
         });
     }
 
@@ -800,17 +820,20 @@ impl App {
                 }
                 Some(Changed::MicrophoneStopped) => {
                     log::info!("another device does not want the microphone any more");
-                    self.set_sound(|sound| sound.microphone = None);
+                    self.set_sound(|sound| sound.microphone = Access::NoOne);
                 }
                 Some(Changed::CameraStopped) => {
                     log::info!("another device does not want the camera any more");
-                    self.offer_camera(None);
+                    self.set_camera(|camera| camera.offered_to = Access::NoOne);
                 }
                 None => {}
             },
-            UserEvent::VirtualCameraDone(done) => {
-                self.media.set_changing(false);
-                self.media.set_virtual_camera(platform::virtual_camera());
+            UserEvent::Installed(what, done) => {
+                *self.media.changing(what) = false;
+                match what {
+                    Installs::Microphone => self.media.set_driver(platform::virtual_microphone()),
+                    Installs::Camera => self.media.set_virtual_camera(platform::virtual_camera()),
+                }
                 if let Err(e) = done {
                     self.report_error(e);
                 }
@@ -981,8 +1004,8 @@ impl App {
             Action::GrantInputMonitoring => platform::open_input_monitoring_settings(),
             Action::GrantClipboard => platform::open_clipboard_settings(),
             Action::Listen(listen) => self.listen(&listen),
-            Action::StopMicrophone => self.set_sound(|sound| sound.microphone = None),
-            Action::StopCamera => self.offer_camera(None),
+            Action::StopMicrophone => self.set_sound(|sound| sound.microphone = Access::NoOne),
+            Action::StopCamera => self.set_camera(|camera| camera.offered_to = Access::NoOne),
             Action::SetActive(handle, active) => {
                 self.request(FrontendRequest::Activate(handle, active));
             }
@@ -1105,5 +1128,14 @@ fn log_event(event: &FrontendEvent) {
         }
         FrontendEvent::Error(e) => log::warn!("daemon error: {e}"),
         _ => {}
+    }
+}
+
+/// for the log
+fn short(access: &Access) -> String {
+    match access {
+        Access::NoOne => "no one".to_owned(),
+        Access::Only(device) => device_names::short(device).to_string(),
+        Access::Everyone => "all devices".to_owned(),
     }
 }

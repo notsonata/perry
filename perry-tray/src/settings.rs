@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::control::SoundSettings;
+use crate::control::{CameraSettings, SoundSettings};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -14,8 +14,8 @@ pub struct Settings {
     /// files are dragged between this device and the others
     pub drag_files: bool,
     pub sound: SoundSettings,
-    /// the device with this fingerprint may use the camera of this computer
-    pub camera: Option<String>,
+    #[serde(flatten)]
+    pub camera: CameraSettings,
 }
 
 impl Settings {
@@ -44,7 +44,7 @@ pub fn service_log_level(detailed: bool, inherited: bool) -> Option<&'static str
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::control::Output;
+    use crate::control::{Access, Output};
 
     #[test]
     fn round_trip() {
@@ -58,9 +58,20 @@ mod tests {
                         sound: SoundSettings {
                             shared: !drag_files,
                             output: Output::Only("aa:bb".to_owned()),
-                            microphone: stopped.then(|| "cc:dd".to_owned()),
+                            microphone: match stopped {
+                                true => Access::Only("cc:dd".to_owned()),
+                                false => Access::Everyone,
+                            },
+                            microphone_of: drag_files.then(|| "aa:bb".to_owned()),
                         },
-                        camera: detailed_logs.then(|| "ee:ff".to_owned()),
+                        camera: CameraSettings {
+                            shared: stopped.then_some(detailed_logs),
+                            offered_to: match detailed_logs {
+                                true => Access::Only("ee:ff".to_owned()),
+                                false => Access::NoOne,
+                            },
+                            camera_of: stopped.then(|| "aa:bb".to_owned()),
+                        },
                     };
                     assert_eq!(Settings::decode(&settings.encode()), Some(settings));
                 }
@@ -83,6 +94,18 @@ mod tests {
         for broken in ["", "{", "[1]", r#"{"stopped": "yes"}"#, "{}{}"] {
             assert_eq!(Settings::decode(broken), None, "{broken}");
         }
+    }
+
+    #[test]
+    fn who_may_use_the_camera_is_known_from_before() {
+        let older = r#"{"camera": "aa:bb", "sound": {"shared": true, "microphone": "cc:dd"}}"#;
+        let settings = Settings::decode(older).unwrap();
+        assert_eq!(settings.camera.shared, None);
+        let only = |device: &str| Access::Only(device.to_owned());
+        assert_eq!(settings.camera.offered_to, only("aa:bb"));
+        assert_eq!(settings.sound.microphone, only("cc:dd"));
+        let older = Settings::decode(r#"{"camera": null}"#).unwrap();
+        assert_eq!(older, Settings::default());
     }
 
     #[test]

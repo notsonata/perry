@@ -20,8 +20,8 @@ pub enum Page {
     #[default]
     Devices,
     Input,
-    /// and cameras
     Audio,
+    Camera,
     General,
     /// part of General
     Logs,
@@ -63,16 +63,25 @@ pub enum ToApp {
         device: String,
         on: Place,
     },
-    /// let the device with this fingerprint use the microphone of this computer, or none
-    OfferMicrophone(Option<String>),
+    /// who may use the microphone of this computer
+    OfferMicrophone(Access),
+    /// programs here get the microphone of the device with this fingerprint, if several offer one
+    UseMicrophoneOf(String),
     /// do not use the microphone of the device with this fingerprint any more
     StopMicrophoneOf(String),
-    /// Let the device with this fingerprint use the camera of this computer, or none. Kept by
-    /// the app and not offered to other programs or devices.
-    OfferCamera(Option<String>),
+    /// also when there is one of another version
+    InstallVirtualMicrophone,
+    RemoveVirtualMicrophone,
+    /// kept by the app and not offered to other programs
+    ShareCamera(bool),
+    /// Who may use the camera of this computer. Kept by the app and not offered to other
+    /// programs or devices.
+    OfferCamera(Access),
+    /// programs here get the camera of the device with this fingerprint, if several offer one
+    UseCameraOf(String),
     /// do not use the camera of the device with this fingerprint any more
     StopCameraOf(String),
-    /// also when there is one of another version
+    /// also when there is one of another version, or it only has to be allowed
     InstallVirtualCamera,
     RemoveVirtualCamera,
     /// do not ask about the device with this fingerprint again until Perry is started anew
@@ -300,6 +309,67 @@ pub enum Listen {
     Everywhere,
 }
 
+/// Who may use the microphone or the camera of this computer. Can only be chosen there.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "Option<String>", into = "Option<String>")]
+pub enum Access {
+    #[default]
+    NoOne,
+    /// the device with this fingerprint
+    Only(String),
+    /// all approved devices
+    Everyone,
+}
+
+/// how [`Access::Everyone`] is kept, where otherwise a fingerprint is
+const EVERYONE: &str = "everyone";
+
+impl From<Option<String>> for Access {
+    fn from(kept: Option<String>) -> Self {
+        match kept {
+            None => Self::NoOne,
+            Some(all) if all == EVERYONE => Self::Everyone,
+            Some(device) => Self::Only(device),
+        }
+    }
+}
+
+impl From<Access> for Option<String> {
+    fn from(access: Access) -> Self {
+        match access {
+            Access::NoOne => None,
+            Access::Only(device) => Some(device),
+            Access::Everyone => Some(EVERYONE.to_owned()),
+        }
+    }
+}
+
+impl Access {
+    pub fn includes(&self, device: &str) -> bool {
+        match self {
+            Self::NoOne => false,
+            Self::Only(only) => only == device,
+            Self::Everyone => true,
+        }
+    }
+
+    /// What can be chosen, and whether it is there: the device that is chosen may not be
+    /// connected.
+    fn choices<'a>(&self, there: impl Iterator<Item = &'a String>) -> Vec<(Self, bool)> {
+        let mut all = vec![(Self::NoOne, true)];
+        all.extend(there.map(|device| (Self::Only(device.clone()), true)));
+        let several = all.len() > 2;
+        if matches!(self, Self::Only(_)) && all.iter().all(|(access, _)| access != self) {
+            all.push((self.clone(), false));
+        }
+        // with one other device it would only be puzzling
+        if several || *self == Self::Everyone {
+            all.push((Self::Everyone, true));
+        }
+        all
+    }
+}
+
 /// Kept by the app. The switch is not offered to other programs or devices; the output can
 /// also be chosen on the other devices that share sound.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -307,9 +377,36 @@ pub enum Listen {
 pub struct SoundSettings {
     pub shared: bool,
     pub output: Output,
-    /// The device with this fingerprint may use the microphone of this computer. Can only be
-    /// chosen here.
-    pub microphone: Option<String>,
+    /// who may use the microphone of this computer
+    pub microphone: Access,
+    /// The programs here get the microphone of the device with this fingerprint. While that one
+    /// offers none, or if this is not chosen, that of another one.
+    pub microphone_of: Option<String>,
+}
+
+/// Kept by the app, and only changed here.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CameraSettings {
+    /// `None`: it was not chosen yet
+    #[serde(rename = "share_camera")]
+    pub shared: Option<bool>,
+    /// who may use the camera of this computer
+    #[serde(rename = "camera")]
+    pub offered_to: Access,
+    /// like [`SoundSettings::microphone_of`]
+    pub camera_of: Option<String>,
+}
+
+impl CameraSettings {
+    pub fn is_shared(&self) -> bool {
+        self.shared == Some(true)
+    }
+
+    /// to anyone
+    pub fn is_offered(&self) -> bool {
+        self.is_shared() && self.offered_to != Access::NoOne
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -324,9 +421,8 @@ pub enum ToMedia {
     },
     /// tell the device with this fingerprint that its microphone is not to be used here
     StopMicrophoneOf(String),
-    /// First, after every change, and when the virtual camera was installed or removed: the
-    /// device with this fingerprint may use the camera of this computer.
-    Camera(Option<String>),
+    /// first, and after every change
+    Camera(CameraSettings),
     /// tell the device with this fingerprint that its camera is not to be used here
     StopCameraOf(String),
 }
@@ -341,14 +437,17 @@ pub enum FromMedia {
     Chosen(Output),
     /// what programs on this computer can choose to use the microphone of another device
     VirtualMicrophone(Option<VirtualMicrophone>),
-    /// the other device does not want the microphone of this computer any more
+    /// The only other device that may use the microphone of this computer does not want it any
+    /// more.
     MicrophoneStopped,
     /// the connected devices that know of cameras, after every change
     Cameras(Vec<CameraLink>),
     /// why a camera does not work, until it is solved
     CameraProblem(Option<String>),
-    /// the other device does not want the camera of this computer any more
+    /// likewise, for the camera
     CameraStopped,
+    /// at first, and after every change
+    CamerasHere(CamerasHere),
 }
 
 /// a connected device that shares sound
@@ -364,6 +463,8 @@ pub struct SoundLink {
     pub heard_here: bool,
     /// its microphone, for the programs here
     pub microphone: Offer,
+    /// that is the one they get
+    pub is_chosen: bool,
     /// the microphone of this computer is on, as a program there listens to it
     pub listens: bool,
     /// what programs there can choose to use the microphone of this computer
@@ -376,6 +477,8 @@ pub enum Offer {
     /// it may not be used here
     #[default]
     Private,
+    /// it has none
+    Nothing,
     /// it is off until a program here uses it
     Offered,
     /// a program here uses it
@@ -385,10 +488,11 @@ pub enum Offer {
     Locked,
 }
 
-/// A device without hardware: what is played into it comes out as from a microphone. Not
-/// Perry's own.
+/// A device without hardware: what is played into it comes out as from a microphone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VirtualMicrophone {
+    Perry,
+    // others that are used as long as Perry's own is not installed
     BlackHole,
     Steam,
     Cable,
@@ -398,6 +502,7 @@ impl VirtualMicrophone {
     /// what the programs call it
     pub fn name(self) -> &'static str {
         match self {
+            Self::Perry => MICROPHONE_NAME,
             Self::BlackHole => "BlackHole 2ch",
             Self::Steam => "Microphone (Steam Streaming Microphone)",
             Self::Cable => "CABLE Output (VB-Audio Virtual Cable)",
@@ -405,16 +510,12 @@ impl VirtualMicrophone {
     }
 }
 
-/// whether this computer has a camera that others can use
-pub const CAMERA_AVAILABLE: bool = cfg!(target_os = "macos");
+/// what programs call Perry's own virtual microphone; Windows adds the name of the driver
+pub const MICROPHONE_NAME: &str = "Perry Microphone";
 
-/// what programs call the virtual camera; Windows adds that it is one
-pub const CAMERA_NAME: &str = "Perry Camera";
-
-/// What programs can choose to use the camera of another device. Perry's own, and only on
-/// Windows.
+/// something of Perry that has to be installed for the whole computer
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum VirtualCamera {
+pub enum Driver {
     /// there is none for this system
     #[default]
     Unavailable,
@@ -425,6 +526,57 @@ pub enum VirtualCamera {
     Installed,
 }
 
+/// what programs call the virtual camera; Windows adds that it is one
+pub const CAMERA_NAME: &str = "Perry Camera";
+
+/// What programs can choose to use the camera of another device.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VirtualCamera {
+    /// there is none for this system, or cameras are not shared there
+    #[default]
+    Unavailable,
+    /// it can be installed
+    Missing,
+    /// that of another version, which has to be replaced
+    Outdated,
+    /// it is installed, but the user has yet to allow it
+    NotAllowed,
+    /// Perry's own
+    Perry,
+    /// the one that OBS installs on a Mac, where one's own needs a paid account at Apple
+    Obs,
+}
+
+impl VirtualCamera {
+    /// what the programs call it, if they can choose it
+    pub fn name(self) -> Option<&'static str> {
+        match self {
+            Self::Perry => Some(CAMERA_NAME),
+            Self::Obs => Some("OBS Virtual Camera"),
+            _ => None,
+        }
+    }
+
+    pub fn is_installed(self) -> bool {
+        self.name().is_some()
+    }
+}
+
+/// what this computer has
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CamerasHere {
+    /// a camera that others can use
+    pub is_there: bool,
+    /// what programs here can choose
+    pub virtual_camera: VirtualCamera,
+}
+
+impl Offer {
+    pub fn is_there(self) -> bool {
+        !matches!(self, Self::Private | Self::Nothing)
+    }
+}
+
 /// a connected device, as far as cameras are concerned
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CameraLink {
@@ -432,6 +584,8 @@ pub struct CameraLink {
     pub device: String,
     /// its camera, for the programs here
     pub camera: Offer,
+    /// that is the one they get
+    pub is_chosen: bool,
     /// the camera of this computer is on, as a program there uses it
     pub films: bool,
     /// what programs there can choose to use the camera of this computer
@@ -441,37 +595,21 @@ pub struct CameraLink {
 /// Cameras, as the window and the menu show them.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Camera {
-    /// who may use the camera of this computer
-    pub offered_to: Option<String>,
+    pub settings: CameraSettings,
     pub links: Vec<CameraLink>,
     pub problem: Option<String>,
-    /// that of this computer
-    pub virtual_camera: VirtualCamera,
-    /// it is being installed or removed
+    pub here: CamerasHere,
+    /// the virtual camera is being installed or removed
     pub busy: bool,
 }
 
 impl Camera {
-    /// Who can be given the camera of this computer, where `None` is nobody, and whether it is
-    /// there.
-    pub fn viewers(&self) -> Vec<(Option<String>, bool)> {
+    /// Who can be given the camera of this computer, and whether it is there.
+    pub fn viewers(&self) -> Vec<(Access, bool)> {
         let can = |link: &&CameraLink| link.virtual_camera != VirtualCamera::Unavailable;
         let devices = self.links.iter().filter(can);
-        with_chosen(devices.map(|link| &link.device), &self.offered_to)
+        (self.settings.offered_to).choices(devices.map(|link| &link.device))
     }
-}
-
-/// nobody, the devices that are there, and the one that is chosen
-fn with_chosen<'a>(
-    there: impl Iterator<Item = &'a String>,
-    chosen: &Option<String>,
-) -> Vec<(Option<String>, bool)> {
-    let mut all = vec![(None, true)];
-    all.extend(there.map(|device| (Some(device.clone()), true)));
-    if all.iter().all(|(device, _)| device != chosen) {
-        all.push((chosen.clone(), false));
-    }
-    all
 }
 
 /// Sound between devices, as the window and the menu show it.
@@ -482,6 +620,10 @@ pub struct Sound {
     pub problem: Option<String>,
     /// what programs here can choose to use the microphone of another device
     pub virtual_microphone: Option<VirtualMicrophone>,
+    /// Perry's own
+    pub driver: Driver,
+    /// it is being installed or removed
+    pub busy: bool,
 }
 
 impl Sound {
@@ -530,11 +672,10 @@ impl Sound {
         self.settings.output == own && self.links.iter().all(|link| link.output == others)
     }
 
-    /// Who can be given the microphone of this computer, where `None` is nobody, and whether
-    /// it is there.
-    pub fn listeners(&self) -> Vec<(Option<String>, bool)> {
+    /// Who can be given the microphone of this computer, and whether it is there.
+    pub fn listeners(&self) -> Vec<(Access, bool)> {
         let devices = self.links.iter().map(|link| &link.device);
-        with_chosen(devices, &self.settings.microphone)
+        self.settings.microphone.choices(devices)
     }
 }
 
@@ -563,6 +704,34 @@ mod tests {
             folders,
             state,
         }
+    }
+
+    #[test]
+    fn who_may_use_it_is_kept_as_before() {
+        for (access, kept) in [
+            (Access::NoOne, "null"),
+            (Access::Only("aa:bb".to_owned()), "\"aa:bb\""),
+            (Access::Everyone, "\"everyone\""),
+        ] {
+            assert_eq!(serde_json::to_string(&access).unwrap(), kept);
+            assert_eq!(serde_json::from_str::<Access>(kept).unwrap(), access);
+        }
+    }
+
+    #[test]
+    fn everyone_can_be_chosen_when_there_are_several() {
+        let [a, b] = ["a", "b"].map(str::to_owned);
+        let only = |device: &String| Access::Only(device.clone());
+        let one = Access::NoOne.choices([&a].into_iter());
+        assert_eq!(one, [(Access::NoOne, true), (only(&a), true)]);
+        let gone = only(&b).choices([&a].into_iter());
+        assert_eq!(gone.last(), Some(&(only(&b), false)));
+        let two = Access::NoOne.choices([&a, &b].into_iter());
+        assert_eq!(two.last(), Some(&(Access::Everyone, true)));
+        let none = Access::Everyone.choices([].into_iter());
+        assert_eq!(none, [(Access::NoOne, true), (Access::Everyone, true)]);
+        assert!(Access::Everyone.includes("a") && only(&a).includes("a"));
+        assert!(!only(&a).includes("b") && !Access::NoOne.includes("a"));
     }
 
     #[test]

@@ -13,9 +13,9 @@ use lan_mouse_ipc::{
 };
 use perry_tray::{
     control::{
-        Camera, CameraLink, Files, LaunchAtLogin, Offer, Output, Page, Place, Service, Sound,
-        SoundLink, SoundSettings, ToApp, Transfer, TransferState, Trouble, UacHelper,
-        VirtualCamera, VirtualMicrophone,
+        Access, Camera, CameraLink, Driver, Files, LaunchAtLogin, Offer, Output, Page, Place,
+        Service, Sound, SoundLink, SoundSettings, ToApp, Transfer, TransferState, Trouble,
+        UacHelper, VirtualCamera, VirtualMicrophone,
     },
     permissions::Permissions,
     state::two_lines,
@@ -157,6 +157,7 @@ fn the_service_is_controlled_from_every_page() {
         Page::Devices,
         Page::Input,
         Page::Audio,
+        Page::Camera,
         Page::General,
         Page::Logs,
     ] {
@@ -1467,6 +1468,7 @@ fn an_idle_window_does_not_draw() {
         Page::Devices,
         Page::Input,
         Page::Audio,
+        Page::Camera,
         Page::General,
         Page::Logs,
     ] {
@@ -1492,7 +1494,7 @@ fn microphones_are_offered_where_they_are_and_stopped_from_both_sides() {
     ));
     assert!(!shows(&window, "Stop using"));
     choose(&mut window, own, "Office PC");
-    let device = Some(FP_PC.to_owned());
+    let device = Access::Only(FP_PC.to_owned());
     let request = ToApp::OfferMicrophone(device.clone());
     assert_eq!(sent(&mut window), [Effect::App(request)]);
 
@@ -1506,21 +1508,61 @@ fn microphones_are_offered_where_they_are_and_stopped_from_both_sides() {
     let mut window = with_sound(Os::Mac, &sound);
     assert!(shows(&window, "On: Office PC is listening"));
     choose(&mut window, own, "No one");
-    let request = ToApp::OfferMicrophone(None);
+    let request = ToApp::OfferMicrophone(Access::NoOne);
     assert_eq!(sent(&mut window), [Effect::App(request)]);
 
     // the one of the other device
     sound.links[0].microphone = Offer::Offered;
-    let window = with_sound(Os::Windows, &sound);
-    assert!(contains(&window, "install VB-CABLE"));
-    let window = with_sound(Os::Mac, &sound);
-    assert!(contains(&window, "install BlackHole 2ch"));
+    sound.links[0].is_chosen = true;
+    for os in [Os::Windows, Os::Mac] {
+        let window = with_sound(os, &sound);
+        assert!(contains(&window, "Needs the virtual microphone"));
+        let install = "Virtual microphone: Install…";
+        assert!(!shows(&window, install), "there is none for it");
+        for (driver, button) in [
+            (Driver::Missing, install),
+            (Driver::Outdated, "Virtual microphone: Update…"),
+        ] {
+            sound.driver = driver;
+            let mut window = with_sound(os, &sound);
+            click(&mut window, button);
+            let request = ToApp::InstallVirtualMicrophone;
+            assert_eq!(sent(&mut window), [Effect::App(request)]);
+        }
+        sound.busy = true;
+        let mut window = with_sound(os, &sound);
+        click(&mut window, "Virtual microphone: Update…");
+        assert_eq!(sent(&mut window), []);
+        (sound.busy, sound.driver) = (false, Driver::Unavailable);
+    }
+    // another one does as well, until Perry's own is installed
+    sound.driver = Driver::Missing;
     sound.virtual_microphone = Some(VirtualMicrophone::BlackHole);
-    let mut window = with_sound(Os::Mac, &sound);
+    let window = with_sound(Os::Mac, &sound);
     assert!(contains(&window, "choose “BlackHole 2ch”"));
-    click(&mut window, "Stop using");
+    assert!(shows(&window, "Virtual microphone: Install…"));
+    sound.driver = Driver::Installed;
+    sound.virtual_microphone = Some(VirtualMicrophone::Perry);
+    let mut window = with_sound(Os::Mac, &sound);
+    assert!(contains(&window, "choose “Perry Microphone”"));
+    assert!(!shows(&window, "Virtual microphone: Install…"));
+    let stop = "Stop using the microphone of Office PC";
+    click(&mut window, stop);
     let request = ToApp::StopMicrophoneOf(FP_PC.to_owned());
     assert_eq!(sent(&mut window), [Effect::App(request)]);
+    // the programs here get that of another device
+    sound.links[0].is_chosen = false;
+    let mut window = with_sound(Os::Mac, &sound);
+    assert!(shows(&window, "Programs here use another one."));
+    click(&mut window, "Use the microphone of Office PC");
+    let request = ToApp::UseMicrophoneOf(FP_PC.to_owned());
+    assert_eq!(sent(&mut window), [Effect::App(request)]);
+    let remove = "Remove the virtual microphone…";
+    click(&mut window, "General");
+    click(&mut window, remove);
+    let request = ToApp::RemoveVirtualMicrophone;
+    assert_eq!(sent(&mut window), [Effect::App(request)]);
+    sound.links[0].is_chosen = true;
     sound.links[0].microphone = Offer::InUse;
     let window = with_sound(Os::Mac, &sound);
     assert!(shows(&window, "On: a program here is listening"));
@@ -1533,87 +1575,174 @@ fn microphones_are_offered_where_they_are_and_stopped_from_both_sides() {
     let mut window = with_sound(Os::Mac, &sound);
     assert!(shows(&window, "Not connected"));
     choose(&mut window, own, "No one");
-    let request = ToApp::OfferMicrophone(None);
+    let request = ToApp::OfferMicrophone(Access::NoOne);
     assert_eq!(sent(&mut window), [Effect::App(request)]);
 }
 
 fn with_camera(os: Os, camera: &Camera) -> Window {
-    let mut model = known(os, None, &[(FP_PC, "DESKTOP-4F7K2")]);
+    let mut model = known(os, None, &[(FP_PC, "DESKTOP-4F7K2"), (FP_LAPTOP, "Laptop")]);
     let camera = camera.clone();
     model.app(with_status(os, |status| status.camera = Some(camera)));
-    model.page = Page::Audio;
+    model.page = Page::Camera;
     open(model)
 }
 
-#[test]
-fn the_camera_is_offered_on_the_mac() {
-    let own = "Camera of this Mac shared with";
+const SYSTEMS: [(Os, &str); 2] = [(Os::Mac, "this Mac"), (Os::Windows, "this PC")];
+
+/// cameras are shared, and there is one here and one other device
+fn shared_camera() -> Camera {
     let mut camera = Camera::default();
-    let window = with_camera(Os::Mac, &camera);
-    assert!(!shows(&window, "Camera"), "nobody could use it");
+    camera.settings.shared = Some(true);
+    camera.here.is_there = true;
     camera.links = vec![CameraLink {
         device: FP_PC.to_owned(),
         virtual_camera: VirtualCamera::Missing,
         ..Default::default()
     }];
-    let mut window = with_camera(Os::Mac, &camera);
-    choose(&mut window, own, "DESKTOP-4F7K2");
-    let device = Some(FP_PC.to_owned());
-    let request = ToApp::OfferCamera(device.clone());
-    assert_eq!(sent(&mut window), [Effect::App(request)]);
-
-    camera.offered_to = device;
-    let window = with_camera(Os::Mac, &camera);
-    assert!(contains(&window, "needs a virtual camera first"));
-    camera.links[0].virtual_camera = VirtualCamera::Installed;
-    let window = with_camera(Os::Mac, &camera);
-    assert!(contains(&window, "On DESKTOP-4F7K2, choose “Perry Camera”"));
-    camera.links[0].films = true;
-    camera.problem = Some("The camera of this computer cannot be used: no.".to_owned());
-    let mut window = with_camera(Os::Mac, &camera);
-    assert!(shows(&window, "On: DESKTOP-4F7K2 is using it"));
-    assert!(contains(&window, "cannot be used: no."));
-    choose(&mut window, own, "No one");
-    let request = ToApp::OfferCamera(None);
-    assert_eq!(sent(&mut window), [Effect::App(request)]);
-    camera.links.clear();
-    let window = with_camera(Os::Mac, &camera);
-    assert!(shows(&window, "Not connected"));
+    camera
 }
 
 #[test]
-fn the_virtual_camera_is_installed_on_the_pc() {
-    let mut camera = Camera {
-        virtual_camera: VirtualCamera::Missing,
-        ..Default::default()
+fn cameras_have_a_page_of_their_own() {
+    for (os, _) in SYSTEMS {
+        let mut window = with_camera(os, &Camera::default());
+        assert!(shows(&window, "Camera") && shows(&window, "Audio"));
+        assert!(!shows(&window, "Cameras"));
+        click(&mut window, "Share cameras");
+        let request = ToApp::ShareCamera(true);
+        assert_eq!(sent(&mut window), [Effect::App(request)]);
+        click(&mut window, "Audio");
+        assert!(!shows(&window, "Share cameras"));
+        assert!(shows(&window, "Share audio"));
+
+        let mut camera = shared_camera();
+        camera.links.clear();
+        let window = with_camera(os, &camera);
+        assert!(contains(&window, "No other device that shares cameras"));
+        assert!(!shows(&window, "Cameras"));
+    }
+}
+
+#[test]
+fn the_camera_of_every_computer_can_be_offered() {
+    for (os, here) in SYSTEMS {
+        let own = &format!("Camera of {here} shared with");
+        let mut camera = shared_camera();
+        camera.here.is_there = false;
+        assert!(!shows(&with_camera(os, &camera), own), "it has none");
+        camera.here.is_there = true;
+        let mut window = with_camera(os, &camera);
+        choose(&mut window, own, "DESKTOP-4F7K2");
+        let device = Access::Only(FP_PC.to_owned());
+        let request = ToApp::OfferCamera(device.clone());
+        assert_eq!(sent(&mut window), [Effect::App(request)]);
+
+        camera.settings.offered_to = device;
+        let window = with_camera(os, &camera);
+        assert!(contains(&window, "needs a virtual camera first"));
+        for (there, name) in [
+            (VirtualCamera::Perry, "Perry Camera"),
+            (VirtualCamera::Obs, "OBS Virtual Camera"),
+        ] {
+            camera.links[0].virtual_camera = there;
+            let window = with_camera(os, &camera);
+            let text = format!("On DESKTOP-4F7K2, choose “{name}”");
+            assert!(contains(&window, &text));
+        }
+        camera.links[0].films = true;
+        camera.problem = Some("The camera of this computer cannot be used: no.".to_owned());
+        let mut window = with_camera(os, &camera);
+        assert!(shows(&window, "On: DESKTOP-4F7K2 is using it"));
+        assert!(contains(&window, "cannot be used: no."));
+        choose(&mut window, own, "No one");
+        let request = ToApp::OfferCamera(Access::NoOne);
+        assert_eq!(sent(&mut window), [Effect::App(request)]);
+        camera.links.clear();
+        let window = with_camera(os, &camera);
+        assert!(shows(&window, "Not connected"));
+    }
+}
+
+#[test]
+fn several_devices_can_use_a_camera_and_one_is_chosen_here() {
+    let mut camera = shared_camera();
+    camera.here.virtual_camera = VirtualCamera::Perry;
+    camera.links[0].virtual_camera = VirtualCamera::Perry;
+    let laptop = CameraLink {
+        device: FP_LAPTOP.to_owned(),
+        ..camera.links[0].clone()
     };
-    camera.links = vec![CameraLink {
-        device: FP_PC.to_owned(),
-        ..Default::default()
-    }];
+    camera.links.push(laptop);
+    for link in &mut camera.links {
+        link.camera = Offer::Offered;
+    }
+    camera.links[1].is_chosen = true;
+    let own = "Camera of this PC shared with";
+    let mut window = with_camera(Os::Windows, &camera);
+    choose(&mut window, own, "All devices");
+    let request = ToApp::OfferCamera(Access::Everyone);
+    assert_eq!(sent(&mut window), [Effect::App(request)]);
+    assert!(shows(&window, "Stop using the camera of Laptop"));
+    click(&mut window, "Use the camera of DESKTOP-4F7K2");
+    let request = ToApp::UseCameraOf(FP_PC.to_owned());
+    assert_eq!(sent(&mut window), [Effect::App(request)]);
+
+    camera.settings.offered_to = Access::Everyone;
+    let window = with_camera(Os::Windows, &camera);
+    assert!(contains(&window, "while a program there is using it"));
+    for link in &mut camera.links {
+        link.films = true;
+    }
+    let window = with_camera(Os::Windows, &camera);
+    let both = "On: DESKTOP-4F7K2 and Laptop are using it";
+    assert!(shows(&window, both));
+}
+
+#[test]
+fn the_virtual_camera_is_installed_when_there_is_a_use_for_it() {
+    let mut camera = shared_camera();
+    camera.here.virtual_camera = VirtualCamera::Missing;
     let window = with_camera(Os::Windows, &camera);
     assert!(contains(&window, "Not shared. Turn it on in Perry on"));
-    assert!(!shows(&window, "Install…"), "there is no use for it yet");
+    let install = "Virtual camera: Install…";
+    assert!(!shows(&window, install), "there is no use for it yet");
+    camera.links[0].camera = Offer::Nothing;
+    let window = with_camera(Os::Windows, &camera);
+    assert!(contains(&window, "It has no camera."));
+    assert!(!shows(&window, install), "there is no use for it");
     camera.links[0].camera = Offer::Offered;
-    let mut window = with_camera(Os::Windows, &camera);
-    assert!(contains(&window, "Needs the virtual camera"));
-    click(&mut window, "Install…");
-    let request = ToApp::InstallVirtualCamera;
-    assert_eq!(sent(&mut window), [Effect::App(request.clone())]);
-    camera.virtual_camera = VirtualCamera::Outdated;
-    let mut window = with_camera(Os::Windows, &camera);
-    click(&mut window, "Update…");
-    assert_eq!(sent(&mut window), [Effect::App(request)]);
-    camera.busy = true;
-    let mut window = with_camera(Os::Windows, &camera);
-    click(&mut window, "Update…");
-    assert_eq!(sent(&mut window), []);
-    camera.busy = false;
+    camera.links[0].is_chosen = true;
+    for (os, state, button) in [
+        (Os::Windows, VirtualCamera::Missing, install),
+        (
+            Os::Windows,
+            VirtualCamera::Outdated,
+            "Virtual camera: Update…",
+        ),
+        (Os::Mac, VirtualCamera::Missing, "Virtual camera: Get OBS…"),
+        (
+            Os::Mac,
+            VirtualCamera::NotAllowed,
+            "Virtual camera: Open Settings…",
+        ),
+    ] {
+        camera.here.virtual_camera = state;
+        let mut window = with_camera(os, &camera);
+        assert!(contains(&window, "Needs the virtual camera"));
+        click(&mut window, button);
+        let request = ToApp::InstallVirtualCamera;
+        assert_eq!(sent(&mut window), [Effect::App(request)]);
+        camera.busy = true;
+        let mut window = with_camera(os, &camera);
+        click(&mut window, button);
+        assert_eq!(sent(&mut window), []);
+        camera.busy = false;
+    }
 
-    camera.virtual_camera = VirtualCamera::Installed;
+    camera.here.virtual_camera = VirtualCamera::Perry;
     let mut window = with_camera(Os::Windows, &camera);
     assert!(contains(&window, "choose “Perry Camera”"));
-    click(&mut window, "Stop using");
+    click(&mut window, "Stop using the camera of DESKTOP-4F7K2");
     let stop = ToApp::StopCameraOf(FP_PC.to_owned());
     assert_eq!(sent(&mut window), [Effect::App(stop)]);
     let remove = "Remove the virtual camera…";
@@ -1632,6 +1761,10 @@ fn the_virtual_camera_is_installed_on_the_pc() {
     camera.links[0].camera = Offer::Locked;
     let window = with_camera(Os::Windows, &camera);
     assert!(contains(&window, "because it was locked"));
+    camera.here.virtual_camera = VirtualCamera::Obs;
+    let mut window = with_camera(Os::Mac, &camera);
+    click(&mut window, "General");
+    assert!(!shows(&window, remove), "it is not Perry’s");
 }
 
 /// Not a test: like `window_shots`, how several devices are arranged.
@@ -1715,48 +1848,44 @@ fn shared_shots() {
     let dir = std::env::var("PERRY_SHOTS").expect("PERRY_SHOTS is a directory");
     for os in [Os::Mac, Os::Windows] {
         let is_mac = os == Os::Mac;
+        let offer = if is_mac {
+            Offer::Private
+        } else {
+            Offer::Offered
+        };
+        let access = match is_mac {
+            true => Access::Only(FP_PC.to_owned()),
+            false => Access::NoOne,
+        };
         let sound = Sound {
             settings: SoundSettings {
                 shared: true,
-                output: Output::Here,
-                microphone: is_mac.then(|| FP_PC.to_owned()),
+                microphone: access.clone(),
+                ..Default::default()
             },
             links: vec![SoundLink {
                 device: FP_PC.to_owned(),
                 output: if is_mac { Place::Here } else { Place::Itself },
                 heard_here: is_mac,
-                microphone: if is_mac {
-                    Offer::Private
-                } else {
-                    Offer::Offered
-                },
-                virtual_microphone: Some(VirtualMicrophone::Steam),
+                microphone: offer,
+                is_chosen: true,
+                virtual_microphone: Some(VirtualMicrophone::Perry),
                 ..Default::default()
             }],
-            virtual_microphone: Some(VirtualMicrophone::Steam),
+            driver: Driver::Missing,
             ..Default::default()
         };
-        let camera = Camera {
-            offered_to: is_mac.then(|| FP_PC.to_owned()),
-            links: vec![CameraLink {
-                device: FP_PC.to_owned(),
-                camera: if is_mac {
-                    Offer::Private
-                } else {
-                    Offer::Offered
-                },
-                virtual_camera: VirtualCamera::Installed,
-                ..Default::default()
-            }],
-            virtual_camera: match is_mac {
-                true => VirtualCamera::Unavailable,
-                false => VirtualCamera::Installed,
-            },
-            ..Default::default()
-        };
+        let mut camera = shared_camera();
+        camera.settings.offered_to = access;
+        camera.here.is_there = is_mac;
+        camera.links[0].camera = offer;
+        camera.links[0].is_chosen = true;
+        camera.links[0].virtual_camera = VirtualCamera::Perry;
+        camera.here.virtual_camera = VirtualCamera::Perry;
         let pages = [
             ("devices", Page::Devices),
             ("audio", Page::Audio),
+            ("camera", Page::Camera),
             ("input", Page::Input),
             ("general", Page::General),
         ];

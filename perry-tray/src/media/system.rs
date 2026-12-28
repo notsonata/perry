@@ -7,10 +7,10 @@ use std::{
 };
 
 use camera_stream::{Picture, Size};
-use perry_tray::control::{VirtualCamera, VirtualMicrophone};
+use perry_tray::control::{CamerasHere, VirtualMicrophone};
 use sound_stream::Frame;
 
-use super::film::Film;
+use super::film::Audience;
 
 /// is given what was recorded, from a thread of its own
 pub type Heard = Box<dyn FnMut(&[Frame]) + Send>;
@@ -32,7 +32,10 @@ pub struct Watched {
 /// is told at first, and after each change
 pub type Watch = Box<dyn Fn(Watched) + Send>;
 
-/// for the virtual camera, which there is only on Windows
+/// is told at first, and after each change
+pub type WatchCameras = Box<dyn Fn(CamerasHere) + Send>;
+
+/// for the virtual camera
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 pub struct Show {
     /// in the right order
@@ -62,25 +65,13 @@ pub trait System: Send + Sync + 'static {
     /// nobody is at the computer
     fn is_locked(&self) -> bool;
 
-    /// The camera, which is on until this ends.
-    fn film(&self, _film: Arc<Film>, trouble: Trouble) -> Running {
-        run(
-            "filming",
-            trouble,
-            |_| Err("it cannot be shared".to_owned()),
-        )
-    }
+    /// The camera, which is on until this ends. Never a virtual one.
+    fn film(&self, audience: Arc<Audience>, trouble: Trouble) -> Running;
     /// like [`Self::ask_to_listen`]
-    fn ask_to_film(&self) {}
-    fn virtual_camera(&self) -> VirtualCamera {
-        VirtualCamera::Unavailable
-    }
+    fn ask_to_film(&self);
+    fn watch_cameras(&self, report: WatchCameras) -> Running;
     /// Programs can choose the virtual camera until this ends. Called within a Tokio runtime.
-    fn show(&self, _show: Show, trouble: Trouble) -> Running {
-        run("the virtual camera", trouble, |_| {
-            Err("there is none".to_owned())
-        })
-    }
+    fn show(&self, show: Show, trouble: Trouble) -> Running;
 }
 
 /// the pause after a problem

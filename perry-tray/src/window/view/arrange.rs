@@ -89,7 +89,7 @@ fn side(position: Position) -> &'static str {
 
 /// with a capital letter
 pub fn sentence(text: &str) -> String {
-    super::audio::capitalized(text)
+    super::offers::capitalized(text)
 }
 
 impl View {
