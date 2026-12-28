@@ -172,10 +172,14 @@ unsafe extern "C" fn callback(
     }
     // SAFETY: the event belongs to the caller, so it is not released here
     let cg_event = std::mem::ManuallyDrop::new(unsafe { CGEvent::from_ptr(event) });
-    let Some(press) = press_of(&cg_event).filter(|_| !is_emulated(&cg_event)) else {
+    let Some(press) = press_of(&cg_event) else {
         return event;
     };
     let position = shared.state.blocking_lock().current_pos;
+    // what another device presses is for this Mac, unless the pointer has gone on from here
+    if position.is_none() && is_emulated(&cg_event) {
+        return event;
+    }
     let mut keys = shared.keys.lock().unwrap_or_else(|e| e.into_inner());
     let decision = keys.decide(press, position.is_some());
     if let (Some((key, state)), Some(position)) = (decision.report, position) {

@@ -11,10 +11,13 @@ use eframe::egui::{
     Align, Color32, Context, Frame, Id, Key, Label, Layout, Modal, Response, RichText, TextEdit,
     Ui, vec2,
 };
-use lan_mouse_ipc::{ClientHandle, FrontendRequest, Position};
+use lan_mouse_ipc::{
+    ClientHandle, FrontendRequest,
+    layout::{Cell, ways},
+};
 use perry_tray::state::two_lines;
 
-use super::{View, arrange::side, audio::capitalized, set_focus, sync::SyncDialog, title};
+use super::{View, arrange::sentence, audio::capitalized, set_focus, sync::SyncDialog, title};
 use crate::window::{
     address::Address,
     model::{Connection, Device, Effect, Identity},
@@ -54,7 +57,8 @@ pub enum Dialog {
     Device {
         target: Option<Target>,
         address: String,
-        position: Position,
+        /// where a new one stands
+        cell: Cell,
         error: Option<String>,
         /// put the cursor into the field
         focus: bool,
@@ -120,8 +124,8 @@ impl View {
         let intro = match devices.is_empty() {
             true => "Click the side where your other computer stands to add it.",
             false => {
-                "Arrange them the way they stand on your desk. Push the pointer past that edge of \
-                 the screen to cross over."
+                "Drag them to where they stand on your desk; your other devices take this over. \
+                 Push the pointer past an edge of the screen to get to the device beside it."
             }
         };
         theme::note(ui, intro);
@@ -245,9 +249,8 @@ impl View {
                 ui.add(
                     Label::new(
                         "Allow it only if this is your device: compare this security code with \
-                         the one shown there, in Perry under Devices when you click the computer in \
-                         the middle. Any device can have this \
-                         name, but not this code.",
+                         the one shown there, in Perry under Devices when you click that \
+                         computer. Any device can have this name, but not this code.",
                     )
                     .wrap(),
                 );
@@ -296,7 +299,8 @@ impl View {
         let (status, colour) = status(ui, device);
         let name = self.model.name(device);
         let active = device.state.active;
-        let place = format!("{} {here}", side(device.config.pos));
+        let way = ways(&self.model.layout()).get(&handle).copied();
+        let place = way.map_or(String::new(), |way| sentence(&self.place_of(way)));
         let row = Row::new(&name).coloured_note(status, colour);
         let row = if active { row.note(&place) } else { row };
         row.strong().width(theme::TOGGLE.x).show(ui, |ui| {
@@ -306,6 +310,19 @@ impl View {
                 self.model.switch(handle, !active, &mut self.out);
             }
         });
+
+        let through = way.and_then(|way| way.from);
+        let devices = self.model.ready().and_then(|r| r.devices.as_ref());
+        if let Some(other) = through.and_then(|from| devices?.get(&from)) {
+            let other = self.model.name(other);
+            theme::cell(ui, |ui| {
+                let text = format!(
+                    "The pointer gets there through {other}. {other} and {name} ask once whether \
+                     to allow each other."
+                );
+                theme::note(ui, &text);
+            });
+        }
 
         theme::line(ui);
         let address = device.address().text();
@@ -324,7 +341,7 @@ impl View {
                 self.dialog = Some(Dialog::Device {
                     target: Some(target()),
                     address: address.clone(),
-                    position: device.config.pos,
+                    cell: device.config.cell(),
                     error: None,
                     focus: true,
                 });
@@ -374,11 +391,11 @@ impl View {
         }
     }
 
-    pub fn add_dialog(&mut self, position: Position) {
+    pub fn add_dialog(&mut self, cell: Cell) {
         self.dialog = Some(Dialog::Device {
             target: None,
             address: String::new(),
-            position,
+            cell,
             error: None,
             focus: true,
         });
@@ -422,11 +439,11 @@ impl View {
                 Dialog::Device {
                     target,
                     address,
-                    position,
+                    cell,
                     error,
                     focus,
                 } => {
-                    let place = target.is_none().then_some(*position);
+                    let place = target.is_none().then_some(*cell);
                     self.device_dialog(ui, place, address, error, focus)
                 }
                 Dialog::Rename { name, error, focus } => self.rename_dialog(ui, name, error, focus),
@@ -471,12 +488,12 @@ impl View {
             Dialog::Device {
                 target,
                 address,
-                position,
+                cell,
                 error,
                 focus,
             } => match (Address::parse(address), target.as_ref()) {
                 (Ok(address), None) => {
-                    self.model.add_device(address, *position, &mut self.out);
+                    self.model.add_device(address, *cell, &mut self.out);
                 }
                 (Ok(address), Some(target)) => {
                     self.model
@@ -557,14 +574,13 @@ impl View {
         &self,
         ui: &mut Ui,
         // of a new one
-        place: Option<Position>,
+        place: Option<Cell>,
         address: &mut String,
         error: &mut Option<String>,
         focus: &mut bool,
     ) -> Next {
-        let here = self.model.os.computer();
         let (title, action) = match place {
-            Some(place) => (format!("Add a device {} {here}", in_text(place)), "Add"),
+            Some(cell) => (format!("Add a device {}", self.beside(cell)), "Add"),
             None => ("Change address".to_owned(), "Save"),
         };
         dialog_title(ui, &title);
@@ -582,13 +598,9 @@ impl View {
             let text = RichText::new(error.as_str()).small().color(palette(ui).bad);
             ui.add(Label::new(text).wrap());
         }
-        if let Some(place) = place {
-            let mut text = "Perry must be running there too. Each device asks once whether to \
-                            allow the other."
-                .to_owned();
-            if !self.model.is_free(place) {
-                text.push_str(" The device that is at this side now is turned off.");
-            }
+        if place.is_some() {
+            let text = "Perry must be running there too. Each device asks once whether to allow \
+                        the other.";
             ui.add(Label::new(RichText::new(text).small().weak()).wrap());
         }
         let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
@@ -619,16 +631,6 @@ fn code(ui: &mut Ui, text: &str, size: f32, weak: bool) {
         text = text.weak();
     }
     ui.add(Label::new(text).selectable(true).extend());
-}
-
-/// "to the left of"
-fn in_text(position: Position) -> &'static str {
-    match position {
-        Position::Left => "to the left of",
-        Position::Right => "to the right of",
-        Position::Top => "above",
-        Position::Bottom => "below",
-    }
 }
 
 pub fn dialog_title(ui: &mut Ui, text: &str) {
@@ -664,6 +666,7 @@ fn buttons(ui: &mut Ui, confirm: impl FnOnce(&mut Ui) -> Response) -> Next {
 mod tests {
     use super::*;
     use crate::window::testing::device;
+    use lan_mouse_ipc::Position;
 
     #[test]
     fn a_device_that_got_the_address_of_another_is_not_it() {

@@ -13,17 +13,20 @@ use crate::{
     listen::{LanMouseListener, ListenerCreationError},
     redial::Redial,
     settings_sync::{Received, SettingsSync, SyncEvent, is_same_device},
+    shared_layout::{self, Arrangement},
 };
 use ::device_names::{self, Names};
 use futures::StreamExt;
 use lan_mouse_ipc::{
-    AsyncFrontendListener, ClientConfig, ClientHandle, FrontendEvent, FrontendRequest, HelperPeer,
-    IncomingSettings, IpcError, IpcListenerCreationError, LastSync, Position, Status, SyncResult,
+    AsyncFrontendListener, ClientConfig, ClientHandle, ClientState, FrontendEvent, FrontendRequest,
+    HelperPeer, IncomingSettings, IpcError, IpcListenerCreationError, LastSync, Position, Status,
+    SyncResult,
+    layout::{self, Layout},
 };
 use local_channel::mpsc::{Receiver, channel};
 use log;
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     io,
     net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex, RwLock},
@@ -96,6 +99,8 @@ pub struct Service {
     /// what this computer is called in the settings of its system
     computer: Option<String>,
     redial: Redial,
+    /// the clients the pointer goes to directly from here, and at which edge
+    neighbours: BTreeMap<ClientHandle, Position>,
     /// a device brought dragged files, and the drag goes on here
     dragging: bool,
     capture_window_id: Arc<Mutex<Option<input_capture::WindowIdentifier>>>,
@@ -278,6 +283,7 @@ impl Service {
             remember_at: None,
             computer,
             redial: Redial::new(),
+            neighbours: Default::default(),
             dragging: false,
             capture_window_id,
             emulation_window_id,
@@ -287,17 +293,7 @@ impl Service {
     }
 
     pub async fn run(&mut self) -> Result<(), ServiceError> {
-        let active = self.client_manager.active_clients();
-        for handle in active.iter() {
-            // small hack: `activate_client()` checks, if the client
-            // is already active in client_manager and does not create a
-            // capture barrier in that case so we have to deactivate it first
-            self.client_manager.deactivate_client(*handle);
-        }
-
-        for handle in active {
-            self.activate_client(handle);
-        }
+        self.use_configured();
 
         // Created once: a fresh `ctrl_c()` per iteration has no listener while
         // a branch is being handled, so a SIGINT arriving then would be lost.
@@ -387,11 +383,16 @@ impl Service {
         match request {
             FrontendRequest::Activate(handle, active) => {
                 self.set_client_active(handle, active);
-                self.save_config();
+                self.arranged();
+            }
+            FrontendRequest::Arrange(devices) => {
+                self.arrange(devices.into_iter().collect());
+                self.arranged();
             }
             FrontendRequest::AuthorizeKey(desc, fp) => {
                 self.add_authorized_key(desc, fp);
                 self.save_config();
+                self.introduce();
             }
             FrontendRequest::ChangePort(port) => self.change_port(port),
             FrontendRequest::Create => {
@@ -400,7 +401,8 @@ impl Service {
             }
             FrontendRequest::Delete(handle) => {
                 self.remove_client(handle);
-                self.save_config();
+                self.arrange(self.client_manager.layout());
+                self.arranged();
             }
             FrontendRequest::EnableCapture => self.capture.reenable(),
             FrontendRequest::EnableEmulation => self.emulation.reenable(),
@@ -419,7 +421,7 @@ impl Service {
             }
             FrontendRequest::UpdatePosition(handle, pos) => {
                 self.update_pos(handle, pos);
-                self.save_config();
+                self.arranged();
             }
             FrontendRequest::ResolveDns(handle) => self.resolve(handle),
             FrontendRequest::Sync => self.sync_frontend(),
@@ -539,6 +541,10 @@ impl Service {
                 self.notify_names();
                 self.remember_soon();
             }
+            SyncEvent::Arranged {
+                fingerprint,
+                arrangement,
+            } => self.arranged_by(&fingerprint, &arrangement),
             SyncEvent::Received(received) => {
                 let applied = self.receive_incoming(&received);
                 if applied {
@@ -627,10 +633,16 @@ impl Service {
 
     /// Find out which devices the clients are, by the connections there are.
     fn link_clients(&mut self) {
-        for handle in link_clients(&self.client_manager, &self.settings_sync) {
+        let linked = link_clients(&self.client_manager, &self.settings_sync);
+        for handle in &linked {
             log::info!("client {handle} is a known device now");
-            self.broadcast_client(handle);
+            self.broadcast_client(*handle);
             self.remember_soon();
+        }
+        // now the others can be told about it
+        let layout = self.client_manager.layout();
+        if self.config.arranged_at() > 0 && linked.iter().any(|h| layout.contains_key(h)) {
+            self.arranged();
         }
     }
 
@@ -678,6 +690,7 @@ impl Service {
                 hostname: c.hostname,
                 port: c.port,
                 pos: c.pos,
+                cell: c.cell,
                 active: s.active,
                 enter_hook: c.cmd,
                 leave_hook: c.leave_cmd,
@@ -689,6 +702,8 @@ impl Service {
         self.config.set_authorized_keys(authorized_keys);
         let names = self.settings_sync.names().given();
         self.config.set_device_names(names);
+        // the others are told what is saved
+        self.share_layout();
     }
 
     fn handle_config_change(&mut self) {
@@ -699,12 +714,9 @@ impl Service {
             let handle = self.client_manager.add_with_config(c);
             log::info!("added client {handle}");
             let (c, s) = self.client_manager.get_state(handle).unwrap();
-            if s.active {
-                self.client_manager.deactivate_client(handle);
-                self.activate_client(handle);
-            }
             self.notify_frontend(FrontendEvent::Created(handle, c, s));
         }
+        self.use_configured();
         let release_bind = self.config.release_bind();
         self.capture.set_release_bind(release_bind);
         self.emulation.set_incoming(self.config.incoming());
@@ -878,6 +890,7 @@ impl Service {
                 let ips = ips.unwrap_or_default();
                 self.client_manager.set_dns_ips(handle, ips);
                 self.link_clients();
+                self.introduce();
                 handle
             }
         };
@@ -1069,38 +1082,154 @@ impl Service {
     }
 
     fn deactivate_client(&mut self, handle: ClientHandle) {
-        log::debug!("deactivating client {handle}");
-        if self.client_manager.deactivate_client(handle) {
-            self.capture.destroy(handle);
-            self.broadcast_client(handle);
-            log::info!("deactivated client {handle}");
-        }
+        let mut layout = self.client_manager.layout();
+        layout.remove(&handle);
+        self.arrange(layout);
     }
 
+    /// Use this client where it stood last, or next to that if another one is there now.
     fn activate_client(&mut self, handle: ClientHandle) {
-        log::debug!("activating client {handle}");
-
-        /* resolve dns on activate */
-        self.resolve(handle);
-
-        /* deactivate potential other client at this position */
-        let Some(pos) = self.client_manager.get_pos(handle) else {
+        let Some((config, _)) = self.client_manager.get_state(handle) else {
             return;
         };
+        let mut layout = self.client_manager.layout();
+        if layout.contains_key(&handle) {
+            return self.resolve(handle);
+        }
+        let cell = layout::free_near(&layout, config.cell());
+        layout.insert(handle, cell);
+        self.arrange(layout);
+    }
 
-        if let Some(other) = self.client_manager.client_at(pos) {
-            if other != handle {
-                self.deactivate_client(other);
+    /// what the config file says, once its clients were added
+    fn use_configured(&mut self) {
+        for handle in self.client_manager.active_clients() {
+            self.resolve(handle);
+        }
+        self.arrange(self.client_manager.layout());
+        self.share_layout();
+        self.introduce();
+    }
+
+    /// Use exactly these clients, and have them stand like this.
+    fn arrange(&mut self, mut layout: Layout<ClientHandle>) {
+        let clients = self.client_manager.get_client_states();
+        layout.retain(|handle, _| clients.iter().any(|(h, ..)| h == handle));
+        layout::settle(&mut layout);
+        for (handle, ..) in clients {
+            let changed = match layout.get(&handle) {
+                Some(cell) => {
+                    let moved = self.client_manager.set_cell(handle, *cell);
+                    let activated = self.client_manager.activate_client(handle);
+                    if activated {
+                        log::info!("activated client {handle}");
+                        self.resolve(handle);
+                    }
+                    moved || activated
+                }
+                None => {
+                    let deactivated = self.client_manager.deactivate_client(handle);
+                    if deactivated {
+                        log::info!("deactivated client {handle}");
+                    }
+                    deactivated
+                }
+            };
+            if changed {
+                self.broadcast_client(handle);
             }
         }
 
-        /* activate the client */
-        if self.client_manager.activate_client(handle) {
-            /* notify capture and frontends */
-            self.capture.create(handle, pos, CaptureType::Default);
-            self.broadcast_client(handle);
-            log::info!("activated client {handle} ({pos})");
+        // the edges of the screen, first those that lead somewhere else now
+        let neighbours = layout::neighbours(&layout);
+        let before = std::mem::replace(&mut self.neighbours, neighbours.clone());
+        for (handle, pos) in &before {
+            if neighbours.get(handle) != Some(pos) {
+                self.capture.destroy(*handle);
+            }
         }
+        for (handle, pos) in neighbours {
+            if before.get(&handle) != Some(&pos) {
+                log::info!("the {pos} edge leads to client {handle}");
+                self.capture.create(handle, pos, CaptureType::Default);
+            }
+        }
+    }
+
+    /// The user has changed how the devices stand: save it and tell the others.
+    fn arranged(&mut self) {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        let now = now.map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(0));
+        // the clock of another device may be ahead
+        let time = now.max(self.config.arranged_at().saturating_add(1));
+        self.config.set_arranged_at(time);
+        self.save_config();
+        self.introduce();
+    }
+
+    /// Another device says how they stand, and that is news.
+    fn arranged_by(&mut self, sender: &str, arrangement: &Arrangement) {
+        // it may have been changed here since
+        if arrangement.time <= self.config.arranged_at() {
+            return;
+        }
+        let clients = self.client_manager.get_client_states();
+        let own = &self.public_key_fingerprint;
+        let Some(merged) = shared_layout::merge(own, sender, &clients, &arrangement.devices) else {
+            log::debug!("a device that does not use this one has arranged the others");
+            return;
+        };
+        log::info!("taking over how another device has arranged them");
+        let mut layout = merged.layout;
+        for (cell, device) in merged.new {
+            let mut config = ClientConfig {
+                hostname: device.hostname,
+                fix_ips: device.ips,
+                port: device.port,
+                ..Default::default()
+            };
+            config.set_cell(cell);
+            let state = ClientState {
+                ips: config.fix_ips.iter().copied().collect(),
+                fingerprint: Some(device.fingerprint),
+                ..Default::default()
+            };
+            let handle = self.client_manager.add_client();
+            log::info!("added client {handle}, which another device knows");
+            self.client_manager.set_config(handle, config.clone());
+            self.client_manager.set_state(handle, state.clone());
+            self.notify_frontend(FrontendEvent::Created(handle, config, state));
+            layout.insert(handle, cell);
+        }
+        self.arrange(layout);
+        self.config.set_arranged_at(arrangement.time);
+        self.save_config();
+    }
+
+    fn share_layout(&self) {
+        let clients = self.client_manager.get_client_states();
+        let time = self.config.arranged_at();
+        let own = &self.public_key_fingerprint;
+        self.settings_sync.layout().set_own(time, own, &clients);
+    }
+
+    /// Get to know the devices that are used. One that the pointer only reaches through another
+    /// device would never be connected otherwise, and so nobody would be asked to allow it.
+    fn introduce(&self) {
+        let allowed = self.authorized_keys.read().expect("lock");
+        let clients = self.client_manager.get_client_states().into_iter();
+        let handles: Vec<_> = clients
+            .filter(|(_, _, state)| state.active && !state.ips.is_empty())
+            // whoever was refused is asked about when the pointer goes there
+            .filter(|(_, _, s)| (s.fingerprint.as_ref()).is_none_or(|f| allowed.contains_key(f)))
+            .map(|(handle, ..)| handle)
+            .collect();
+        let connector = self.connector.clone();
+        tokio::task::spawn_local(async move {
+            for handle in handles {
+                connector.connect(handle).await;
+            }
+        });
     }
 
     fn change_port(&mut self, port: u16) {
@@ -1119,12 +1248,8 @@ impl Service {
     }
 
     fn remove_client(&mut self, handle: ClientHandle) {
-        if self
-            .client_manager
-            .remove_client(handle)
-            .map(|(_, s)| s.active)
-            .unwrap_or(false)
-        {
+        self.client_manager.remove_client(handle);
+        if self.neighbours.remove(&handle).is_some() {
             self.capture.destroy(handle);
         }
         self.notify_frontend(FrontendEvent::Deleted(handle));
@@ -1150,10 +1275,13 @@ impl Service {
     }
 
     fn update_pos(&mut self, handle: ClientHandle, pos: Position) {
-        // update state in event input emulator & input capture
-        if self.client_manager.set_pos(handle, pos) {
-            self.deactivate_client(handle);
-            self.activate_client(handle);
+        let cell = layout::HERE.beside(pos);
+        let mut layout = self.client_manager.layout();
+        if layout.contains_key(&handle) {
+            layout::put(&mut layout, handle, cell);
+            self.arrange(layout);
+        } else {
+            self.client_manager.set_cell(handle, cell);
         }
         self.broadcast_client(handle);
     }

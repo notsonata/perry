@@ -29,7 +29,8 @@
 //! is anything of a run that another one came after.
 //!
 //! The same connections carry the names of the devices, see [`crate::device_names`], and who
-//! has a helper for files or sound, see [`crate::helpers`].
+//! has a helper for files or sound, see [`crate::helpers`], and how the devices stand, see
+//! [`crate::shared_layout`].
 //!
 //! An allowed device can control this computer anyway, so nobody is asked. The sender must
 //! be allowed at the moment the request arrives, and can change nothing but
@@ -43,6 +44,7 @@ use crate::{
     device_names::{DeviceNames, Outcome},
     files::Files,
     helpers::{Helpers, Kind},
+    shared_layout::{self, Arrangement, SharedLayout},
 };
 use lan_mouse_ipc::{ClientConfig, ClientHandle, ClientState, IncomingSettings, SyncResult};
 use local_channel::mpsc::{Receiver, Sender, channel};
@@ -84,6 +86,11 @@ pub(crate) enum SyncEvent {
     Opened,
     /// a device calls itself something else now, see [`SettingsSync::names`]
     Renamed,
+    /// The device with this fingerprint says how they all stand. It is allowed to.
+    Arranged {
+        fingerprint: String,
+        arrangement: Arrangement,
+    },
     /// a device wants its settings to be used here; to be passed to [`SettingsSync::answer`]
     Received(Received),
     /// the end of [`SettingsSync::send`]
@@ -169,6 +176,7 @@ struct Inner {
     authorized_keys: AuthorizedKeys,
     /// exchanged over the same connections
     names: DeviceNames,
+    layout: SharedLayout,
     /// announced over the same connections
     files: Files,
     media: Helpers,
@@ -203,6 +211,7 @@ impl SettingsSync {
             media: Helpers::new(Kind::Media, authorized_keys.clone()),
             authorized_keys,
             names: Default::default(),
+            layout: Default::default(),
             events,
             conns: Default::default(),
             // every `RandomState` is seeded by the system
@@ -246,6 +255,10 @@ impl SettingsSync {
 
     pub(crate) fn names(&self) -> &DeviceNames {
         &self.0.names
+    }
+
+    pub(crate) fn layout(&self) -> &SharedLayout {
+        &self.0.layout
     }
 
     pub(crate) fn files(&self) -> &Files {
@@ -481,7 +494,11 @@ impl SettingsConnection {
     pub(crate) fn received(&self, datagram: &[u8]) -> bool {
         self.connection.heard.set(Instant::now());
         match Message::decode(datagram) {
-            None => return self.received_name(datagram) || self.received_helper(datagram),
+            None => {
+                return self.received_name(datagram)
+                    || self.received_layout(datagram)
+                    || self.received_helper(datagram);
+            }
             Some(Message::Announcement) => {
                 self.connection.supported.set(true);
                 let Connection {
@@ -489,10 +506,10 @@ impl SettingsConnection {
                 } = &*self.connection;
                 if self.is_allowed() {
                     send(conn.clone(), self.sync.0.names.announcement(fingerprint));
-                    for helpers in self.sync.helpers() {
-                        if let Some(announcement) = helpers.announcement() {
-                            send(conn.clone(), announcement);
-                        }
+                    let helpers = self.sync.helpers();
+                    let helpers = helpers.into_iter().filter_map(|h| h.announcement());
+                    for announcement in helpers.chain(self.sync.0.layout.announcement()) {
+                        send(conn.clone(), announcement);
                     }
                 }
             }
@@ -526,6 +543,26 @@ impl SettingsConnection {
             Outcome::Renamed => {
                 // the receiver is only gone during shutdown
                 let _ = inner.events.send(SyncEvent::Renamed);
+            }
+        }
+        true
+    }
+
+    /// Returns whether `datagram` was a message about how the devices stand.
+    fn received_layout(&self, datagram: &[u8]) -> bool {
+        let inner = &*self.sync.0;
+        let fingerprint = &self.connection.fingerprint;
+        let is_allowed = self.is_allowed();
+        match (inner.layout).received(datagram, fingerprint, is_allowed) {
+            shared_layout::Outcome::NotOurs => return false,
+            shared_layout::Outcome::Nothing => {}
+            shared_layout::Outcome::Send(answer) => send(self.connection.conn.clone(), answer),
+            shared_layout::Outcome::Received(arrangement) => {
+                // the receiver is only gone during shutdown
+                let _ = inner.events.send(SyncEvent::Arranged {
+                    fingerprint: fingerprint.clone(),
+                    arrangement,
+                });
             }
         }
         true

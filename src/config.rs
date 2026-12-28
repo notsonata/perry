@@ -20,7 +20,7 @@ use toml_edit::DocumentMut;
 
 use input_emulation::{Modifier, PeerSettings};
 use lan_mouse_cli::CliArgs;
-use lan_mouse_ipc::{DEFAULT_PORT, IncomingSettings, ModifierKey, Position};
+use lan_mouse_ipc::{Cell, DEFAULT_PORT, IncomingSettings, ModifierKey, Position};
 
 use input_event::scancode::{
     self,
@@ -74,6 +74,9 @@ struct ConfigToml {
     name: Option<String>,
     /// Perry: share clipboard text with authorized peers (default: true)
     clipboard: Option<bool>,
+    /// Perry: when the user last changed how the devices stand, in milliseconds since 1970,
+    /// see [`crate::shared_layout`]
+    arranged_at: Option<u64>,
     clients: Option<Vec<TomlClient>>,
     authorized_fingerprints: Option<HashMap<String, String>>,
     /// Perry: how input from each sending peer is transformed on this machine.
@@ -347,6 +350,8 @@ struct TomlClient {
     ips: Option<Vec<IpAddr>>,
     port: Option<u16>,
     position: Option<Position>,
+    /// Perry: columns to the right and rows below, if it is not right beside this computer
+    cell: Option<(i32, i32)>,
     activate_on_startup: Option<bool>,
     enter_hook: Option<String>,
     leave_hook: Option<String>,
@@ -590,6 +595,8 @@ pub struct ConfigClient {
     pub hostname: Option<String>,
     pub port: u16,
     pub pos: Position,
+    /// see [`lan_mouse_ipc::ClientConfig::cell`]
+    pub cell: Option<Cell>,
     pub active: bool,
     pub enter_hook: Option<String>,
     pub leave_hook: Option<String>,
@@ -604,13 +611,16 @@ impl From<TomlClient> for ConfigClient {
         let hostname = toml.hostname;
         let ips = HashSet::from_iter(toml.ips.into_iter().flatten());
         let port = toml.port.unwrap_or(DEFAULT_PORT);
-        let pos = toml.position.unwrap_or_default();
+        let cell = toml.cell.map(|(x, y)| Cell::new(x, y));
+        let side = cell.map(Cell::side);
+        let pos = toml.position.or(side).unwrap_or_default();
         let fingerprint = toml.fingerprint.and_then(|f| normalize_fingerprint(&f));
         Self {
             ips,
             hostname,
             port,
             pos,
+            cell,
             active,
             enter_hook,
             leave_hook,
@@ -641,6 +651,7 @@ impl From<ConfigClient> for TomlClient {
             ips,
             port,
             position,
+            cell: client.cell.map(|cell| (cell.x, cell.y)),
             activate_on_startup,
             enter_hook,
             leave_hook,
@@ -954,6 +965,17 @@ impl Config {
         self.config_toml
             .get_or_insert_with(Default::default)
             .clipboard = Some(enabled);
+    }
+
+    /// when the user last changed how the devices stand, 0 if never
+    pub fn arranged_at(&self) -> u64 {
+        let config = self.config_toml.as_ref();
+        config.and_then(|c| c.arranged_at).unwrap_or(0)
+    }
+
+    pub fn set_arranged_at(&mut self, time: u64) {
+        let config = self.config_toml.get_or_insert_with(Default::default);
+        config.arranged_at = Some(time);
     }
 
     /// what the user calls this device
@@ -1892,6 +1914,38 @@ pointer_speed = 0.8
             let reloaded = toml_edit::de::from_document::<ConfigToml>(doc).unwrap();
             assert_eq!(reloaded, original, "{text}");
         }
+    }
+
+    #[test]
+    fn how_the_devices_stand_makes_the_round_trip() {
+        let dir = TempDir::new("arranged");
+        // the first one is from before there were cells
+        let text = "[[clients]]\nhostname = \"a\"\nposition = \"top\"\n\
+                    [[clients]]\nhostname = \"b\"\ncell = [2, 0]\n";
+        let mut config = config_with(&dir, text);
+        assert_eq!(config.arranged_at(), 0);
+        let by_name = |config: &Config| {
+            let mut clients = config.clients();
+            clients.sort_by_key(|c| c.hostname.clone());
+            clients
+        };
+        let mut clients = by_name(&config);
+        assert_eq!((clients[0].pos, clients[0].cell), (Position::Top, None));
+        let cell = Some(Cell::new(2, 0));
+        assert_eq!((clients[1].pos, clients[1].cell), (Position::Right, cell));
+
+        clients[0].cell = Some(Cell::new(-3, 1));
+        clients[0].pos = Position::Left;
+        config.set_clients(clients);
+        config.set_arranged_at(1_798_000_000_123);
+        config.write_back().unwrap();
+        let written = fs::read_to_string(dir.path("config.toml")).unwrap();
+        let read = config_with(&dir, written);
+        assert_eq!(read.arranged_at(), 1_798_000_000_123);
+        let clients = by_name(&read);
+        assert_eq!(clients[0].cell, Some(Cell::new(-3, 1)));
+        assert_eq!(clients[0].pos, Position::Left);
+        assert_eq!(clients[1].cell, cell);
     }
 
     #[test]

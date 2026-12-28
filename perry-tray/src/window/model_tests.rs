@@ -1,6 +1,8 @@
 use std::{collections::HashMap, time::Instant};
 
-use lan_mouse_ipc::{ClientConfig, ClientState, FrontendEvent, FrontendRequest, Position};
+use lan_mouse_ipc::{
+    Cell, ClientConfig, ClientState, FrontendEvent, FrontendRequest, Position, layout::HERE,
+};
 use perry_tray::{
     control::{Page, Service, ToApp, ToWindow},
     permissions::Permissions,
@@ -21,7 +23,7 @@ fn a_new_device_is_set_up_once_the_service_has_created_it() {
     let (mut model, mut out) = (ready(Os::Mac), vec![]);
     let now = Instant::now();
     let address = Address::parse("office-pc, 192.0.2.20").unwrap();
-    model.add_device(address.clone(), Position::Left, &mut out);
+    model.add_device(address.clone(), Cell::new(2, 0), &mut out);
     assert_eq!(requests(&mut out), [FrontendRequest::Create]);
 
     // somebody else's
@@ -40,8 +42,12 @@ fn a_new_device_is_set_up_once_the_service_has_created_it() {
         [
             FrontendRequest::UpdateHostname(9, address.hostname.clone()),
             FrontendRequest::UpdateFixIps(9, address.ips.clone()),
-            FrontendRequest::UpdatePosition(9, Position::Left),
-            FrontendRequest::Activate(9, true),
+            // in a row with the one that is used, and somebody else's above
+            FrontendRequest::Arrange(vec![
+                (1, Cell::new(1, 0)),
+                (8, Cell::new(0, -1)),
+                (9, Cell::new(2, 0)),
+            ]),
         ]
     );
     // only once
@@ -52,7 +58,7 @@ fn a_new_device_is_set_up_once_the_service_has_created_it() {
 #[test]
 fn a_device_that_could_not_be_added_is_reported() {
     let (mut model, mut out) = (ready(Os::Mac), vec![]);
-    model.add_device(Address::parse("pc").unwrap(), Position::Left, &mut out);
+    model.add_device(Address::parse("pc").unwrap(), Cell::new(-1, 0), &mut out);
     model.disconnected();
     let problem = model.problem().unwrap();
     assert_eq!(problem.fix, Fix::Dismiss);
@@ -228,67 +234,54 @@ fn connections() {
     assert_eq!(d.connection(), Connection::Connected);
 }
 
-fn placed(model: &Model, handle: u64, position: Position) -> Vec<Effect> {
+/// what the service is asked for, if anything
+fn arranged(change: impl FnOnce(&mut Vec<Effect>)) -> Vec<(u64, (i32, i32))> {
     let mut out = vec![];
-    model.place(handle, position, &mut out);
-    out
-}
-
-fn switched(model: &Model, handle: u64, on: bool) -> Vec<Effect> {
-    let mut out = vec![];
-    model.switch(handle, on, &mut out);
-    out
+    change(&mut out);
+    match requests(&mut out).pop() {
+        Some(FrontendRequest::Arrange(devices)) => {
+            let devices = devices.into_iter();
+            devices.map(|(handle, c)| (handle, (c.x, c.y))).collect()
+        }
+        None => vec![],
+        other => panic!("{other:?}"),
+    }
 }
 
 #[test]
 fn a_device_is_placed() {
-    use FrontendRequest::{Activate, UpdatePosition};
     // 1 is used on the right, 2 is not used and was on the left
     let mut model = ready(Os::Mac);
-    let to = |requests: &[FrontendRequest]| {
-        let effects = requests.iter().cloned().map(Effect::Service);
-        effects.collect::<Vec<_>>()
-    };
-    let top = Position::Top;
-    assert_eq!(placed(&model, 1, top), to(&[UpdatePosition(1, top)]));
-    assert_eq!(placed(&model, 1, Position::Right), []);
-    assert_eq!(placed(&model, 9, top), [], "it is gone");
-    // the place decides whether it is used
-    let left = Position::Left;
-    assert_eq!(placed(&model, 2, left), to(&[Activate(2, true)]));
-    let right = Position::Right;
-    let requests = [UpdatePosition(2, right), Activate(2, true)];
-    assert_eq!(placed(&model, 2, right), to(&requests));
+    let placed =
+        |model: &Model, handle, x, y| arranged(|out| model.place(handle, Cell::new(x, y), out));
+    assert_eq!(placed(&model, 1, 0, -1), [(1, (0, -1))]);
+    assert_eq!(placed(&model, 1, 1, 0), [], "it is there already");
+    assert_eq!(placed(&model, 9, 0, -1), [], "it is gone");
+    // beyond the first one
+    assert_eq!(placed(&model, 2, 2, 0), [(1, (1, 0)), (2, (2, 0))]);
 
-    // two that are used swap: the service turns off the one that was there
-    let laptop = device("laptop", left, true);
+    let mut laptop = device("laptop", Position::Right, true);
+    laptop.config.set_cell(Cell::new(2, 0));
     let on = FrontendEvent::State(2, laptop.config, laptop.state);
     model.event(on, Instant::now(), &mut vec![]);
-    let requests = [
-        UpdatePosition(1, left),
-        UpdatePosition(2, right),
-        Activate(2, true),
-    ];
-    assert_eq!(placed(&model, 1, left), to(&requests));
+    // they change places
+    let swapped = [(1, (2, 0)), (2, (1, 0))];
+    assert_eq!(placed(&model, 1, 2, 0), swapped);
+    assert_eq!(placed(&model, 2, 1, 0), swapped);
+    // this computer in the middle, and then where it is
+    let this = |cell| arranged(|out| model.place_this(cell, out));
+    assert_eq!(this(Cell::new(1, 0)), [(1, (-1, 0)), (2, (1, 0))]);
+    assert_eq!(this(HERE), []);
 }
 
 #[test]
-fn a_device_that_is_switched_on_takes_no_place_away() {
-    use FrontendRequest::{Activate, UpdatePosition};
-    let mut model = ready(Os::Mac);
-    let to = |requests: &[FrontendRequest]| {
-        let effects = requests.iter().cloned().map(Effect::Service);
-        effects.collect::<Vec<_>>()
-    };
-    assert_eq!(switched(&model, 1, false), to(&[Activate(1, false)]));
-    // where it was
-    assert_eq!(switched(&model, 2, true), to(&[Activate(2, true)]));
-    let laptop = device("laptop", Position::Right, false);
-    let off = FrontendEvent::State(2, laptop.config, laptop.state);
-    model.event(off, Instant::now(), &mut vec![]);
-    let left = Position::Left;
-    let requests = [UpdatePosition(2, left), Activate(2, true)];
-    assert_eq!(switched(&model, 2, true), to(&requests));
+fn the_service_finds_a_place_for_a_device_that_is_switched_on() {
+    let model = ready(Os::Mac);
+    for on in [true, false] {
+        let mut out = vec![];
+        model.switch(2, on, &mut out);
+        assert_eq!(requests(&mut out), [FrontendRequest::Activate(2, on)]);
+    }
 }
 
 #[test]

@@ -8,7 +8,8 @@ use std::{
 use device_names::Names;
 use lan_mouse_ipc::{
     ClientConfig, ClientHandle, ClientState, ClipboardStatus, FrontendEvent, FrontendRequest,
-    IncomingSettings, LastSync, Position, SyncResult, SyncTarget,
+    IncomingSettings, LastSync, SyncResult, SyncTarget,
+    layout::{self, Cell, Layout},
 };
 use perry_tray::{
     control::{Page, Service, Status, ToApp, ToWindow, Trouble},
@@ -80,8 +81,8 @@ pub struct Device {
     pub state: ClientState,
 }
 
-/// host name, addresses and side; not what the service finds out, such as who is active
-pub type Identity = (Address, Position);
+/// host name, addresses and place; not what the service finds out, such as who is active
+pub type Identity = (Address, Cell);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Connection {
@@ -106,7 +107,7 @@ impl Device {
 
     /// What makes it this device and not another one that got the same handle.
     pub fn identity(&self) -> Identity {
-        (self.address(), self.config.pos)
+        (self.address(), self.config.cell())
     }
 
     pub fn connection(&self) -> Connection {
@@ -156,7 +157,7 @@ pub struct Model {
     /// `None` while there is no connection
     remote: Option<Remote>,
     /// asked the service for a new device, which is to be set up like this
-    adding: Option<(Address, Position)>,
+    adding: Option<(Address, Cell)>,
     /// fingerprints that were answered, until the app has taken them off its list
     answered: HashSet<String>,
     /// a problem only the window knows about
@@ -226,12 +227,9 @@ impl Model {
                     .get_or_insert_default()
                     .insert(handle, device);
                 // others may add devices as well, but not empty ones at the same time
-                if let Some((address, position)) = self.adding.take_if(|_| new) {
+                if let Some((address, cell)) = self.adding.take_if(|_| new) {
                     out.extend(address_requests(handle, &Address::default(), &address));
-                    out.push(Effect::Service(FrontendRequest::UpdatePosition(
-                        handle, position,
-                    )));
-                    out.push(Effect::Service(FrontendRequest::Activate(handle, true)));
+                    self.place(handle, cell, out);
                 }
             }
             FrontendEvent::State(handle, config, state) => {
@@ -453,8 +451,8 @@ impl Model {
     }
 
     /// The service first creates an empty device, see [`FrontendEvent::Created`] above.
-    pub fn add_device(&mut self, address: Address, position: Position, out: &mut Vec<Effect>) {
-        self.adding = Some((address, position));
+    pub fn add_device(&mut self, address: Address, cell: Cell, out: &mut Vec<Effect>) {
+        self.adding = Some((address, cell));
         out.push(Effect::Service(FrontendRequest::Create));
     }
 
@@ -465,55 +463,42 @@ impl Model {
         }
     }
 
-    /// the device that is on at this side; the service turns it off for another one
-    fn device_at(&self, position: Position) -> Option<ClientHandle> {
-        let devices = self.ready()?.devices.as_ref()?;
-        let mut at = devices
-            .iter()
-            .filter(|(_, d)| d.state.active && d.config.pos == position);
-        at.next().map(|(handle, _)| *handle)
-    }
-
-    pub fn is_free(&self, position: Position) -> bool {
-        self.device_at(position).is_none()
-    }
-
-    /// Use this device, at this side. The one that is there takes its place, if it had one.
-    pub fn place(&self, handle: ClientHandle, position: Position, out: &mut Vec<Effect>) {
+    /// how the devices that are used stand around this one
+    pub fn layout(&self) -> Layout<ClientHandle> {
         let devices = self.ready().and_then(|r| r.devices.as_ref());
-        let Some(device) = devices.and_then(|d| d.get(&handle)) else {
-            return;
-        };
-        let (active, from) = (device.state.active, device.config.pos);
-        let other = self.device_at(position).filter(|other| *other != handle);
-        let mut send = |request| out.push(Effect::Service(request));
-        if from != position {
-            send(FrontendRequest::UpdatePosition(handle, position));
-        }
-        if !active {
-            send(FrontendRequest::Activate(handle, true));
-        } else if let Some(other) = other {
-            // the service has turned it off
-            send(FrontendRequest::UpdatePosition(other, from));
-            send(FrontendRequest::Activate(other, true));
+        let used = devices
+            .into_iter()
+            .flatten()
+            .filter(|(_, d)| d.state.active);
+        used.map(|(handle, d)| (*handle, d.config.cell())).collect()
+    }
+
+    /// Use this device, in this place. The one that is there takes its place, if it had one.
+    pub fn place(&self, handle: ClientHandle, cell: Cell, out: &mut Vec<Effect>) {
+        let devices = self.ready().and_then(|r| r.devices.as_ref());
+        if devices.is_some_and(|devices| devices.contains_key(&handle)) {
+            self.arrange(out, |layout| layout::put(layout, handle, cell));
         }
     }
 
-    /// Use this device or not. It comes back where it was, or where nothing is.
+    /// Put this computer into a place among the others.
+    pub fn place_this(&self, cell: Cell, out: &mut Vec<Effect>) {
+        self.arrange(out, |layout| layout::put_here(layout, cell));
+    }
+
+    fn arrange(&self, out: &mut Vec<Effect>, change: impl FnOnce(&mut Layout<ClientHandle>)) {
+        let before = self.layout();
+        let mut layout = before.clone();
+        change(&mut layout);
+        if layout != before {
+            let request = FrontendRequest::Arrange(layout.into_iter().collect());
+            out.push(Effect::Service(request));
+        }
+    }
+
+    /// Use this device or not. It comes back where it was, or next to that.
     pub fn switch(&self, handle: ClientHandle, on: bool, out: &mut Vec<Effect>) {
-        let devices = self.ready().and_then(|r| r.devices.as_ref());
-        let was = devices.and_then(|d| d.get(&handle)).map(|d| d.config.pos);
-        let order = [
-            Position::Right,
-            Position::Left,
-            Position::Top,
-            Position::Bottom,
-        ];
-        let mut free = was.into_iter().chain(order).filter(|p| self.is_free(*p));
-        match free.next().or(was) {
-            Some(position) if on => self.place(handle, position, out),
-            _ => out.push(Effect::Service(FrontendRequest::Activate(handle, on))),
-        }
+        out.push(Effect::Service(FrontendRequest::Activate(handle, on)));
     }
 
     pub fn problem(&self) -> Option<Problem> {

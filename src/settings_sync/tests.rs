@@ -55,7 +55,7 @@ impl Machine {
                     } => {
                         let _ = results_tx.send((id, client, result));
                     }
-                    SyncEvent::Opened | SyncEvent::Renamed => {}
+                    SyncEvent::Opened | SyncEvent::Renamed | SyncEvent::Arranged { .. } => {}
                 }
             }
         });

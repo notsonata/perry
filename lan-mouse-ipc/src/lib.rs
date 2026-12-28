@@ -18,12 +18,15 @@ use serde::{Deserialize, Serialize};
 
 mod connect;
 mod connect_async;
+pub mod layout;
 mod listen;
 
 pub use connect::{FrontendEventReader, FrontendRequestWriter, connect, try_connect};
 pub use connect_async::{
     AsyncFrontendEventReader, AsyncFrontendRequestWriter, connect_async, finish,
 };
+pub use layout::Cell;
+use layout::HERE;
 pub use listen::AsyncFrontendListener;
 
 #[derive(Debug, Error)]
@@ -140,6 +143,10 @@ pub struct ClientConfig {
     pub port: u16,
     /// position of a client on screen
     pub pos: Position,
+    /// Perry: where it stands, if that is not right beside this computer at `pos`; see
+    /// [`Self::cell`]
+    #[serde(default)]
+    pub cell: Option<Cell>,
     /// enter hook
     pub cmd: Option<String>,
     /// leave hook
@@ -153,9 +160,23 @@ impl Default for ClientConfig {
             hostname: Default::default(),
             fix_ips: Default::default(),
             pos: Default::default(),
+            cell: None,
             cmd: None,
             leave_cmd: None,
         }
+    }
+}
+
+impl ClientConfig {
+    /// Where it stands. A cell that is not at `pos` does not count: `pos` was changed alone.
+    pub fn cell(&self) -> Cell {
+        let cell = self.cell.filter(|cell| cell.side() == self.pos);
+        cell.unwrap_or(HERE.beside(self.pos))
+    }
+
+    pub fn set_cell(&mut self, cell: Cell) {
+        self.pos = cell.side();
+        self.cell = (cell != HERE.beside(self.pos)).then_some(cell);
     }
 }
 
@@ -373,6 +394,9 @@ pub enum FrontendRequest {
     UpdatePort(ClientHandle, u16),
     /// update position
     UpdatePosition(ClientHandle, Position),
+    /// Perry: Use exactly these clients, and have them stand like this. The other devices are
+    /// told as well.
+    Arrange(Vec<(ClientHandle, Cell)>),
     /// update fix-ips
     UpdateFixIps(ClientHandle, Vec<IpAddr>),
     /// request reenabling input capture

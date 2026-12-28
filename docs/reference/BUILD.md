@@ -250,9 +250,11 @@ On each machine, use Perry's menu:
    ```
 2. Move the pointer across the edge. The other machine shows **Approve new device …** with the name of the first
    one, for example "Device ab:cd:ef:01". Compare the security code with the one in Perry's settings
-   (**Settings… → Devices**, then click the computer in the middle) on the first machine, then allow it: any device can have the same name, but not the same code
+   (**Settings… → Devices**, then click this computer in the grid) on the first machine, then allow it: any device can have the same name, but not the same code
    ([ADR 0006](../decisions/0006-device-names.md)).
 3. Both machines must approve each other, so the first one asks as well. Perry sends nothing to a machine you have not approved.
+
+**Three or more machines:** arrange them on one of them under **Settings… → Devices**; the others take it over ([ADR 0014](../decisions/0014-arrangement.md)). In the file, `cell = [2, 0]` is two columns to the right of this machine, `[0, -1]` is above it. Each pair that is approved for the first time asks once on both sides.
 
 ## Modifier remap and scrolling
 

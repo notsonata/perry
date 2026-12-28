@@ -220,6 +220,7 @@ fn add(manager: &ClientManager, ip: &str, fingerprint: Option<&str>) -> ClientHa
         hostname: None,
         port: DEFAULT_PORT,
         pos: Default::default(),
+        cell: None,
         active: true,
         enter_hook: None,
         leave_hook: None,

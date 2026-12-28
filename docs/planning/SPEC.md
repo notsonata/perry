@@ -37,5 +37,6 @@ Additions on top of Lan Mouse:
 - Gestures from a PC touchpad into the Mac.
 - Audio, microphone, camera and files. They were asked for on 2026-12-16 and follow after the MVP: Phase 5.
 - A fancy GUI. A short menu and a plain settings window (since 2026-12-16, ADR 0005). Upstream's GTK frontend is left as is and is not required for Perry's builds.
+- More than two machines. Asked for on 2026-12-29: [ADR 0014](../decisions/0014-arrangement.md).
 - Linux-specific work beyond keeping the upstream build green.
-- More than two machines, and multi-monitor edge cases beyond what upstream already supports.
+- Multi-monitor edge cases beyond what upstream already supports.

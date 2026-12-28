@@ -20,3 +20,4 @@ mod redial;
 mod search;
 pub mod service;
 mod settings_sync;
+mod shared_layout;

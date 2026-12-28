@@ -8,8 +8,8 @@ use egui_kittest::{
     kittest::{NodeT, Queryable},
 };
 use lan_mouse_ipc::{
-    ClientConfig, ClientState, ClipboardStatus, FrontendEvent, FrontendRequest, IncomingSettings,
-    LastSync, ModifierKey, Position, SyncResult, SyncTarget,
+    Cell, ClientConfig, ClientState, ClipboardStatus, FrontendEvent, FrontendRequest,
+    IncomingSettings, LastSync, ModifierKey, Position, SyncResult, SyncTarget,
 };
 use perry_tray::{
     control::{
@@ -261,55 +261,108 @@ fn devices_are_switched() {
     assert_eq!(sent(&mut window), [service(request)]);
 }
 
+fn arrange<const N: usize>(devices: [(u64, i32, i32); N]) -> Effect {
+    let devices = devices.map(|(handle, x, y)| (handle, Cell::new(x, y)));
+    service(FrontendRequest::Arrange(devices.into()))
+}
+
+fn drag(window: &mut Window, from: &str, to: &str) {
+    let [from, to] = [from, to].map(|label| control(window, label).rect().center());
+    drag_to(window, from, to);
+}
+
+fn drag_to(window: &mut Window, from: egui::Pos2, to: egui::Pos2) {
+    window.drag_at(from);
+    window.run();
+    window.hover_at(to);
+    window.run();
+    window.drop_at(to);
+    window.run();
+}
+
 #[test]
 fn a_device_is_chosen_for_a_place() {
-    let place = |position| service(FrontendRequest::UpdatePosition(1, position));
     let mut window = on_page(Os::Mac, Page::Devices);
     choose(&mut window, "Above this Mac: empty", "office-pc");
-    assert_eq!(sent(&mut window), [place(Position::Top)]);
-    // it is there already
-    let change = "Change what is right of this Mac";
-    choose(&mut window, change, "office-pc");
-    assert_eq!(sent(&mut window), []);
-    // the one that was not used takes the place, and is what is shown now
-    choose(&mut window, change, "192.0.2.31");
-    let expected = [
-        service(FrontendRequest::UpdatePosition(2, Position::Right)),
-        service(FrontendRequest::Activate(2, true)),
-    ];
-    assert_eq!(sent(&mut window), expected);
+    assert_eq!(sent(&mut window), [arrange([(1, 0, -1)])]);
+    // the one that was not used goes behind the other, and is what is shown now
+    choose(&mut window, "Right of office-pc: empty", "192.0.2.31");
+    assert_eq!(sent(&mut window), [arrange([(1, 1, 0), (2, 2, 0)])]);
     assert!(shows(&window, "Use 192.0.2.31"));
 }
 
 #[test]
+fn three_computers_stand_in_a_row() {
+    let mut window = open(row(Os::Mac));
+    assert!(shows(&window, "office-pc, right of this Mac"));
+    let second = "second-pc, right of office-pc";
+    click(&mut window, second);
+    assert!(contains(
+        &window,
+        "The pointer gets there through office-pc."
+    ));
+    assert!(shows(&window, "Right of office-pc"));
+    // there is nothing between them, and one could go on
+    assert!(!shows(&window, "Right of office-pc: empty"));
+    assert!(shows(&window, "Right of second-pc: empty"));
+    click(&mut window, "office-pc, right of this Mac");
+    assert!(!contains(&window, "The pointer gets there through"));
+
+    // this computer goes between them, and to the other end
+    drag(&mut window, "This Mac", "office-pc, right of this Mac");
+    assert_eq!(sent(&mut window), [arrange([(1, -1, 0), (4, 1, 0)])]);
+    drag(&mut window, "This Mac", "Right of second-pc: empty");
+    assert_eq!(sent(&mut window), [arrange([(1, -2, 0), (4, -1, 0)])]);
+}
+
+#[test]
 fn a_device_is_dragged_to_its_place() {
-    let drag = |window: &mut Window, from: &str, to: &str| {
-        let [from, to] = [from, to].map(|label| control(window, label).rect().center());
-        window.drag_at(from);
-        window.run();
-        window.hover_at(to);
-        window.run();
-        window.drop_at(to);
-        window.run();
-    };
-    let place = |handle, position| service(FrontendRequest::UpdatePosition(handle, position));
-    let used = |handle| service(FrontendRequest::Activate(handle, true));
     let mut window = open(several(Os::Mac));
     let (pc, mac) = ("office-pc, right of this Mac", "studio-mac, above this Mac");
     drag(&mut window, pc, "Below this Mac: empty");
-    assert_eq!(sent(&mut window), [place(1, Position::Bottom)]);
+    assert_eq!(sent(&mut window), [arrange([(1, 0, 1), (3, 0, -1)])]);
     // they change places
     drag(&mut window, mac, pc);
-    let expected = [place(3, Position::Right), place(1, Position::Top), used(1)];
-    assert_eq!(sent(&mut window), expected);
+    assert_eq!(sent(&mut window), [arrange([(1, 0, -1), (3, 1, 0)])]);
     assert!(shows(&window, "Use studio-mac"));
     // from below the grid
     let unused = "192.0.2.31, not in use";
     drag(&mut window, unused, "Left of this Mac: empty");
-    assert_eq!(sent(&mut window), [used(2)]);
-    // nowhere
-    drag(&mut window, pc, "This Mac");
+    let expected = [arrange([(1, 1, 0), (2, -1, 0), (3, 0, -1)])];
+    assert_eq!(sent(&mut window), expected);
+    // far from the others it snaps to them
+    let at = control(&window, unused).rect().center();
+    let corner = control(&window, "Right of office-pc: empty").rect();
+    drag_to(&mut window, at, corner.right_center() + egui::vec2(60., 0.));
+    let expected = [arrange([(1, 1, 0), (2, 2, 0), (3, 0, -1)])];
+    assert_eq!(sent(&mut window), expected);
+    // back to where it is, and out of the grid
+    let at = control(&window, pc).rect().center();
+    drag_to(&mut window, at, at + egui::vec2(9., 9.));
+    drag_to(&mut window, at, at + egui::vec2(0., 900.));
     assert_eq!(sent(&mut window), []);
+}
+
+#[test]
+fn many_devices_can_all_be_got_at() {
+    let mut model = ready(Os::Mac);
+    for i in 1..=9 {
+        let mut pc = device(&format!("pc-{i}"), Position::Right, true);
+        pc.config.set_cell(Cell::new(i as i32, 0));
+        let event = FrontendEvent::State(i, pc.config, pc.state);
+        model.event(event, Instant::now(), &mut vec![]);
+    }
+    let size = [700., 900.];
+    let window = open_as(
+        model,
+        &Look {
+            size,
+            ..Default::default()
+        },
+    );
+    let [first, second] = ["pc-1, right of this Mac", "pc-2, right of pc-1"]
+        .map(|label| control(&window, label).rect());
+    assert!(first.width() > 90. && first.right() < second.left());
 }
 
 #[test]
@@ -766,6 +819,16 @@ fn several(os: Os) -> Model {
     let mut model = ready(os);
     let mac = device("studio-mac", Position::Top, true);
     let event = FrontendEvent::State(3, mac.config, mac.state);
+    model.event(event, Instant::now(), &mut vec![]);
+    model
+}
+
+/// this Mac, office-pc and second-pc next to each other
+fn row(os: Os) -> Model {
+    let mut model = ready(os);
+    let mut second = device("second-pc", Position::Right, true);
+    second.config.set_cell(Cell::new(2, 0));
+    let event = FrontendEvent::State(4, second.config, second.state);
     model.event(event, Instant::now(), &mut vec![]);
     model
 }
@@ -1569,6 +1632,80 @@ fn the_virtual_camera_is_installed_on_the_pc() {
     camera.links[0].camera = Offer::Locked;
     let window = with_camera(Os::Windows, &camera);
     assert!(contains(&window, "because it was locked"));
+}
+
+/// Not a test: like `window_shots`, how several devices are arranged.
+#[test]
+#[ignore = "draws pictures to look at"]
+fn arrangement_shots() {
+    let dir = std::env::var("PERRY_SHOTS").expect("PERRY_SHOTS is a directory");
+    let dir = std::path::PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let named = |cells: &[(i32, i32)]| {
+        let mut model = known(Os::Mac, None, &[(FP_PC, "Desktop")]);
+        let names = [
+            "Desktop",
+            "Second desktop",
+            "Living room",
+            "Studio",
+            "Laptop",
+            "Office",
+        ];
+        for (i, ((x, y), name)) in cells.iter().zip(names).enumerate() {
+            let mut pc = device(name, Position::Right, true);
+            pc.config.set_cell(Cell::new(*x, *y));
+            pc.state.ips.insert("192.0.2.20".parse().unwrap());
+            pc.state.active_addr = Some("192.0.2.20:4242".parse().unwrap());
+            pc.state.alive = i != 2;
+            let handle = if i == 0 { 1 } else { i as u64 + 10 };
+            let event = FrontendEvent::State(handle, pc.config, pc.state);
+            model.event(event, Instant::now(), &mut vec![]);
+        }
+        model
+    };
+    let row = &[(1, 0), (2, 0)][..];
+    let desk = &[(1, 0), (2, 0), (1, -1), (-1, 0), (2, 1)][..];
+    let looks = [
+        ("row-light", row, Theme::Light, [1100., 760.]),
+        ("row-dark", row, Theme::Dark, [1100., 760.]),
+        ("desk", desk, Theme::Dark, [1100., 900.]),
+        ("gap", &[(1, 0), (3, 0)], Theme::Light, [1100., 760.]),
+        ("small", desk, Theme::Light, [700., 800.]),
+        ("none", &[], Theme::Light, [1100., 760.]),
+    ];
+    for (name, cells, theme, size) in looks {
+        let mut model = named(cells);
+        if cells.is_empty() {
+            let none = FrontendEvent::Enumerate(vec![]);
+            model.event(none, Instant::now(), &mut vec![]);
+        }
+        let mut window = open_as(
+            model,
+            &Look {
+                theme,
+                size,
+                scale: 1.5,
+            },
+        );
+        let save = |window: &mut Window, name: &str| {
+            let image = window.render().unwrap();
+            image.save(dir.join(format!("arrange-{name}.png"))).unwrap();
+        };
+        if cells.len() > 1 {
+            click(&mut window, "Second desktop, right of Desktop");
+        }
+        save(&mut window, name);
+        if name == "row-dark" {
+            let label = "Second desktop, right of Desktop";
+            // it is given in pixels
+            let from = control(&window, label).rect().center() / 1.5;
+            window.drag_at(from);
+            window.run();
+            window.hover_at(from + egui::vec2(-150., 75.));
+            window.run();
+            save(&mut window, "dragging");
+        }
+    }
 }
 
 /// Not a test: like `window_shots`, a Mac and a PC that share everything.

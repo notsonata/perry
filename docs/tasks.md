@@ -307,6 +307,17 @@ Known: the volume keys change the volume of the computer in control, also when i
 - **Files**: input-event/src/media.rs, input-capture/src/macos/media_keys.rs, input-capture/src/windows/event_thread.rs, input-emulation/src/{macos,windows}.rs
 - **Status**: Being tested
 
+### [P1] Three or more devices, in a grid without an end
+
+Asked for 2026-12-29: MacBook, desktop, and another desktop to the right of that. The plus with four places could not show it. Design: [ADR 0014](decisions/0014-arrangement.md).
+
+Tested without machines: the grid, the ways between the devices, taking over an arrangement (also over a connection that loses packets), the config file. The crossing from the second to the third computer follows from the code and has not been tried, for want of a third one.
+
+To check on the two machines: they stand as before after the update; after dragging one to another side on either of them, the other one shows it too and the pointer crosses there in both directions. With a third one: MacBook → desktop → second desktop and back with mouse, keys, scrolling and media keys; both desktops ask once whether to allow each other; nothing stays pressed when the pointer goes on with a key held.
+
+- **Files**: lan-mouse-ipc/src/layout.rs, src/{shared_layout,service,client,config}.rs, src/settings_sync/, perry-tray/src/window/
+- **Status**: Being tested
+
 ### [P1] A short menu, and settings with an order
 
 Asked for 2026-12-29: the menu was still too full, and the settings repeated it without an order. Design: [ADR 0005](decisions/0005-menu-and-settings-window.md), item 9.

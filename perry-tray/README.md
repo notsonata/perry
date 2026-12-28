@@ -74,9 +74,9 @@ window at most. It is told the status first and after every change. If it does n
 the latest status is kept for it. On Quit its input is closed, and it is killed if it has not
 ended after 1 s. Its stderr goes to `perry.log`.
 
-- **Devices**: a grid with this computer in the middle and a place at each side
-  (`src/window/view/arrange.rs`). A click on a place chooses the device for it, or it is dragged
-  there; two devices change places. Below is what belongs to the selected one.
+- **Devices**: a grid without an end in which this computer and all others are dragged to where
+  they stand (`src/window/view/arrange.rs`, ADR 0014). A click on an empty cell beside them
+  chooses the device for it; two devices change places. Below is what belongs to the selected one.
 - **Audio & camera**: a row per device and one choice in it. What only the other computer can
   decide is said, without a control.
 - **Mouse & keyboard**: how this computer reacts while it is controlled.
@@ -198,6 +198,7 @@ without showing a window. To look at all pages as pictures:
 
 ```sh
 PERRY_SHOTS=<dir> cargo test -p perry-tray window_shots -- --ignored
+PERRY_SHOTS=<dir> cargo test -p perry-tray arrangement_shots -- --ignored   # up to six devices
 ```
 
 ## Files

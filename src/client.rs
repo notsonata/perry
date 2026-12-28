@@ -7,7 +7,7 @@ use std::{
 
 use slab::Slab;
 
-use lan_mouse_ipc::{ClientConfig, ClientHandle, ClientState, Position};
+use lan_mouse_ipc::{Cell, ClientConfig, ClientHandle, ClientState, layout::Layout};
 
 use crate::config::ConfigClient;
 
@@ -32,6 +32,7 @@ impl ClientManager {
             fix_ips: config_client.ips.into_iter().collect(),
             port: config_client.port,
             pos: config_client.pos,
+            cell: config_client.cell,
             cmd: config_client.enter_hook,
             leave_cmd: config_client.leave_hook,
         };
@@ -109,19 +110,13 @@ impl ClientManager {
             .map(|p| p as ClientHandle)
     }
 
-    /// get the client at the given position
-    pub fn client_at(&self, pos: Position) -> Option<ClientHandle> {
-        self.clients
-            .borrow()
-            .iter()
-            .find_map(|(k, (c, s))| {
-                if s.active && c.pos == pos {
-                    Some(k)
-                } else {
-                    None
-                }
-            })
-            .map(|p| p as ClientHandle)
+    /// how those that are used stand
+    pub(crate) fn layout(&self) -> Layout<ClientHandle> {
+        let clients = self.clients.borrow();
+        let active = clients.iter().filter(|(_, (_, s))| s.active);
+        active
+            .map(|(handle, (c, _))| (handle as ClientHandle, c.cell()))
+            .collect()
     }
 
     pub(crate) fn get_hostname(&self, handle: ClientHandle) -> Option<String> {
@@ -129,14 +124,6 @@ impl ClientManager {
             .borrow_mut()
             .get_mut(handle as usize)
             .and_then(|(c, _)| c.hostname.clone())
-    }
-
-    /// get the position of the corresponding client
-    pub(crate) fn get_pos(&self, handle: ClientHandle) -> Option<Position> {
-        self.clients
-            .borrow()
-            .get(handle as usize)
-            .map(|(c, _)| c.pos)
     }
 
     /// remove a client from the list
@@ -232,14 +219,13 @@ impl ClientManager {
         };
     }
 
-    /// update the position of the client
-    /// returns true, if a change in capture position is required (pos changed & client is active)
-    pub(crate) fn set_pos(&self, handle: ClientHandle, pos: Position) -> bool {
+    /// Returns whether it stood somewhere else.
+    pub(crate) fn set_cell(&self, handle: ClientHandle, cell: Cell) -> bool {
         match self.clients.borrow_mut().get_mut(handle as usize) {
-            Some((c, s)) if c.pos != pos => {
-                log::info!("update pos {handle} {} -> {}", c.pos, pos);
-                c.pos = pos;
-                s.active
+            Some((c, _)) if c.cell() != cell => {
+                c.set_cell(cell);
+                log::info!("client {handle} is {} of here now ({cell:?})", c.pos);
+                true
             }
             _ => false,
         }
