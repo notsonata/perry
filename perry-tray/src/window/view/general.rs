@@ -153,7 +153,8 @@ impl View {
     fn firewall(&mut self, ui: &mut Ui, firewall: Firewall) {
         let (title, button) = ("Connect to other PCs", "Allow…");
         let note = "Only needed to share sound, files or cameras with another PC, not with a Mac. \
-                    One of the two PCs is enough. Windows asks for your permission.";
+                    One of the two PCs is enough. Windows asks for your permission, and files that are being \
+                    copied stop.";
         let width = theme::button_width(ui, button);
         Row::new(title).note(note).width(width).show(ui, |ui| {
             ui.add_enabled_ui(!firewall.busy, |ui| {

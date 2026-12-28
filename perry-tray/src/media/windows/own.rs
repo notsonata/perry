@@ -172,7 +172,7 @@ impl Own {
             .map_err(|e| format!("{what}: {e}"))?;
         let plugged_in = driver.plug_in(&own.location);
         plugged_in.map_err(|e| format!("the driver does not take it: {e}"))?;
-        // Only now, as others can read it. After a crash it is known what has to go.
+        // Only now, as others can read it. After a crash from here on, it is known what has to go.
         remember(&own.location);
         own.since = Instant::now();
         Ok(own)

@@ -1,4 +1,4 @@
-use std::{collections::HashSet, time::Duration};
+use std::collections::HashSet;
 
 use peer_link::{Config, Connection, Endpoint, Identity, Traffic};
 use tokio::time::sleep;
@@ -115,9 +115,16 @@ async fn one_device_that_gets_none_does_not_take_them_from_the_others() {
     large.set_size(Size::ALL[0]);
     encoders.encode(&()).unwrap();
     assert_eq!(encoders.broken.len(), 0);
-    // nobody else is left
+    // or after a while
     large.set_size(Size::ALL[1]);
     encoders.encode(&()).unwrap();
+    let before = Instant::now();
+    encoders.broken[0].2 -= RETRY;
+    while encoders.broken.first().is_none_or(|known| known.2 < before) {
+        encoders.encode(&()).unwrap();
+        sleep(Duration::from_millis(5)).await;
+    }
+    // nobody else is left
     audience.set(vec![large]);
     while encoders.encode(&()).is_ok() {
         sleep(Duration::from_millis(5)).await;

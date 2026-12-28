@@ -5,13 +5,15 @@ use std::{
         Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU32, Ordering::Relaxed},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use camera_stream::{Encoded, Pace, Picture, Size};
 use peer_link::Connection;
 use tokio::runtime::Handle;
 
+/// after this time another encoder is tried for a device for which none could be started
+const RETRY: Duration = Duration::from_secs(10);
 /// sound and what the helpers tell each other go first
 const PRIORITY: i32 = -1;
 
@@ -167,8 +169,9 @@ pub trait Encode: Sized {
 pub struct Encoders<E> {
     audience: Arc<Audience>,
     all: Vec<One<E>>,
-    /// Those for which none could be started, in that size. Another size or program begins anew.
-    broken: Vec<(Arc<Film>, Size)>,
+    /// Those for which none could be started, in that size, and since when. It is tried again
+    /// after [`RETRY`].
+    broken: Vec<(Arc<Film>, Size, Instant)>,
 }
 
 struct One<E> {
@@ -194,8 +197,8 @@ impl<E: Encode> Encoders<E> {
             let mut films = films.iter();
             films.any(|film| Arc::ptr_eq(film, &one.film) && film.size() == one.size)
         });
-        let is_known = |known: &(Arc<Film>, Size), film: &Arc<Film>| {
-            Arc::ptr_eq(&known.0, film) && known.1 == film.size()
+        let is_known = |known: &(Arc<Film>, Size, Instant), film: &Arc<Film>| {
+            Arc::ptr_eq(&known.0, film) && known.1 == film.size() && known.2.elapsed() < RETRY
         };
         (self.broken).retain(|known| films.iter().any(|film| is_known(known, film)));
         for film in &films {
@@ -213,7 +216,7 @@ impl<E: Encode> Encoders<E> {
                     match One::start(film.clone(), take.bits_per_second) {
                         Ok(one) => self.all.push(one),
                         Err(e) => {
-                            self.broken.push((film.clone(), size));
+                            self.broken.push((film.clone(), size, Instant::now()));
                             // the others still get theirs
                             if self.broken.len() == films.len() {
                                 return Err(e);

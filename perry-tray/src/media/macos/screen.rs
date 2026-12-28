@@ -29,8 +29,11 @@ const LOOK: Duration = Duration::from_millis(100);
 const LOOK_CLOSELY: Duration = Duration::from_millis(10);
 /// how often to find out whether a program still uses it
 const ASK: Duration = Duration::from_secs(4);
-/// how long the system may take to say that nobody does, if it was not slower before
+/// how long the system may take to say that nobody does, unless it is known to be slower
 const ANSWER: Duration = Duration::from_millis(300);
+/// While it is not known how slow the system is, as a program was always there, it gets as long
+/// as [`START`] so often. Programs may see that as a short stop.
+const ASK_PATIENTLY: Duration = Duration::from_secs(60);
 /// how long it may take to start
 const START: Duration = Duration::from_secs(2);
 /// without a new picture for so long, the last one is not shown any more
@@ -67,8 +70,9 @@ enum State {
     Trying(Instant),
     /// The sink is on as long as there are pictures.
     Used,
-    /// the sink is off, and soon it is clear whether a program uses it
-    Asking(Instant),
+    /// The sink is off, and soon it is clear whether a program uses it. For how long it is
+    /// waited for.
+    Asking(Instant, Duration),
 }
 
 /// finds out whether a program uses the virtual camera
@@ -81,8 +85,10 @@ struct Viewers {
     is_prompt: bool,
     /// whether that was tried since a program used it
     was_tried: bool,
-    /// at least [`ANSWER`], and longer where the system has taken longer
-    answer: Duration,
+    /// At least [`ANSWER`], and longer where the system has taken longer. `None`: it has not yet
+    /// said that nobody uses it.
+    answer: Option<Duration>,
+    ask_patiently: Instant,
     /// [`Sink::changes`] before the sink was started, or stopped for a moment
     changes: u64,
     /// when to ask next
@@ -100,7 +106,8 @@ impl Viewers {
             is_on: false,
             is_prompt: false,
             was_tried: false,
-            answer: ANSWER,
+            answer: None,
+            ask_patiently: now + ASK_PATIENTLY,
             changes: 0,
             ask: now,
             shown: now,
@@ -130,7 +137,18 @@ impl Viewers {
 
     fn ask(&mut self, now: Instant, sink: &mut impl Sink) {
         self.stop(sink);
-        self.state = State::Asking(now);
+        let patience = match self.answer {
+            // Nobody has used it before it was tried out. It must not turn on the other camera
+            // only because the system is slow.
+            _ if !self.is_used => START,
+            Some(answer) => answer,
+            None if now >= self.ask_patiently => {
+                self.ask_patiently = now + ASK_PATIENTLY;
+                START
+            }
+            None => ANSWER,
+        };
+        self.state = State::Asking(now, patience);
     }
 
     fn others(&mut self, now: Instant, sink: &impl Sink) -> Result<(), String> {
@@ -173,8 +191,9 @@ impl Viewers {
                 self.ask(now, sink);
             }
             State::Used if !self.is_on => {
+                // no picture was shown, so nothing has to be tried out again
                 if !runs {
-                    self.is_unused();
+                    (self.state, self.is_used) = (State::Unused, false);
                 }
             }
             State::Used => {
@@ -187,17 +206,15 @@ impl Viewers {
                     self.restart(sink)?;
                 }
             }
-            State::Asking(since) if !runs => {
+            State::Asking(since, _) if !runs => {
                 let took = now - since;
                 log::debug!("the virtual camera was off after {took:?}");
-                self.answer = self.answer.max(took * 2).min(START);
+                let answer = self.answer.unwrap_or(ANSWER);
+                self.answer = Some(answer.max(took * 2).min(START));
                 self.is_unused();
             }
-            State::Asking(since) if self.is_used && now - since < self.answer => {}
-            // Nobody has used it before it was tried out. It must not turn on the other camera
-            // only because the system is slow.
-            State::Asking(since) if !self.is_used && now - since < START => {}
-            State::Asking(_) => (self.state, self.is_used) = (State::Used, true),
+            State::Asking(since, patience) if now - since < patience => {}
+            State::Asking(..) => (self.state, self.is_used) = (State::Used, true),
         }
         Ok(self.is_used)
     }
@@ -590,6 +607,44 @@ mod tests {
             time.until(false, 6 * SECOND);
             time.stays(false, 60 * SECOND);
         }
+    }
+
+    /// It was there before Perry, so nothing could be tried out.
+    #[test]
+    fn a_slow_system_does_not_keep_the_other_camera_on() {
+        for slowness in [0, 20, 40, 50, 100, 150] {
+            for used in [1, 31, 33, 65] {
+                let mut time = Time::new(|inside| inside.slowness = slowness);
+                time.fake.programs(1);
+                time.has_pictures = true;
+                time.until(true, SECOND);
+                time.stays(true, used * SECOND);
+                time.fake.programs(0);
+                time.until(false, ASK_PATIENTLY + 6 * SECOND);
+                time.stays(false, 60 * SECOND);
+                // now it is known
+                time.fake.programs(1);
+                time.until(true, SECOND);
+                time.stays(true, 31 * SECOND);
+                time.fake.programs(0);
+                time.until(false, 8 * SECOND);
+            }
+        }
+    }
+
+    #[test]
+    fn a_system_that_is_far_too_slow_is_not_tried_out_again_and_again() {
+        let mut time = Time::new(|inside| inside.slowness = 250);
+        let mut times = 0;
+        let mut was_used = false;
+        for _ in 0..6000 {
+            // no picture comes before it is over
+            let is_used = time.step().unwrap();
+            times += u32::from(is_used && !was_used);
+            was_used = is_used;
+        }
+        assert!(times <= 1, "{times}");
+        assert!(!was_used);
     }
 
     #[test]

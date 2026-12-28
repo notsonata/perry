@@ -393,6 +393,7 @@ mod tests {
         let link = mac.shipped().join("Contents/link");
         std::os::unix::fs::symlink(&outside, link).unwrap();
         mac.run("install");
+        assert!(mac.log().contains("chown"), "it has come past that");
         let marks = Command::new("/usr/bin/xattr").arg(&outside).output();
         let marks = String::from_utf8(marks.unwrap().stdout).unwrap();
         assert!(marks.contains("quarantine"), "it is still there");
