@@ -72,6 +72,10 @@ fn all(flow: EDataFlow) -> Result<Vec<IMMDevice>> {
 
 /// which virtual microphone a device with this name belongs to, on either side
 fn kind(name: &str) -> Option<VirtualMicrophone> {
+    // whatever Windows puts before it
+    if name.contains(usb_microphone::PRODUCT) {
+        return Some(VirtualMicrophone::PerryOnWindows);
+    }
     if name.contains("Steam Streaming Microphone") {
         return Some(VirtualMicrophone::Steam);
     }
@@ -79,6 +83,14 @@ fn kind(name: &str) -> Option<VirtualMicrophone> {
     let is_cable = name.contains("(VB-Audio Virtual Cable)")
         && (name.starts_with("CABLE Input") || name.starts_with("CABLE Output"));
     is_cable.then_some(VirtualMicrophone::Cable)
+}
+
+/// that of Perry, if programs can choose it
+pub fn own_microphone() -> Option<IMMDevice> {
+    let is_own = |device: &IMMDevice| {
+        name(device).is_ok_and(|name| kind(&name) == Some(VirtualMicrophone::PerryOnWindows))
+    };
+    all(eCapture).ok()?.into_iter().find(is_own)
 }
 
 /// a virtual microphone
@@ -90,7 +102,7 @@ pub struct Virtual {
     pub microphone: IMMDevice,
 }
 
-/// The one that programs here should choose. VB-CABLE was installed for this, while Steam
+/// The one that programs here should choose if there is none of Perry. VB-CABLE was installed for this, while Steam
 /// brings its own for something else.
 pub fn virtual_microphone() -> Result<Option<Virtual>> {
     let sides = |flow| -> Result<Vec<_>> {
@@ -152,6 +164,14 @@ mod tests {
             (
                 VirtualMicrophone::Cable.name(),
                 Some(VirtualMicrophone::Cable),
+            ),
+            (
+                VirtualMicrophone::PerryOnWindows.name(),
+                Some(VirtualMicrophone::PerryOnWindows),
+            ),
+            (
+                "Mikrofon (2- Perry Microphone)",
+                Some(VirtualMicrophone::PerryOnWindows),
             ),
             ("CABLE In 16ch (VB-Audio Virtual Cable)", None),
             ("Speakers (Steam Streaming Speakers)", None),

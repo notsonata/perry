@@ -491,7 +491,9 @@ pub enum Offer {
 /// A device without hardware: what is played into it comes out as from a microphone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VirtualMicrophone {
+    /// on a Mac
     Perry,
+    PerryOnWindows,
     // others that are used as long as Perry's own is not installed
     BlackHole,
     Steam,
@@ -503,6 +505,8 @@ impl VirtualMicrophone {
     pub fn name(self) -> &'static str {
         match self {
             Self::Perry => MICROPHONE_NAME,
+            // it says what it is before the name of the device
+            Self::PerryOnWindows => "Microphone (Perry Microphone)",
             Self::BlackHole => "BlackHole 2ch",
             Self::Steam => "Microphone (Steam Streaming Microphone)",
             Self::Cable => "CABLE Output (VB-Audio Virtual Cable)",
@@ -510,7 +514,7 @@ impl VirtualMicrophone {
     }
 }
 
-/// what programs call Perry's own virtual microphone; Windows adds the name of the driver
+/// what programs call Perry's own virtual microphone, except on Windows
 pub const MICROPHONE_NAME: &str = "Perry Microphone";
 
 /// something of Perry that has to be installed for the whole computer

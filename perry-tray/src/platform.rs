@@ -292,11 +292,22 @@ pub fn open_clipboard_settings() {
     crate::macos::privacy::open_clipboard_settings();
 }
 
+/// Whether other devices can connect to the helpers of Perry. Otherwise these only connect to
+/// others, which is enough if one of the two can be connected to.
+pub fn lets_others_in() -> bool {
+    #[cfg(windows)]
+    return crate::windows::firewall::lets_others_in();
+    #[cfg(not(windows))]
+    true
+}
+
 /// whether Perry's own virtual microphone is installed
 pub fn virtual_microphone() -> Driver {
     #[cfg(target_os = "macos")]
     return crate::macos::virtual_microphone::state();
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    return crate::windows::usb_driver::state();
+    #[cfg(not(any(target_os = "macos", windows)))]
     Driver::Unavailable
 }
 
@@ -304,7 +315,9 @@ pub fn virtual_microphone() -> Driver {
 pub fn change_virtual_microphone(install: bool) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     return crate::macos::virtual_microphone::change(install);
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    return crate::windows::usb_driver::change(install);
+    #[cfg(not(any(target_os = "macos", windows)))]
     Err(format!("there is none here ({install})"))
 }
 

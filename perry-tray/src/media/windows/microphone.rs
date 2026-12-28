@@ -2,6 +2,7 @@
 
 use std::{
     mem,
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
@@ -31,10 +32,13 @@ use windows_core::{GUID, PWSTR};
 use super::{
     Com, Event, SAMPLES_16, capture,
     devices::{self, Virtual},
-    failed, play,
+    failed,
+    own::{self, Keeper},
+    play,
 };
 use crate::media::system::{Control, Fill, Heard, Watch, Watched};
 use perry_tray::control::VirtualMicrophone;
+use usb_microphone::Microphone;
 
 /// how often to look whether a program listens
 const LOOK_AT_PROGRAMS: Duration = Duration::from_millis(300);
@@ -107,20 +111,31 @@ pub fn listen(heard: &mut Heard, control: &Control) -> Result<(), String> {
 pub fn watch(report: &Watch, control: &Control) -> Result<(), String> {
     let _com = Com::start()?;
     let mut last = None;
+    let mut keeper = Keeper::new();
+    let mut is_own_there = false;
     let mut found: Option<Virtual> = None;
     let mut look = Instant::now();
     loop {
         if Instant::now() >= look {
-            look = Instant::now() + LOOK_AT_DEVICES;
+            keeper.look();
+            is_own_there = devices::own_microphone().is_some();
             found = devices::virtual_microphone()
                 .inspect_err(|e| log::debug!("cannot look for a virtual microphone: {e}"))
                 .unwrap_or_default();
+            look = Instant::now() + LOOK_AT_DEVICES;
         }
-        let watched = Watched {
-            microphone: found.as_ref().map(|found| found.kind),
-            used: found
-                .as_ref()
-                .is_some_and(|found| is_listened_to(&found.microphone).unwrap_or_default()),
+        let watched = match (keeper.show(is_own_there), &found) {
+            (Some(own), _) => Watched {
+                microphone: Some(VirtualMicrophone::PerryOnWindows),
+                used: own.is_used(),
+            },
+            // rather nothing for a moment than another one
+            (None, _) if keeper.is_new() => Watched::default(),
+            (None, Some(found)) => Watched {
+                microphone: Some(found.kind),
+                used: is_listened_to(&found.microphone).unwrap_or_default(),
+            },
+            (None, None) => Watched::default(),
         };
         if last.replace(watched) != Some(watched) {
             report(watched);
@@ -147,7 +162,12 @@ fn is_listened_to(microphone: &IMMDevice) -> windows_core::Result<bool> {
 }
 
 /// Play into the virtual microphone, until it has to end.
-pub fn speak(fill: &mut Fill, control: &Control) -> Result<(), String> {
+pub fn speak(fill: &Arc<Mutex<Fill>>, control: &Control) -> Result<(), String> {
+    if let Some(own) = own::shown() {
+        return speak_to_own(&own, fill.clone(), control);
+    }
+    // nobody else has it now
+    let fill = &mut *fill.lock().unwrap_or_else(PoisonError::into_inner);
     let _com = Com::start()?;
     let what = "cannot open the virtual microphone";
     let found = devices::virtual_microphone().map_err(|e| failed(what, &e))?;
@@ -182,6 +202,25 @@ pub fn speak(fill: &mut Fill, control: &Control) -> Result<(), String> {
         }
         _ => play::play_on(&client, fill, control, &mut goes_on),
     }
+}
+
+/// It asks for the sound itself, whenever a program wants some.
+fn speak_to_own(
+    own: &Arc<Microphone>,
+    fill: Arc<Mutex<Fill>>,
+    control: &Control,
+) -> Result<(), String> {
+    let _playing = own.play(Box::new(move |sound| {
+        // only one at a time asks, so this does not wait
+        fill.lock().unwrap_or_else(PoisonError::into_inner)(sound);
+    }));
+    control.works();
+    while !control.stopped_within(LOOK_AT_PROGRAMS) {
+        if !own::shown().is_some_and(|shown| Arc::ptr_eq(&shown, own)) {
+            return Err("the virtual microphone is not there any more".to_owned());
+        }
+    }
+    Ok(())
 }
 
 fn speak_to_steam(
@@ -351,11 +390,7 @@ pub fn is_locked() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        f32::consts::PI,
-        sync::{Arc, Mutex, mpsc},
-        thread,
-    };
+    use std::{f32::consts::PI, sync::mpsc, thread};
 
     use sound_stream::Frame;
 
@@ -364,6 +399,7 @@ mod tests {
         system::{System, run},
         windows::Windows,
     };
+    use crate::windows::usbip::Usbip;
 
     fn tone() -> Fill {
         let mut at = 0_u32;
@@ -401,17 +437,38 @@ mod tests {
         assert!(steepest < 0.018, "{steepest}");
     }
 
-    /// Nothing else may use the virtual microphone meanwhile. Nothing is to be heard, and the
-    /// real microphone stays off.
     #[test]
     #[ignore = "needs a virtual microphone, plays a tone into it, and listens to it"]
     fn a_program_that_listens_is_noticed_and_gets_what_is_spoken() {
+        assert!(tone_through_virtual_microphone().1 <= 3);
+    }
+
+    /// Perry may not have it at the same time, so stop sharing microphones before.
+    #[test]
+    #[ignore = "needs the driver usbip-win2, plugs in Perry's own microphone, and listens to it"]
+    fn perrys_own_microphone_passes_on_a_tone_without_a_fault() {
+        let (kind, jumps) = tone_through_virtual_microphone();
+        assert_eq!((kind, jumps), (VirtualMicrophone::PerryOnWindows, 0));
+        let devices = Usbip::open().unwrap().devices().unwrap();
+        assert!(!devices.iter().any(own::is_own), "it is unplugged");
+    }
+
+    /// Nothing else may use the virtual microphone meanwhile. Nothing is to be heard, and the
+    /// real microphone stays off. Returns which one it was, and how often the tone jumped.
+    fn tone_through_virtual_microphone() -> (VirtualMicrophone, usize) {
         let (say, watched) = mpsc::channel();
         let watching = Windows.watch(Box::new(move |watched| say.send(watched).unwrap()));
         let next = || watched.recv_timeout(Duration::from_secs(3)).unwrap();
-        let first = next();
-        println!("{first:?}");
-        assert!(first.microphone.is_some() && !first.used);
+        // Perry's own has to be plugged in first
+        let until = Instant::now() + Duration::from_secs(20);
+        let kind = loop {
+            let there = watched.recv_timeout(until - Instant::now()).unwrap();
+            println!("{there:?}");
+            assert!(!there.used);
+            if let Some(kind) = there.microphone {
+                break kind;
+            }
+        };
 
         let speaking = Windows.speak(tone(), Box::new(|problem| assert_eq!(problem, None)));
         let nothing = watched.recv_timeout(Duration::from_secs(1));
@@ -423,10 +480,15 @@ mod tests {
         let ok = Box::new(|problem| assert_eq!(problem, None));
         let listening = run("listening to it", ok, move |control| {
             let _com = Com::start()?;
-            let found = devices::virtual_microphone().unwrap().unwrap();
+            let microphone = match kind {
+                VirtualMicrophone::PerryOnWindows => devices::own_microphone().unwrap(),
+                _ => devices::virtual_microphone().unwrap().unwrap().microphone,
+            };
+            let real = devices::microphone().unwrap().map(|(_, id)| id);
+            assert_ne!(real, Some(devices::id(&microphone).unwrap()));
             // SAFETY: plain calls; the format outlives them
             let client: IAudioClient = unsafe {
-                let client: IAudioClient = found.microphone.Activate(CLSCTX_ALL, None).unwrap();
+                let client: IAudioClient = microphone.Activate(CLSCTX_ALL, None).unwrap();
                 let flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK
                     | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
                     | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
@@ -442,8 +504,12 @@ mod tests {
         assert!(next().used);
         thread::sleep(Duration::from_secs(4));
         listening.end(Duration::from_secs(1));
+        let ended = Instant::now();
         assert!(!next().used);
-        drop((speaking, watching));
+        println!("noticed after {:?}", ended.elapsed());
+        assert!(ended.elapsed() < Duration::from_millis(1500));
+        drop(speaking);
+        watching.end(Duration::from_secs(5));
 
         let all = all.lock().unwrap();
         let end = &all[all.len() - 96_000..];
@@ -459,6 +525,6 @@ mod tests {
         println!("{} frames, {hertz} Hz, {level}, {jumps:?}", all.len());
         assert!((hertz - 480.).abs() < 5.);
         assert!((level - 8192.).abs() < 300.);
-        assert!(jumps.len() <= 3);
+        (kind, jumps.len())
     }
 }

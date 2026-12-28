@@ -30,6 +30,7 @@ use windows_sys::Win32::{
             CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_HANDLE,
             SC_MANAGER_CONNECT, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_STATUS,
         },
+        SystemInformation::GetSystemDirectoryW,
         Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject},
     },
     UI::{
@@ -161,6 +162,17 @@ pub fn installed_program() -> Option<PathBuf> {
             .join("Perry")
             .join(uac_helper::HELPER_EXE)
     })
+}
+
+/// `C:\Windows\System32`, asked from Windows for the same reason
+pub fn system_folder() -> io::Result<PathBuf> {
+    let mut path = [0; 260];
+    // SAFETY: there is room for as many
+    let length = unsafe { GetSystemDirectoryW(path.as_mut_ptr(), path.len() as u32) };
+    match path.get(..length as usize) {
+        Some(folder) if length > 0 => Ok(OsString::from_wide(folder).into()),
+        _ => Err(io::Error::last_os_error()),
+    }
 }
 
 /// Run `program command` elevated with a hidden window, and wait for its end.

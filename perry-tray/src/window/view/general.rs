@@ -88,7 +88,13 @@ impl View {
             }
             let mut is_first = status.uac_helper.is_none();
             let microphone = microphone.map(|sound| {
-                let note = "Programs use the microphone of another device through it.";
+                let note = match self.model.os {
+                    Os::Mac => "Programs use the microphone of another device through it.",
+                    Os::Windows => {
+                        "Programs use the microphone of another device through it. USB devices \
+                         may stop for a moment when it is removed. Restart the PC afterwards."
+                    }
+                };
                 let request = ToApp::RemoveVirtualMicrophone;
                 ("microphone", note, sound.busy, request)
             });

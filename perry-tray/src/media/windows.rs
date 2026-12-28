@@ -5,6 +5,7 @@ mod decoder;
 mod devices;
 mod foundation;
 mod microphone;
+mod own;
 mod pipe;
 mod play;
 mod quiet;
@@ -13,7 +14,7 @@ use std::{
     mem::ManuallyDrop,
     process,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering::Relaxed},
         mpsc::{self, SyncSender},
     },
@@ -46,6 +47,8 @@ use windows::Win32::{
     },
 };
 use windows_core::{HRESULT, IUnknown, Interface, PCWSTR, Ref, implement};
+
+pub use own::is_own as is_own_microphone;
 
 use super::{
     film::Audience,
@@ -100,9 +103,10 @@ impl System for Windows {
     /// Windows does not ask. It is allowed or not.
     fn ask_to_listen(&self) {}
 
-    fn speak(&self, mut fill: Fill, trouble: Trouble) -> Running {
+    fn speak(&self, fill: Fill, trouble: Trouble) -> Running {
+        let fill = Arc::new(Mutex::new(fill));
         run("passing on a microphone", trouble, move |control| {
-            microphone::speak(&mut fill, control)
+            microphone::speak(&fill, control)
         })
     }
 

@@ -41,7 +41,7 @@ pub use self::macos::obs::{change as change_virtual_camera, virtual_camera};
 #[cfg(target_os = "macos")]
 pub use self::macos::{choose_again, chosen, version_that_runs};
 #[cfg(windows)]
-pub use self::windows::virtual_camera;
+pub use self::windows::{is_own_microphone, virtual_camera};
 use crate::{
     child,
     helper::{self, service},
@@ -101,8 +101,8 @@ fn start() -> io::Result<()> {
     let options = Options {
         certificate: Box::new(helper::certificate),
         listen: helper::any_address(),
-        // the firewall of Windows asks before it lets others connect
-        announce: !cfg!(windows),
+        // without a rule, the firewall of Windows would ask as soon as others connect
+        announce: crate::platform::lets_others_in(),
         connect: Box::new(|events| {
             service::connect(move |event| events.send(Event::Service(event)))
         }),

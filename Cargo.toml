@@ -18,6 +18,7 @@ members = [
     "perry-microphone",
     "perry-tray",
     "sound-stream",
+    "usb-microphone",
     "xtask",
 ]
 

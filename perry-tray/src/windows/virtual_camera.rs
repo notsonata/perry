@@ -1,14 +1,11 @@
 //! The Windows side of the virtual camera: whether it is installed, and running `regsvr32`.
 
-use std::{io, path::Path, ptr};
+use std::ptr;
 
 use camera_stream::local::{CLASS, VERSION};
 use perry_tray::{control::VirtualCamera, uac_helper::Ran, virtual_camera};
 use windows_core::GUID;
-use windows_sys::Win32::System::{
-    Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW},
-    SystemInformation::GetSystemDirectoryW,
-};
+use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW};
 
 use super::uac;
 use crate::platform::wide;
@@ -49,21 +46,10 @@ pub fn change(install: bool) -> Result<(), String> {
         return Err(format!("{name} is not next to perry.exe"));
     }
     let arguments = virtual_camera::arguments(install, &library.to_string_lossy());
-    let ran = match regsvr32() {
-        Ok(regsvr32) => uac::run_elevated(Path::new(&regsvr32), &arguments),
+    let ran = match uac::system_folder() {
+        Ok(folder) => uac::run_elevated(&folder.join("regsvr32.exe"), &arguments),
         Err(e) => Ran::WindowsError(e.raw_os_error().unwrap_or(0) as u32),
     };
     log::info!("installing the virtual camera ({install}): {ran:?}");
     virtual_camera::outcome(install, ran)
-}
-
-/// asked from Windows, as it is started elevated
-fn regsvr32() -> io::Result<String> {
-    let mut path = [0; 260];
-    // SAFETY: there is room for as many
-    let length = unsafe { GetSystemDirectoryW(path.as_mut_ptr(), path.len() as u32) };
-    match path.get(..length as usize) {
-        Some(folder) if length > 0 => Ok(String::from_utf16_lossy(folder) + r"\regsvr32.exe"),
-        _ => Err(io::Error::last_os_error()),
-    }
 }

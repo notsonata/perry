@@ -1525,6 +1525,8 @@ fn microphones_are_offered_where_they_are_and_stopped_from_both_sides() {
         ] {
             sound.driver = driver;
             let mut window = with_sound(os, &sound);
+            let warns = contains(&window, "All USB devices stop for a moment");
+            assert_eq!(warns, os == Os::Windows && driver == Driver::Missing);
             click(&mut window, button);
             let request = ToApp::InstallVirtualMicrophone;
             assert_eq!(sent(&mut window), [Effect::App(request)]);
@@ -1542,6 +1544,9 @@ fn microphones_are_offered_where_they_are_and_stopped_from_both_sides() {
     assert!(contains(&window, "choose “BlackHole 2ch”"));
     assert!(shows(&window, "Virtual microphone: Install…"));
     sound.driver = Driver::Installed;
+    sound.virtual_microphone = Some(VirtualMicrophone::PerryOnWindows);
+    let window = with_sound(Os::Windows, &sound);
+    assert!(contains(&window, "choose “Microphone (Perry Microphone)”"));
     sound.virtual_microphone = Some(VirtualMicrophone::Perry);
     let mut window = with_sound(Os::Mac, &sound);
     assert!(contains(&window, "choose “Perry Microphone”"));

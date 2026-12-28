@@ -77,6 +77,12 @@ pub fn copied_files(windows: bool, env: impl Fn(&str) -> Option<String>) -> Opti
     next_to_settings("Copied files", windows, env)
 }
 
+/// Which virtual microphone is plugged in, for cleaning up after a crash:
+/// `%LOCALAPPDATA%\Perry\virtual-microphone`
+pub fn plugged_in(env: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    next_to_settings("virtual-microphone", true, env)
+}
+
 fn next_to_settings(
     name: &str,
     windows: bool,

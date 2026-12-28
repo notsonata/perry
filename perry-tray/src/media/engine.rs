@@ -95,8 +95,9 @@ const LISTENS: u8 = 0x31;
 const UNWANTED: u8 = 0x40;
 /// which virtual microphone there is
 const NONE: u8 = 0x50;
-const VIRTUAL: [(u8, VirtualMicrophone); 4] = [
+const VIRTUAL: [(u8, VirtualMicrophone); 5] = [
     (0x54, VirtualMicrophone::Perry),
+    (0x55, VirtualMicrophone::PerryOnWindows),
     (0x51, VirtualMicrophone::BlackHole),
     (0x52, VirtualMicrophone::Steam),
     (0x53, VirtualMicrophone::Cable),

@@ -135,8 +135,8 @@ fn start() -> io::Result<()> {
     let options = Options {
         certificate: Box::new(helper::certificate),
         listen: helper::any_address(),
-        // the firewall of Windows asks before it lets others connect
-        announce: !cfg!(windows),
+        // without a rule, the firewall of Windows would ask as soon as others connect
+        announce: crate::platform::lets_others_in(),
         // the socket is marked as background traffic, which makes way for input
         limit: RateLimit::default(),
         dropped_files: dropped_files.clone(),

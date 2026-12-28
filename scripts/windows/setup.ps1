@@ -9,6 +9,9 @@ Installs Perry for the current user, updates it, or removes it. Windows PowerShe
 
 Perry goes to %LOCALAPPDATA%\Programs\Perry, with an entry in the Start menu and in Settings > Apps.
 Windows asks once for approval when the firewall rule has to change. Without it nothing is changed.
+
+The driver for the virtual microphone is downloaded, checked, and put next to Perry. It is only
+installed from within Perry. Without it, everything else works.
 #>
 [CmdletBinding()]
 param(
@@ -30,6 +33,12 @@ $Shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'Perry.lnk'
 $RunKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $AppKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Perry'
 $RuleName = 'Perry-UDP-In'
+# for sound, files and cameras; perry.exe makes the same one when it installs the microphone
+$AppRuleName = 'Perry-App-UDP-In'
+# also in perry-tray/src/usb_driver.rs
+$UsbDriver = 'USBip-0.9.8.1-x64.exe'
+$UsbDriverUrl = "https://github.com/vadimgrn/usbip-win2/releases/download/v.0.9.8.1/$UsbDriver"
+$UsbDriverHash = '38CAD6D4432B52D5BB9409D9AD03B72FDFFC4ADA4CD3A48FBECA1A2752A8518A'
 $Helper = Join-Path $env:ProgramFiles 'Perry\perry-input-helper.exe'
 $CameraKey = 'HKLM:\Software\Classes\CLSID\{01E10D67-13D3-4709-9209-8F19D148EFAB}'
 
@@ -69,20 +78,20 @@ function Stop-Perry {
 
 function Get-Program($rule) { ($rule | Get-NetFirewallApplicationFilter).Program }
 
-function Test-Rule {
-    $rule = Get-NetFirewallRule -Name $RuleName -ErrorAction SilentlyContinue
+function Test-Rule([string]$name = $RuleName, [string]$program = $Daemon, [string]$localPort = '4242') {
+    $rule = Get-NetFirewallRule -Name $name -ErrorAction SilentlyContinue
     if (-not $rule) { return $false }
     $port = $rule | Get-NetFirewallPortFilter
     $address = $rule | Get-NetFirewallAddressFilter
     "$($rule.Enabled)" -eq 'True' -and "$($rule.Action)" -eq 'Allow' -and "$($rule.Profile)" -eq 'Any' -and
-        (Get-Program $rule) -eq $Daemon -and "$($port.Protocol)" -eq 'UDP' -and
-        "$($port.LocalPort)" -eq '4242' -and "$($address.RemoteAddress)" -eq 'LocalSubnet'
+        (Get-Program $rule) -eq $program -and "$($port.Protocol)" -eq 'UDP' -and
+        "$($port.LocalPort)" -eq $localPort -and "$($address.RemoteAddress)" -eq 'LocalSubnet'
 }
 
 # The rules to remove: those of Perry for another folder, and on request those of test programs.
 function Get-OldRules {
     foreach ($rule in Get-NetFirewallRule -Direction Inbound) {
-        if ($rule.Name -eq $RuleName) { continue }
+        if ($rule.Name -in $RuleName, $AppRuleName) { continue }
         $isPerry = $rule.DisplayName -like 'Perry (lan-mouse)*'
         $isTest = $RemoveTestRules -and $rule.Name -like '*Query User{*' -and $rule.Name -like '*lan_mouse-*'
         if (-not ($isPerry -or $isTest)) { continue }
@@ -117,6 +126,11 @@ function Update-Firewall {
         # only devices in the same network, and they still have to be paired
         $commands += "New-NetFirewallRule -Name '$RuleName' -DisplayName 'Perry' -Description 'Lets paired computers in the same network connect.' -Direction Inbound -Protocol UDP -LocalPort 4242 -RemoteAddress LocalSubnet -Profile Any -Action Allow -Program $(ConvertTo-Literal $Daemon) | Out-Null"
     }
+    # Not a reason to ask by itself: one of two devices is enough, and an update stays silent.
+    if (-not (Test-Rule $AppRuleName $Exe 'Any')) {
+        $commands += "Remove-NetFirewallRule -Name '$AppRuleName' -ErrorAction SilentlyContinue"
+        $commands += "New-NetFirewallRule -Name '$AppRuleName' -DisplayName 'Perry (sound, files and camera)' -Description 'Lets paired computers in the same network connect.' -Direction Inbound -Protocol UDP -RemoteAddress LocalSubnet -Profile Any -Action Allow -Program $(ConvertTo-Literal $Exe) | Out-Null"
+    }
     foreach ($rule in $old) {
         # these names go on with the path of the program, too long for 20 of them
         $name = $rule.Name -replace '^((TCP|UDP) Query User\{[0-9A-Fa-f-]{36}\}).*$', '$1*'
@@ -125,6 +139,34 @@ function Update-Firewall {
     Write-Host 'Windows asks for approval now (firewall) ...'
     Invoke-Elevated ($commands -join '; ')
     if (-not (Test-Rule)) { throw 'The firewall rule is not there.' }
+}
+
+function Test-UsbDriver([string]$path) {
+    (Test-Path $path -PathType Leaf) -and (Get-FileHash $path -Algorithm SHA256).Hash -eq $UsbDriverHash
+}
+
+# Next to Perry, which offers to install it. Perry works without it, so nothing in here may stop
+# the setup.
+function Get-UsbDriver {
+    $path = Join-Path $Target $UsbDriver
+    $new = "$path.new"
+    try {
+        if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { return }
+        if (Test-UsbDriver $path) { return }
+        Remove-Item $path -Force -ErrorAction SilentlyContinue
+        Write-Host 'Downloading the driver for the virtual microphone (25 MB) ...'
+        # with its progress it takes many times as long
+        $ProgressPreference = 'SilentlyContinue'
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        Invoke-WebRequest $UsbDriverUrl -OutFile $new -UseBasicParsing -TimeoutSec 120
+        if (-not (Test-UsbDriver $new)) { throw 'It is not the file that is expected.' }
+        Move-Item $new $path -Force
+        # those of older versions of Perry
+        Get-ChildItem $Target -File -Filter 'USBip-*.exe' | Where-Object Name -ne $UsbDriver | Remove-Item -Force
+    } catch {
+        Write-Warning "The virtual microphone cannot be installed from this Perry: $_ Run the setup again to try once more."
+        Remove-Item $new -Force -ErrorAction SilentlyContinue
+    }
 }
 
 function Install-Perry {
@@ -147,6 +189,8 @@ function Install-Perry {
         foreach ($file in $files) { Remove-Item (Join-Path $Target "$file.new") -Force }
         throw
     }
+    # before Perry starts again, as it looks for it then
+    Get-UsbDriver
 
     Stop-Perry
     $moved = @()
@@ -210,8 +254,10 @@ function Uninstall-Perry {
         if ($answer -ne 'Yes') { return }
     }
     $commands = @()
-    if (Get-NetFirewallRule -Name $RuleName -ErrorAction SilentlyContinue) {
-        $commands += "Remove-NetFirewallRule -Name '$RuleName'"
+    foreach ($name in $RuleName, $AppRuleName) {
+        if (Get-NetFirewallRule -Name $name -ErrorAction SilentlyContinue) {
+            $commands += "Remove-NetFirewallRule -Name '$name'"
+        }
     }
     if (Test-Path $Helper) {
         $commands += "& $(ConvertTo-Literal $Helper) uninstall; if (`$LASTEXITCODE -ne 0) { throw 'helper' }"
@@ -237,7 +283,7 @@ function Uninstall-Perry {
     if ($run -and "$($run.Value)".Trim('"') -eq $Exe) { Remove-ItemProperty $RunKey -Name Perry }
     Remove-Item $Shortcut -Force -ErrorAction SilentlyContinue
     # only what was put there
-    foreach ($file in 'perry.exe', 'lan-mouse.exe', 'perry-input-helper.exe', 'perry_camera.dll') {
+    foreach ($file in 'perry.exe', 'lan-mouse.exe', 'perry-input-helper.exe', 'perry_camera.dll', $UsbDriver) {
         foreach ($suffix in '', '.old', '.new') {
             Remove-Item (Join-Path $Target "$file$suffix") -Force -ErrorAction SilentlyContinue
         }
@@ -245,7 +291,12 @@ function Uninstall-Perry {
     Remove-Item $Setup -Force -ErrorAction SilentlyContinue
     if (-not (Get-ChildItem $Target -Force)) { Set-Location $env:TEMP; Remove-Item $Target }
     Remove-Item $AppKey -Recurse
-    if (-not $Quiet) { [void][Windows.Forms.MessageBox]::Show('Perry was removed.', 'Perry') }
+    $done = 'Perry was removed.'
+    # it may have other users by now, and removing it interrupts all USB devices
+    if (Test-Path "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{199505b0-b93d-4521-a8c7-897818e0205a}_is1") {
+        $done += ' The driver USBip, which its virtual microphone needs, is still installed. If no other program uses it, remove it in Settings > Apps.'
+    }
+    if (-not $Quiet) { [void][Windows.Forms.MessageBox]::Show($done, 'Perry') }
 }
 
 if (Test-Elevated) { throw 'Run this without administrator rights. Windows asks for approval when it is needed.' }

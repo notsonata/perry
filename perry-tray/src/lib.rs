@@ -3,6 +3,7 @@
 
 pub mod backoff;
 pub mod control;
+pub mod firewall;
 pub mod icon;
 pub mod menu;
 pub mod menu_text;
@@ -13,4 +14,5 @@ pub mod run_value;
 pub mod settings;
 pub mod state;
 pub mod uac_helper;
+pub mod usb_driver;
 pub mod virtual_camera;

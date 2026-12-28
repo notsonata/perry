@@ -137,7 +137,9 @@ impl View {
                 }
                 Os::Windows => {
                     "Programs on this PC need it to use another microphone. Windows asks for your \
-                     permission, and USB devices may stop for a moment."
+                     permission. All USB devices stop for a moment, also mouse and keyboard, so \
+                     finish calls and copying first. Restart the PC afterwards. Paired devices \
+                     in your network can then also connect to this PC for sound and files."
                 }
             };
             let request = ToApp::InstallVirtualMicrophone;

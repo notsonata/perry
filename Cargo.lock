@@ -4802,6 +4802,7 @@ dependencies = [
  "rtrb",
  "serde",
  "serde_json",
+ "sha2",
  "signal-hook",
  "sound-stream",
  "tao",
@@ -4809,6 +4810,7 @@ dependencies = [
  "tokio",
  "toml 0.8.23",
  "tray-icon",
+ "usb-microphone",
  "webrtc-dtls",
  "wgpu",
  "windows 0.62.2",
@@ -6581,6 +6583,10 @@ dependencies = [
  "percent-encoding",
  "serde",
 ]
+
+[[package]]
+name = "usb-microphone"
+version = "0.1.0"
 
 [[package]]
 name = "usvg"

@@ -260,22 +260,30 @@ windows = { version = "0.62.2", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 windows-core = "0.62.2"
+# the installer of the driver for the virtual microphone is checked with it
+sha2 = "0.10.8"
+usb-microphone = { path = "../usb-microphone", version = "0.1.0" }
 # the pipe to the virtual camera
 tokio = { version = "1.32.0", features = ["io-util", "net"] }
 # the version egui-wgpu uses, only to select Direct3D 12
 wgpu = { version = "29", default-features = false, features = ["dx12"] }
 # same version as tray-icon, muda and tao's dependencies use
 windows-sys = { version = "0.61", features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
+    "Win32_System_IO",
     "Win32_System_JobObjects",
     "Win32_System_Registry",
     "Win32_System_Services",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_Time",
+    "Win32_System_WindowsProgramming",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
