@@ -1,6 +1,6 @@
 # ADR 0011: How a microphone is used on another device
 
-- **Status:** Accepted (2026-12-26). Confirmed by the user on both machines on 2026-12-27.
+- **Status:** Accepted (2026-12-26). Confirmed by the user on both machines on 2026-12-27. Changed by [ADR 0015](0015-every-direction.md) on 2026-12-29: Perry has virtual microphones of its own (instead of 6 and 7, which now are for computers without them), and several devices can share one (instead of 1 and what was left out).
 - **Asked for:** "microphone, camera, speakers" (2026-12-16), "ok proceed with mic next" (2026-12-26).
 - **Context:** [ADR 0007](0007-sound-camera-files.md) set the rules for consent, and which virtual microphones to use. [ADR 0010](0010-sound.md) has the helper, the connection and the format of the sound, which this uses as well.
 

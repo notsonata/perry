@@ -6,6 +6,8 @@
 
 ## What is possible on these machines
 
+The drivers in this table are those of 2026-12-16. [ADR 0015](0015-every-direction.md) (2026-12-29) has the ones since then, and all directions.
+
 | | Mac → PC | PC → Mac |
 |---|---|---|
 | Speakers | Core Audio process tap, permission "System Audio Recording" | WASAPI loopback, no driver |

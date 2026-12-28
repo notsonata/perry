@@ -141,6 +141,8 @@ Capture (sending) needs both, and emulation (receiving) needs Accessibility. The
 so macOS attributes it to Perry (still to be confirmed, see the A0 checklist). The macOS firewall
 may ask once to allow incoming connections for `lan-mouse` (UDP 4242).
 
+**Virtual microphone:** the app has `Perry Microphone.driver` (crate `perry-microphone`) in its resources and installs it to `/Library/Audio/Plug-Ins/HAL` from the page Audio. After a change of the crate raise its version in `perry-microphone/Cargo.toml`; the page then offers "Update…". A plain `cargo build` has nothing to install.
+
 **After a rebuild:** `build-app.sh --install`, then open Perry again. With the same identity the
 grants should still apply, with no re-granting needed. If a permission stops working, remove Perry from the list and add it again.
 
@@ -216,6 +218,8 @@ cargo build --release --no-default-features
 - An update from another folder: `-From <folder>`. The programs before the update are kept next to the new ones as `*.old`.
 - `-RemoveTestRules` also removes the rules that Windows made for test programs (`lan_mouse-<hash>.exe`). What is removed is listed in `%LOCALAPPDATA%\Perry\firewall-rules-removed-<time>.json`.
 - Remove Perry in Settings > Apps, or with `setup.ps1 -Uninstall`. This also removes the firewall rule, the input helper and the virtual camera, and keeps the settings.
+- **Virtual microphone:** `setup.ps1` downloads the installer of usbip-win2 0.9.8.1 into Perry's folder and checks its SHA-256. Without a network everything else is installed all the same. Perry runs it from the page Audio with "Install…", with one approval, and then the PC has to be restarted. For another version change version, name, size and hash in `perry-tray/src/usb_driver.rs` and `setup.ps1`, and the layouts in `perry-tray/src/windows/usbip.rs`.
+- **Firewall rule for `perry.exe`** (`Perry-App-UDP-In`, UDP from the local network), so that two Windows machines can share sound, microphones, cameras and files: made by a first setup, or together with the virtual microphone. An update alone does not ask for it.
 - The virtual camera (`perry_camera.dll`) is installed from Perry's page Camera: "Install…", with one approval by an administrator. It is copied to `C:\Program Files\Perry` and registered for the whole PC. After a change of the crate `perry-camera`, raise `VERSION` in `camera-stream/src/local.rs`; the page then offers "Update…".
 
 ## Runtime facts (from code)

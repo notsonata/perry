@@ -19,10 +19,9 @@
 
 ## Left out
 
-- The camera of the PC on the Mac: it has none, and the Mac would need a paid Apple account (ADR 0007).
+- ~~The camera of the PC on the Mac~~ and ~~the camera on several devices at once~~: both since [ADR 0015](0015-every-direction.md), 2026-12-29.
 - Choosing among several cameras of the Mac: the one that macOS prefers is used.
 - Windows 10, which has no virtual cameras. Perry says so there.
-- The camera on several devices at once.
 
 ## Risks
 

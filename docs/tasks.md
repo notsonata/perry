@@ -178,7 +178,7 @@ To check on the machines, in this order:
 - **Letting go just as the card appears** when dragging back to the device in control: dropped or cancelled, nothing held.
 - `Get-Content <file> -Stream Zone.Identifier` on a received file shows zone 3.
 
-Known: with swapped mouse buttons on Windows the press reaches the card as a right click (`input-emulation` injects the physical left button); two Windows machines cannot exchange files; paths over 259 characters within a drag are left out.
+Known: with swapped mouse buttons on Windows the press reaches the card as a right click (`input-emulation` injects the physical left button); paths over 259 characters within a drag are left out.
 
 Sound: [ADR 0010](decisions/0010-sound.md). Built on 2026-12-26 for both systems and all directions, and confirmed by the user on 2026-12-27 ("sounds work good"); the rarer cases below are open: "Share audio" on the Audio page of the settings window on each machine, off by default, and an output for the sound of each one there and in Perry's menu. To check on the machines:
 - **Share audio, on both:** the Mac asks for System Audio Recording, and the question names Perry. After it was allowed, no "Problem" in the menu.
@@ -209,8 +209,17 @@ Camera, Mac → PC: [ADR 0013](decisions/0013-camera.md). Built on 2026-12-27 an
 - **Another camera** (an iPhone, a USB one) while it is on, and a program on the Mac that uses the camera at the same time.
 - The PC locked and unlocked during a call; the PC restarted with Perry at login.
 
-- **Files**: src/{helpers.rs,files/}, sound-stream/, camera-stream/, perry-camera/, perry-tray/src/{media,helper,drag}/, peer-link/, file-transfer/, input-capture/src/hand.rs
-- **Status**: Active (dragging files, sound and microphones work in both directions; the rarer cases above are open; the camera is built and to be tested)
+- **Files**: src/{helpers.rs,files/}, sound-stream/, camera-stream/, perry-camera/, perry-microphone/, usb-microphone/, perry-tray/src/{media,helper,drag}/, peer-link/, file-transfer/, input-capture/src/hand.rs
+**Own microphones and every direction:** [ADR 0015](decisions/0015-every-direction.md), asked for and built on 2026-12-29. Nothing of it has run with the installed drivers yet, only against stand-ins. The PC here has no camera, and there is no second PC or Mac.
+- **Install the microphone on the Mac:** page Audio, "Install…". "Declined" is no error. Afterwards "Perry Microphone" can be chosen in a calling program, the microphone in System Settings is the one from before, and shared sound goes on. A program that listens to it turns on the microphone of the other device, and turns it off when it ends.
+- **Install the microphone on the PC:** the same, stop calls and copying first (USB devices stop for a moment), then restart. The name is "Microphone (Perry Microphone)". Look which microphone Windows has chosen. End `perry --media` while a program records: the microphone goes and comes back once. Then the ignored test `perrys_own_microphone_passes_on_a_tone_without_a_fault`.
+- **Remove** each of them again: BlackHole and Steam's take over.
+- **A camera on the Mac:** allow OBS's camera extension in System Settings, offer the camera of another device, choose "OBS Virtual Camera". Colours and shape are right, the picture does not flicker, and the other camera goes off about 5 s after the program ends. The detailed log says whether `short stops are reported`. OBS opened: Perry says that it has to be quit.
+- **The camera of a PC** (needs one): the light only while a program on the other device uses it, unplugged and plugged in, used by another program, forbidden in Settings.
+- **Two PCs:** sound, a microphone, a camera and files, with the firewall rule on one of them only.
+- **Three devices:** a microphone and a camera shared with everyone and used by two at once.
+
+- **Status**: Active (dragging files, sound and microphones work in both directions; the rarer cases above are open; the camera, own microphones and the new directions are built and to be tested)
 
 ### [P1] Take over upstream's release of 2026-12-24
 

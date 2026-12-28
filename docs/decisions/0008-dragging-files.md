@@ -103,7 +103,7 @@ Everything the helper injects carries `input_event::FILE_HELPER_MARK`, in `kCGEv
 
 Between the services: `0xF3, version u8, port u16` in answer to each announcement of the settings sync, so twice a second, only while the helper is ready (old versions skip it; without one for 2 s the helper counts as gone), and the discrete record `Drag { drag: u64, yours: bool }` in `input-stream` right after `Enter` (old versions skip records they don't know, but it is only sent to peers that have announced 0xF3).
 
-Between the helpers: `file-transfer` over `peer-link`. The connection is made when both are ready and kept, so that an offer arrives before the pointer. Windows only dials and announces port 0, so that its firewall has nothing to ask; two Windows machines cannot exchange files in the first version.
+Between the helpers: `file-transfer` over `peer-link`. The connection is made when both are ready and kept, so that an offer arrives before the pointer. Windows only dials and announces port 0, so that its firewall has nothing to ask; two Windows machines could not exchange files in the first version ([ADR 0015](0015-every-direction.md), 2026-12-29: with a firewall rule for one of them they can).
 
 ## On the target
 
