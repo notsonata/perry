@@ -104,7 +104,12 @@ pub struct Ending(Arc<Stop>);
 
 impl Ending {
     pub fn is_over(&self) -> bool {
-        self.0.wait(Duration::ZERO, |state| state.ended)
+        self.wait_over(Duration::ZERO)
+    }
+
+    /// Wait until it is over, but not longer than `at_most`. Returns whether it is.
+    pub fn wait_over(&self, at_most: Duration) -> bool {
+        self.0.wait(at_most, |state| state.ended)
     }
 }
 

@@ -1,14 +1,19 @@
 //! WASAPI, and Media Foundation for cameras.
 
 mod camera;
+mod cameras;
+mod capture;
 mod decoder;
 mod devices;
+mod encoder;
 mod foundation;
+mod frame;
 mod microphone;
 mod own;
 mod pipe;
 mod play;
 mod quiet;
+mod sequence;
 
 use std::{
     mem::ManuallyDrop,
@@ -21,7 +26,7 @@ use std::{
     time::Duration,
 };
 
-use perry_tray::control::{CamerasHere, VirtualCamera};
+use perry_tray::control::VirtualCamera;
 use sound_stream::{Frame, RATE};
 use tokio::runtime::Handle;
 use windows::Win32::{
@@ -120,29 +125,19 @@ impl System for Windows {
         microphone::is_locked()
     }
 
-    fn film(&self, _: Arc<Audience>, trouble: Trouble) -> Running {
-        run("filming", trouble, |_| {
-            Err("it cannot be shared from Windows yet".to_owned())
+    fn film(&self, audience: Arc<Audience>, trouble: Trouble) -> Running {
+        run("filming", trouble, move |control| {
+            capture::film(&audience, control)
         })
     }
 
+    /// Windows does not ask for programs of this kind. The camera is allowed or not.
     fn ask_to_film(&self) {}
 
     fn watch_cameras(&self, report: WatchCameras) -> Running {
         run("watching the cameras", Box::new(|_| {}), move |control| {
-            let mut last = None;
-            loop {
-                let here = CamerasHere {
-                    is_there: false,
-                    virtual_camera: virtual_camera(),
-                };
-                if last.replace(here) != Some(here) {
-                    report(here);
-                }
-                if control.stopped_within(LOOK_AT_CAMERAS) {
-                    return Ok(());
-                }
-            }
+            capture::watch(&report, control);
+            Ok(())
         })
     }
 

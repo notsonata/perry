@@ -11,8 +11,6 @@
 //! - [`system`] is the sound and the cameras of this computer.
 
 mod engine;
-// only a Mac has a camera that can be shared
-#[cfg_attr(windows, allow(dead_code))]
 mod film;
 mod incoming;
 #[cfg(target_os = "macos")]

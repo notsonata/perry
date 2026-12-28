@@ -7,17 +7,16 @@ use windows::Win32::{
     Media::MediaFoundation::{
         CLSID_MSH264DecoderMFT, IMFMediaType, IMFSample, IMFTransform, MF_E_NOTACCEPTING,
         MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY,
-        MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
-        MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE, MFMediaType_Video,
-        MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
-        MFT_OUTPUT_DATA_BUFFER, MFVideoArea, MFVideoFormat_H264, MFVideoFormat_NV12,
+        MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
+        MFMediaType_Video, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+        MFT_OUTPUT_DATA_BUFFER, MFVideoFormat_H264, MFVideoFormat_NV12,
         MFVideoInterlace_Progressive,
     },
     System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
 };
 use windows_core::{Error, HRESULT, Result};
 
-use super::foundation;
+use super::foundation::{self, both};
 
 /// in units of 100 ns
 const DURATION: i64 = 10_000_000 / RATE as i64;
@@ -41,10 +40,6 @@ pub struct Decoder {
     /// how much room it needs for a picture
     room: u32,
     number: i64,
-}
-
-fn both(high: u32, low: u32) -> u64 {
-    u64::from(high) << 32 | u64::from(low)
 }
 
 impl Decoder {
@@ -202,38 +197,21 @@ fn choose_output(transform: &IMFTransform, size: Size) -> Result<(Place, u32)> {
 }
 
 fn place(kind: &IMFMediaType, size: Size) -> Result<Place> {
-    let mut area = MFVideoArea::default();
-    // SAFETY: a plain call
-    let whole = unsafe { kind.GetUINT64(&MF_MT_FRAME_SIZE)? };
-    let (width, lines) = ((whole >> 32) as u32, whole as u32);
-    // SAFETY: there is room for the area, which is plain data
-    let is_part = unsafe {
-        let bytes = slice::from_raw_parts_mut((&raw mut area).cast(), size_of::<MFVideoArea>());
-        let mut length = 0;
-        let got = kind.GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, bytes, Some(&mut length));
-        got.is_ok() && length as usize == size_of::<MFVideoArea>()
-    };
-    let (left, top, shown) = match is_part {
-        true => {
-            let shown = (area.Area.cx as u32, area.Area.cy as u32);
-            (area.OffsetX.value, area.OffsetY.value, shown)
-        }
-        false => (0, 0, (width, lines)),
-    };
-    // SAFETY: a plain call
-    let pitch = unsafe { kind.GetUINT32(&MF_MT_DEFAULT_STRIDE) }.unwrap_or(width);
-    let is_even = left % 2 == 0 && top % 2 == 0;
-    if left < 0 || top < 0 || !is_even || shown.0 < size.width || shown.1 < size.height {
+    let place = foundation::place(kind)?;
+    let is_even = place.left % 2 == 0 && place.top % 2 == 0;
+    let is_there = place.width >= size.width as usize && place.height >= size.height as usize;
+    if !is_even || !is_there {
         return Err(Error::new(INVALID, "a picture of another size"));
     }
-    if pitch > 1 << 14 || lines > 1 << 14 {
+    let pitch = usize::try_from(place.pitch).map_err(|_| Error::from(INVALID))?;
+    if pitch > 1 << 14 || place.lines > 1 << 14 {
         return Err(Error::from(INVALID));
     }
     Ok(Place {
-        pitch: pitch as usize,
-        lines: lines as usize,
-        left: left as usize,
-        top: top as usize,
+        pitch,
+        lines: place.lines,
+        left: place.left,
+        top: place.top,
     })
 }
 

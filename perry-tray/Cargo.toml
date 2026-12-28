@@ -228,6 +228,7 @@ windows = { version = "0.62.2", features = ["Win32_System_StationsAndDesktops"] 
 [target.'cfg(windows)'.dependencies]
 # OLE for dragging files, which windows-sys has no interfaces for; the version tao uses
 windows = { version = "0.62.2", features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_FunctionDiscovery",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",

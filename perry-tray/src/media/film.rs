@@ -201,7 +201,10 @@ impl<E: Encode> Encoders<E> {
                     self.all.len() - 1
                 }
             };
-            self.all[at].encode(picture, take);
+            if !self.all[at].encode(picture, take) {
+                // the next picture gets a new one, and if that cannot begin, it is an error
+                self.all.swap_remove(at);
+            }
         }
         Ok(())
     }
@@ -222,7 +225,8 @@ impl<E: Encode> One<E> {
         })
     }
 
-    fn encode(&mut self, picture: &E::Picture, take: Take) {
+    /// Returns whether it works.
+    fn encode(&mut self, picture: &E::Picture, take: Take) -> bool {
         let bits_per_second = take.bits_per_second;
         if std::mem::replace(&mut self.bits_per_second, bits_per_second) != bits_per_second {
             log::info!("the camera gets {} kbit/s", bits_per_second / 1000);
@@ -230,8 +234,7 @@ impl<E: Encode> One<E> {
                 log::warn!("{e}");
             }
         }
-        if let Err(e) = self.encoder.encode(picture, take.whole) {
-            log::warn!("{e}");
-        }
+        let encoded = self.encoder.encode(picture, take.whole);
+        encoded.inspect_err(|e| log::warn!("{e}")).is_ok()
     }
 }
