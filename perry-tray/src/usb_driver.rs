@@ -3,7 +3,12 @@
 //! an installer, which Perry's setup downloads. Only decisions live here; the Windows calls are
 //! in `windows/usb_driver.rs`.
 
-use crate::{control::Driver, firewall, uac_helper::Ran};
+use crate::{
+    control::Driver,
+    firewall,
+    powershell::{FAILED, literal, script},
+    uac_helper::{ERROR_CANCELLED, Ran},
+};
 
 /// The one whose requests are known. Each version has its own, so another one is of no use.
 pub const VERSION: &str = "0.9.8.1";
@@ -17,7 +22,8 @@ pub const SHA_256: [u8; 32] = [
 
 /// where Windows lists it, in `HKEY_LOCAL_MACHINE`
 pub const APP: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\{199505b0-b93d-4521-a8c7-897818e0205a}_is1";
-/// Which version Perry has installed, if it was Perry. Only administrators can change it.
+/// Which version Perry has installed and when, if it was Perry: "0.9.8.1 20261229". Only
+/// administrators can change it.
 pub const MARK: &str = r"SOFTWARE\Perry";
 pub const MARK_NAME: &str = "UsbDriver";
 
@@ -26,7 +32,9 @@ pub const MARK_NAME: &str = "UsbDriver";
 pub struct Found<'a> {
     /// the version that is installed
     pub installed: Option<&'a str>,
-    /// the one that Perry has installed
+    /// the day, as its setup writes it
+    pub date: Option<&'a str>,
+    /// the version and the day of the one that Perry has installed
     pub by_perry: Option<&'a str>,
     /// [`INSTALLER`]
     pub installer: bool,
@@ -34,7 +42,11 @@ pub struct Found<'a> {
 
 impl Found<'_> {
     fn is_perrys(&self) -> bool {
-        self.installed.is_some() && self.installed == self.by_perry
+        let (Some(installed), Some(by_perry)) = (self.installed, self.by_perry) else {
+            return false;
+        };
+        // somebody else may have installed the same one after it was removed in Settings
+        by_perry.split_once(' ') == Some((installed, self.date.unwrap_or_default()))
     }
 
     /// One of another version that somebody else has installed stays as it is, as programs that
@@ -61,11 +73,10 @@ impl Found<'_> {
     }
 }
 
-/// `ERROR_CANCELLED`: the user answered the Windows prompt with "No"
-const ERROR_CANCELLED: u32 = 1223;
 /// exit codes of the scripts below
-const FAILED: u32 = 100;
 const CHANGED: u32 = 101;
+/// the driver is installed, but there is no rule for the firewall
+const CLOSED: u32 = 102;
 /// added to the exit code of the program that they run
 const ITS_OWN: u32 = 200;
 
@@ -74,6 +85,10 @@ pub fn outcome(install: bool, ran: Ran) -> Result<bool, String> {
     let why = match ran {
         Ran::Exited(0) => return Ok(true),
         Ran::WindowsError(ERROR_CANCELLED) => return Ok(false),
+        Ran::Exited(CLOSED) => {
+            let done = "the microphone is installed, but other PCs cannot connect to this one yet";
+            return Err(done.to_owned());
+        }
         Ran::Exited(CHANGED) => "its installer was changed".to_owned(),
         Ran::Exited(FAILED) => "Windows refused it".to_owned(),
         Ran::Exited(code) if code > ITS_OWN => format!("its setup says {}", code - ITS_OWN),
@@ -82,18 +97,6 @@ pub fn outcome(install: bool, ran: Ran) -> Result<bool, String> {
     };
     let what = if install { "installed" } else { "removed" };
     Err(format!("the microphone could not be {what}: {why}"))
-}
-
-/// A text for PowerShell, which ends one at any of these quotes unless there are two.
-fn literal(text: &str) -> String {
-    let mut literal = "'".to_owned();
-    for c in text.chars() {
-        literal.push(c);
-        if matches!(c, '\'' | '\u{2018}'..='\u{201b}') {
-            literal.push(c);
-        }
-    }
-    literal + "'"
 }
 
 /// Silently, without its window and what is for developers. The runtime library of Microsoft is
@@ -124,8 +127,12 @@ pub fn install(installer: &str, perry: &str) -> String {
         ),
         &format!("$mark = 'HKLM:\\{MARK}'"),
         "if (-not (Test-Path $mark)) { New-Item $mark | Out-Null }",
-        &format!("Set-ItemProperty $mark -Name '{MARK_NAME}' -Value '{VERSION}'"),
-        &firewall::allow(&literal(perry)),
+        &format!("$day = (Get-ItemProperty 'HKLM:\\{APP}').InstallDate"),
+        &format!("Set-ItemProperty $mark -Name '{MARK_NAME}' -Value \"{VERSION} $day\""),
+        &format!(
+            "try {{ {} }} catch {{ exit {CLOSED} }}",
+            firewall::allow(&literal(perry))
+        ),
     ])
 }
 
@@ -145,50 +152,18 @@ fn run(program: &str, arguments: &str) -> String {
     )
 }
 
-/// Modules are only taken from where Windows has its own, as the user can have others.
-fn script(commands: &[&str]) -> String {
-    let commands = commands.join("; ");
-    format!(
-        "$ErrorActionPreference = 'Stop'; $env:PSModulePath = \"$PSHOME\\Modules\"; \
-         try {{ {commands}; exit 0 }} catch {{ exit {FAILED} }}"
-    )
-}
-
-/// For `powershell.exe`. The script is a part of what is allowed, and not in a file, which
-/// another program could change while the question is open.
-pub fn arguments(script: &str) -> String {
-    let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    format!(
-        "-NoProfile -NonInteractive -EncodedCommand {}",
-        base64(&bytes)
-    )
-}
-
-fn base64(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut text = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for part in bytes.chunks(3) {
-        let all = (0..3).fold(0_usize, |all, i| {
-            all << 8 | usize::from(part.get(i).copied().unwrap_or(0))
-        });
-        for i in 0..4 {
-            text.push(match i <= part.len() {
-                true => DIGITS[all >> (18 - 6 * i) & 63].into(),
-                false => '=',
-            });
-        }
-    }
-    text
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::powershell;
+
+    const OURS: &str = "0.9.8.1 20261229";
 
     #[test]
     fn only_a_version_that_is_known_is_used() {
         let found = |installed, by_perry, installer| Found {
             installed,
+            date: Some("20261229"),
             by_perry,
             installer,
         };
@@ -196,23 +171,23 @@ mod tests {
             (found(None, None, false), Driver::Unavailable),
             (found(None, None, true), Driver::Missing),
             // removed in Settings
-            (found(None, Some(VERSION), true), Driver::Missing),
+            (found(None, Some(OURS), true), Driver::Missing),
             // whoever did it
             (found(Some(VERSION), None, false), Driver::Installed),
-            (found(Some(VERSION), Some(VERSION), true), Driver::Installed),
+            (found(Some(VERSION), Some(OURS), true), Driver::Installed),
             // an old one of Perry
             (
-                found(Some("0.9.7.0"), Some("0.9.7.0"), true),
+                found(Some("0.9.7.0"), Some("0.9.7.0 20261229"), true),
                 Driver::Outdated,
             ),
             (
-                found(Some("0.9.7.0"), Some("0.9.7.0"), false),
+                found(Some("0.9.7.0"), Some("0.9.7.0 20261229"), false),
                 Driver::Unavailable,
             ),
             // that of somebody else, older or newer
             (found(Some("0.9.7.0"), None, true), Driver::Unavailable),
             (
-                found(Some("0.9.9.0"), Some(VERSION), true),
+                found(Some("0.9.9.0"), Some(OURS), true),
                 Driver::Unavailable,
             ),
         ] {
@@ -224,7 +199,8 @@ mod tests {
     fn it_is_removed_only_if_nobody_else_needs_it() {
         let ours = Found {
             installed: Some(VERSION),
-            by_perry: Some(VERSION),
+            date: Some("20261229"),
+            by_perry: Some(OURS),
             installer: true,
         };
         assert_eq!(ours.stays(Some(false)), Ok(()));
@@ -236,7 +212,12 @@ mod tests {
             installed: Some("0.9.9.0"),
             ..ours
         };
+        let again = Found {
+            date: Some("20270101"),
+            ..ours
+        };
         for why in [
+            again.stays(Some(false)),
             ours.stays(Some(true)),
             ours.stays(None),
             theirs.stays(Some(false)),
@@ -264,15 +245,11 @@ mod tests {
             );
             assert!(failed.len() <= 90, "{failed}");
         }
+        let closed = outcome(true, Ran::Exited(102)).unwrap_err();
+        assert!(closed.contains("is installed"), "{closed}");
+        assert!(closed.len() <= 90, "{closed}");
         let failed = outcome(false, Ran::WindowsError(5)).unwrap_err();
         assert!(failed.contains("removed: Windows error 5"), "{failed}");
-    }
-
-    #[test]
-    fn a_path_stays_a_text() {
-        assert_eq!(literal(r"C:\A b"), r"'C:\A b'");
-        assert_eq!(literal("O'N; exit"), "'O''N; exit'");
-        assert_eq!(literal("O\u{2019}N"), "'O\u{2019}\u{2019}N'");
     }
 
     #[test]
@@ -287,27 +264,14 @@ mod tests {
         );
         assert!(at("Start-Process") < at("Set-ItemProperty $mark"));
         assert!(at("Set-ItemProperty") < at("New-NetFirewallRule"));
+        // which is no reason to say that the driver is not installed
+        assert!(at("try { Remove-NetFirewallRule") < at("catch { exit 102 }"));
         assert!(script.contains(r"-Program 'C:\P\perry.exe'"));
         assert!(script.contains("-RemoteAddress LocalSubnet"));
         // what is where others can change it is only read
         assert_eq!(script.matches(r"C:\P\USBip.exe").count(), 1);
         println!("{}", remove());
         // all that Windows takes
-        assert!(arguments(&script).len() < 32_000);
-    }
-
-    #[test]
-    fn powershell_can_read_the_script() {
-        for (bytes, text) in [
-            (&b""[..], ""),
-            (b"f", "Zg=="),
-            (b"fo", "Zm8="),
-            (b"foo", "Zm9v"),
-            (b"foob", "Zm9vYg=="),
-            (&[0xff, 0xef, 0xbe], "/+++"),
-        ] {
-            assert_eq!(base64(bytes), text);
-        }
-        assert!(arguments("exit").ends_with(" ZQB4AGkAdAA="));
+        assert!(powershell::arguments(&script).len() < 32_000);
     }
 }

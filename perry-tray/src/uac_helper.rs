@@ -107,7 +107,7 @@ pub enum Ran {
 }
 
 /// `ERROR_CANCELLED`: the user answered the Windows prompt with "No"
-const ERROR_CANCELLED: u32 = 1223;
+pub const ERROR_CANCELLED: u32 = 1223;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {

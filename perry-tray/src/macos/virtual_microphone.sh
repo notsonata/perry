@@ -18,8 +18,8 @@ trap 'rm -rf "$work"' EXIT
 if [ "$1" = install ]; then
     # a copy that nobody but root can change
     ditto --norsrc --noextattr --noacl "$2" "$work/new"
-    # "ditto --noqtn" leaves the quarantine there
-    xattr -dr com.apple.quarantine "$work/new"
+    # "ditto --noqtn" leaves the quarantine there. No link is followed, as this runs as root.
+    xattr -drs com.apple.quarantine "$work/new"
     chown -R root:wheel "$work/new"
     chmod -R u=rwX,go=rX "$work/new"
     codesign --verify --strict -R '=identifier "io.github.notsonata.perry.microphone"' \

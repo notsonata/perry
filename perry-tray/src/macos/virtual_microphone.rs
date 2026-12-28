@@ -383,6 +383,22 @@ mod tests {
     }
 
     #[test]
+    fn nothing_outside_is_touched_through_a_link() {
+        let mac = Mac::new();
+        let outside = mac.0.path().join("outside");
+        fs::write(&outside, "x").unwrap();
+        let mut mark = Command::new("/usr/bin/xattr");
+        mark.args(["-w", "com.apple.quarantine", "0081;0;test;"]);
+        assert!(mark.arg(&outside).status().unwrap().success());
+        let link = mac.shipped().join("Contents/link");
+        std::os::unix::fs::symlink(&outside, link).unwrap();
+        mac.run("install");
+        let marks = Command::new("/usr/bin/xattr").arg(&outside).output();
+        let marks = String::from_utf8(marks.unwrap().stdout).unwrap();
+        assert!(marks.contains("quarantine"), "it is still there");
+    }
+
+    #[test]
     fn a_damaged_one_does_not_replace_what_is_there() {
         let mac = Mac::new();
         assert!(mac.run("install").status.success());

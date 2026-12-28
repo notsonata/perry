@@ -9,7 +9,7 @@
 //! and [`FromFiles`]. What it does is shown in the window, by way of [`Status::files`]. So is the
 //! one for sound (`perry --media`, ADR 0010), with [`ToMedia`] and [`FromMedia`].
 
-use std::path::PathBuf;
+use std::{collections::BTreeSet, path::PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -46,6 +46,8 @@ pub enum ToApp {
     SetLaunchAtLogin(bool),
     OpenLoginItems,
     InstallUacHelper,
+    /// let other computers connect, see [`Firewall`]
+    OpenFirewall,
     RemoveUacHelper,
     GrantAccessibility,
     GrantInputMonitoring,
@@ -113,6 +115,8 @@ pub struct Status {
     pub launch_at_login: Option<LaunchAtLogin>,
     /// `None`: not available here
     pub uac_helper: Option<UacHelper>,
+    /// `None`: other computers can connect to this one, or nothing is shared
+    pub firewall: Option<Firewall>,
     /// `None`: this system needs none
     pub permissions: Option<Permissions>,
     /// fingerprints of devices that wait for approval, oldest first; the window answers with
@@ -166,6 +170,14 @@ pub struct UacHelper {
     pub installed: bool,
     pub running: bool,
     /// being installed or removed
+    pub busy: bool,
+}
+
+/// The one of Windows keeps other computers from connecting to this one for sound, files and
+/// cameras. This one connects to them, but two PCs like that cannot reach each other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Firewall {
+    /// the user is asked
     pub busy: bool,
 }
 
@@ -382,6 +394,36 @@ pub struct SoundSettings {
     /// The programs here get the microphone of the device with this fingerprint. While that one
     /// offers none, or if this is not chosen, that of another one.
     pub microphone_of: Option<String>,
+    /// The microphones of these are not used here, whoever offers them.
+    pub microphone_unwanted: BTreeSet<String>,
+}
+
+impl SoundSettings {
+    pub fn use_microphone_of(&mut self, device: String) {
+        choose(
+            &mut self.microphone_of,
+            &mut self.microphone_unwanted,
+            device,
+        );
+    }
+
+    pub fn stop_microphone_of(&mut self, device: String) {
+        refuse(
+            &mut self.microphone_of,
+            &mut self.microphone_unwanted,
+            device,
+        );
+    }
+}
+
+fn choose(chosen: &mut Option<String>, unwanted: &mut BTreeSet<String>, device: String) {
+    unwanted.remove(&device);
+    *chosen = Some(device);
+}
+
+fn refuse(chosen: &mut Option<String>, unwanted: &mut BTreeSet<String>, device: String) {
+    chosen.take_if(|chosen| *chosen == device);
+    unwanted.insert(device);
 }
 
 /// Kept by the app, and only changed here.
@@ -396,6 +438,8 @@ pub struct CameraSettings {
     pub offered_to: Access,
     /// like [`SoundSettings::microphone_of`]
     pub camera_of: Option<String>,
+    /// like [`SoundSettings::microphone_unwanted`]
+    pub camera_unwanted: BTreeSet<String>,
 }
 
 impl CameraSettings {
@@ -406,6 +450,25 @@ impl CameraSettings {
     /// to anyone
     pub fn is_offered(&self) -> bool {
         self.is_shared() && self.offered_to != Access::NoOne
+    }
+
+    /// It was no choice of its own in earlier versions, which shared cameras where one was
+    /// offered or theirs was installed.
+    pub fn settle(&mut self, virtual_camera: VirtualCamera) {
+        let is_perrys = matches!(
+            virtual_camera,
+            VirtualCamera::Perry | VirtualCamera::Outdated
+        );
+        let was_shared = self.offered_to != Access::NoOne || is_perrys;
+        self.shared.get_or_insert(was_shared);
+    }
+
+    pub fn use_camera_of(&mut self, device: String) {
+        choose(&mut self.camera_of, &mut self.camera_unwanted, device);
+    }
+
+    pub fn stop_camera_of(&mut self, device: String) {
+        refuse(&mut self.camera_of, &mut self.camera_unwanted, device);
     }
 }
 
@@ -419,12 +482,8 @@ pub enum ToMedia {
         device: String,
         on: Place,
     },
-    /// tell the device with this fingerprint that its microphone is not to be used here
-    StopMicrophoneOf(String),
     /// first, and after every change
     Camera(CameraSettings),
-    /// tell the device with this fingerprint that its camera is not to be used here
-    StopCameraOf(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -437,15 +496,10 @@ pub enum FromMedia {
     Chosen(Output),
     /// what programs on this computer can choose to use the microphone of another device
     VirtualMicrophone(Option<VirtualMicrophone>),
-    /// The only other device that may use the microphone of this computer does not want it any
-    /// more.
-    MicrophoneStopped,
     /// the connected devices that know of cameras, after every change
     Cameras(Vec<CameraLink>),
     /// why a camera does not work, until it is solved
     CameraProblem(Option<String>),
-    /// likewise, for the camera
-    CameraStopped,
     /// at first, and after every change
     CamerasHere(CamerasHere),
 }
@@ -698,6 +752,45 @@ impl SoundLink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_is_unwanted_can_be_wanted_again() {
+        let [one, two] = ["aa:bb", "cc:dd"].map(str::to_owned);
+        let mut sound = SoundSettings::default();
+        sound.use_microphone_of(one.clone());
+        sound.stop_microphone_of(two.clone());
+        assert_eq!(sound.microphone_of.as_ref(), Some(&one));
+        sound.stop_microphone_of(one.clone());
+        assert_eq!(sound.microphone_of, None);
+        assert_eq!(sound.microphone_unwanted.len(), 2);
+        sound.use_microphone_of(two.clone());
+        assert_eq!(sound.microphone_of, Some(two));
+        assert_eq!(sound.microphone_unwanted, BTreeSet::from([one]));
+    }
+
+    #[test]
+    fn cameras_stay_shared_after_an_update() {
+        let settled = |mut camera: CameraSettings, here| {
+            camera.settle(here);
+            camera.is_shared()
+        };
+        let new = CameraSettings::default;
+        // the one of the earlier version is outdated since
+        assert!(settled(new(), VirtualCamera::Outdated));
+        assert!(settled(new(), VirtualCamera::Perry));
+        assert!(!settled(new(), VirtualCamera::Missing));
+        assert!(!settled(new(), VirtualCamera::Obs), "that is not Perry's");
+        let offered = CameraSettings {
+            offered_to: Access::Everyone,
+            ..new()
+        };
+        assert!(settled(offered.clone(), VirtualCamera::Unavailable));
+        let off = CameraSettings {
+            shared: Some(false),
+            ..offered
+        };
+        assert!(!settled(off, VirtualCamera::Perry), "that was a choice");
+    }
 
     fn transfer(files: u32, folders: u32, state: TransferState) -> Transfer {
         Transfer {

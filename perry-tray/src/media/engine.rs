@@ -16,20 +16,18 @@
 //!     0x21            you may use it: it is on while you say 0x31
 //!     0x22            likewise, but it stays off until you have said 0x30, as I was locked
 //!     0x30, 0x31      no program here listens to your microphone, or one does
-//!     0x40            I do not want your microphone any more
-//!     0x50 to 0x54    programs here can choose no virtual microphone, BlackHole, that of
-//!                     Steam, VB-CABLE, Perry's own
+//!     0x50 to 0x55    programs here can choose no virtual microphone, BlackHole, that of
+//!                     Steam, VB-CABLE, Perry's own on a Mac, that on Windows
 //!     0x60 to 0x62    like 0x20 to 0x22, for my camera, which is on while you say 0x71 or 0x72
 //!     0x63            I have no camera
 //!     0x70            no program here uses your camera
 //!     0x71, 0x72      one does, in 1280 x 720 or 1920 x 1080
 //!     0x73            send a picture that can be shown without the ones before
-//!     0x80            I do not want your camera any more
 //!     0x90 to 0x93    there is no virtual camera for my system or I do not share cameras, it is
 //!                     not installed, Perry's own is, or that of OBS
 //! ```
 //!
-//! What is not known is skipped, so more can be added.
+//! What is not known is skipped, so more can be added. 0x40 and 0x80 were used before.
 //!
 //! Both kinds of sound are sent as datagrams (see the crate `sound-stream`), and each picture of
 //! the camera in a stream of its own (see `camera-stream`).
@@ -37,7 +35,7 @@
 mod camera;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     future::Future,
     io,
     net::SocketAddr,
@@ -92,7 +90,6 @@ const LOCKED: u8 = 0x22;
 /// whether a program listens to the microphone of the other one
 const IDLE: u8 = 0x30;
 const LISTENS: u8 = 0x31;
-const UNWANTED: u8 = 0x40;
 /// which virtual microphone there is
 const NONE: u8 = 0x50;
 const VIRTUAL: [(u8, VirtualMicrophone); 5] = [
@@ -202,8 +199,6 @@ struct Given {
     was_locked: bool,
     /// No program there has used it since then, or one has ended.
     since: HashSet<Fingerprint>,
-    /// They do not want it, though everyone may use it.
-    declined: HashSet<Fingerprint>,
 }
 
 impl Given {
@@ -378,14 +373,7 @@ impl Engine {
                 self.settings = settings;
                 self.update();
             }
-            Any::App(ToMedia::StopMicrophoneOf(device)) => {
-                let device = device.parse().ok();
-                if let Some(link) = device.and_then(|device| self.links.get(&device)) {
-                    let _ = link.tell.send(UNWANTED);
-                }
-            }
             Any::App(ToMedia::Camera(settings)) => self.set_cameras(settings),
-            Any::App(ToMedia::StopCameraOf(device)) => self.stop_camera_of(&device),
             Any::App(ToMedia::Choose { device, on }) => self.choose(&device, on),
             // see `run`
             Any::AppGone => {}
@@ -689,19 +677,6 @@ impl Engine {
                 self.microphone_access.is_unused_by(*device);
             }
             LISTENS => link.listens = true,
-            UNWANTED => {
-                let device = *device;
-                if self.is_offered(device) {
-                    log::info!("{} does not want the microphone any more", device.short());
-                    if self.settings.microphone == Access::Everyone {
-                        self.microphone_access.declined.insert(device);
-                    } else {
-                        self.settings.microphone = Access::NoOne;
-                        // which keeps it
-                        (self.app)(FromMedia::MicrophoneStopped);
-                    }
-                }
-            }
             NONE => link.virtual_microphone = None,
             _ => match VIRTUAL.iter().find(|(there, _)| *there == byte) {
                 Some((_, microphone)) => link.virtual_microphone = Some(*microphone),
@@ -764,28 +739,31 @@ impl Engine {
     }
 
     fn is_offered(&self, device: Fingerprint) -> bool {
-        self.settings.shared
-            && self.settings.microphone.includes(&device.to_string())
-            && !self.microphone_access.declined.contains(&device)
+        self.settings.shared && self.settings.microphone.includes(&device.to_string())
     }
 
     /// The device whose microphone the programs here get. There is one virtual microphone, so it
     /// is only one. If none was chosen, it stays the same.
     fn find_speaker(&self) -> Option<Fingerprint> {
-        self.choose_one(&self.settings.microphone_of, self.speaker, |link| {
+        let settings = &self.settings;
+        let (chosen, unwanted) = (&settings.microphone_of, &settings.microphone_unwanted);
+        self.choose_one(chosen, unwanted, self.speaker, |link| {
             !matches!(link.offer, None | Some(PRIVATE))
         })
-        .filter(|_| self.settings.shared)
+        .filter(|_| settings.shared)
     }
 
     /// of those that offer something: the chosen one, the one it was, or any
     fn choose_one(
         &self,
         chosen: &Option<String>,
+        unwanted: &BTreeSet<String>,
         now: Option<Fingerprint>,
         offers: impl Fn(&Link) -> bool,
     ) -> Option<Fingerprint> {
-        let is_there = |device: &Fingerprint| self.links.get(device).is_some_and(&offers);
+        let is_there = |device: &Fingerprint| {
+            self.links.get(device).is_some_and(&offers) && !unwanted.contains(&device.to_string())
+        };
         let chosen = chosen.as_ref().and_then(|device| device.parse().ok());
         let first = || self.links.keys().copied().filter(is_there).min();
         (chosen.filter(is_there))

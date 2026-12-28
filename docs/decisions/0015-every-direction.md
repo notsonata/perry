@@ -7,7 +7,7 @@
 ## Decision
 
 1. **Camera is a page of its own,** beside Audio and Mouse & keyboard. Both pages are made of the same rows: what this computer offers and to whom, what it uses of others, and what is installed for it.
-2. **Offered to no one, one device, or all of them,** and several can use it at the same time. A camera makes one picture and is encoded once for each device, in the size and at the rate that fits it. A computer uses one microphone and one camera of others at a time. If more are offered, the user chooses.
+2. **Offered to no one, one device, or all of them,** and several can use it at the same time. A camera makes one picture and is encoded once for each device, in the size and at the rate that fits it. A computer uses one microphone and one camera of others at a time. If more are offered, the user chooses. "Stop using" is a choice of the computer that uses it, which keeps it and offers "Use" from then on; what the other one offers stays as it is.
 3. **The microphone on Windows is a USB device made of software.** A kernel driver of our own would need an EV certificate and a company account at Microsoft. Instead the crate `usb-microphone` plays the part of a USB microphone (USB Audio 1.0, 48 kHz, 16 bit, stereo) over USB/IP, and [usbip-win2](https://github.com/vadimgrn/usbip-win2) (BSD-2-Clause, signed) plugs it in. Windows brings the driver for the sound. Programs see "Microphone (Perry Microphone)".
    - It is only plugged in while audio is shared and a device is there, and for two minutes after.
    - The server listens on 127.0.0.1 while it plugs in, takes one connection, and only the one that the kernel makes to a name that was drawn at random.
@@ -20,7 +20,7 @@
    - Only the system knows whether a program uses it, and counts Perry as one. So Perry stops for a moment every four seconds and looks whether the camera still runs. The other camera is off about five seconds after the program ends.
    - A Mac never shares a virtual camera, its own picture would go round in circles.
 7. **The camera of Windows** is read with Media Foundation and encoded by the graphics card, or by the encoder of Windows where there is none. Virtual cameras are left out, too.
-8. **Two Windows machines** connect their helpers as well, for sound, microphones, cameras and files. One of them needs a firewall rule for `perry.exe` (UDP, only from the local network). It is made together with something that is approved anyway: the first setup, or "Install…" for the microphone. An update never asks for it. Without the rule everything between a Mac and Windows works as before.
+8. **Two Windows machines** connect their helpers as well, for sound, microphones, cameras and files. One of them needs a firewall rule for `perry.exe` (UDP, only from the local network). It is made together with something that is approved anyway: the first setup, or "Install…" for the microphone. An update never asks for it. Where it is missing and something is shared, "Connect to other PCs" on the page General makes it, with one approval. Without the rule everything between a Mac and Windows works as before.
 
 ## Left out
 

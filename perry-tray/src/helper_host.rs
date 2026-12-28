@@ -114,6 +114,16 @@ impl<P: Pending, M: DeserializeOwned + Send + 'static> HelperHost<P, M> {
         true
     }
 
+    /// Start it anew, if it runs. Returns whether it did.
+    pub fn restart(&mut self, first: impl FnOnce() -> P) -> bool {
+        let runs = self.helper.is_some();
+        if runs {
+            self.begin_close();
+            self.start(first);
+        }
+        runs
+    }
+
     /// if it runs; otherwise it is told what it has to know when it is started
     pub fn tell(&self, change: impl FnOnce(&mut P)) {
         if let Some(helper) = &self.helper {

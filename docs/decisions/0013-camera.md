@@ -6,7 +6,7 @@
 
 ## Decision
 
-1. **Offered on the Mac, to one device.** "This Mac, shared with" under Camera on the page Audio & camera, "No one" at first. It does not need "Share audio". The PC can only say that it does not want the camera any more, which sets this back.
+1. **Offered on the Mac, to one device.** "This Mac, shared with" under Camera on the page Audio & camera, "No one" at first. It does not need "Share audio". The PC can only say that it does not want the camera any more, which sets this back. (Since 2026-12-29 it decides that for itself and can change its mind, see [ADR 0015](0015-every-direction.md).)
 2. **The real camera is only on while a program on the PC uses the virtual one.** The green light of the Mac shows when somebody can see. Both machines show it in Perry's menu and on the page Audio & camera.
 3. **It ends** when the program stops, when the choice is taken back at either end, on a disconnect, and when the Mac is locked. After a lock it stays off until the program starts the camera anew, also when the connection was lost meanwhile. After a short disconnect it goes on by itself, like a microphone.
 4. **A virtual camera of our own on the PC,** "Perry Camera": the crate `perry-camera`, a library that the camera services of Windows load (`MFCreateVirtualCamera`, from Windows 11 on). It is installed from the page Audio & camera, with one approval by an administrator, and that is the consent of the PC. It does not have to be signed. Programs see it only while a device offers its camera, and for two minutes after the connection to it is lost, so that a call does not lose its camera at every hiccup.

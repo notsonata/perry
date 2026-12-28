@@ -3,7 +3,7 @@
 use eframe::egui::{Label, RichText, Ui};
 use lan_mouse_ipc::{ClipboardStatus, FrontendRequest};
 use perry_tray::{
-    control::{Driver, Files, Page, Service, Status, ToApp, UacHelper, VirtualCamera},
+    control::{Driver, Files, Firewall, Page, Service, Status, ToApp, UacHelper, VirtualCamera},
     permissions::Permissions,
 };
 
@@ -24,7 +24,7 @@ impl View {
         if let Some(permissions) = missing.filter(|p| p.missing().is_some()) {
             self.permissions(ui, permissions);
         }
-        self.sharing(ui, status.as_ref().and_then(|s| s.files.as_ref()));
+        self.sharing(ui, status.as_ref());
         let Some(status) = status else {
             return;
         };
@@ -124,7 +124,9 @@ impl View {
     }
 
     /// what goes from one device to the other, apart from sound
-    fn sharing(&mut self, ui: &mut Ui, files: Option<&Files>) {
+    fn sharing(&mut self, ui: &mut Ui, app: Option<&Status>) {
+        let files = app.and_then(|app| app.files.as_ref());
+        let firewall = app.and_then(|app| app.firewall);
         let status = self.model.ready().and_then(|r| r.clipboard);
         let clipboard = status != Some(ClipboardStatus::Unsupported);
         if !clipboard && files.is_none() {
@@ -141,6 +143,26 @@ impl View {
                 }
                 self.files(ui, files);
             }
+            if let Some(firewall) = firewall {
+                theme::line(ui);
+                self.firewall(ui, firewall);
+            }
+        });
+    }
+
+    fn firewall(&mut self, ui: &mut Ui, firewall: Firewall) {
+        let (title, button) = ("Connect to other PCs", "Allow…");
+        let note = "Only needed to share sound, files or cameras with another PC, not with a Mac. \
+                    One of the two PCs is enough. Windows asks for your permission.";
+        let width = theme::button_width(ui, button);
+        Row::new(title).note(note).width(width).show(ui, |ui| {
+            ui.add_enabled_ui(!firewall.busy, |ui| {
+                let response = theme::button(ui, button);
+                theme::name(ui, &response, &format!("{title}: {button}"));
+                if response.clicked() {
+                    self.out.push(Effect::App(ToApp::OpenFirewall));
+                }
+            });
         });
     }
 

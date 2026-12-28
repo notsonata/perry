@@ -70,6 +70,7 @@ pub fn with_status(os: Os, change: impl FnOnce(&mut Status)) -> ToWindow {
             running: true,
             busy: false,
         }),
+        firewall: None,
         permissions: mac.then_some(Permissions {
             accessibility: true,
             input_monitoring: true,

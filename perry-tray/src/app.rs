@@ -14,8 +14,8 @@ use lan_mouse_ipc::{FrontendEvent, FrontendRequest};
 use perry_tray::uac_helper;
 use perry_tray::{
     control::{
-        Access, CameraSettings, FILES_AVAILABLE, Listen, Page, SOUND_AVAILABLE, SoundSettings,
-        ToApp,
+        Access, CameraSettings, FILES_AVAILABLE, Firewall, Listen, Page, SOUND_AVAILABLE,
+        SoundSettings, ToApp,
     },
     icon::{IconState, Settle, icon_state},
     menu::{Action, menu_model},
@@ -41,7 +41,7 @@ use crate::{
     files,
     files_host::{self, FilesHost},
     instance, ipc, logging, look,
-    media_host::{self, Changed, Installs, MediaHost},
+    media_host::{self, Installs, MediaHost},
     platform::{self, Decision},
     supervisor::{self, Supervisor},
     tray::Tray,
@@ -70,6 +70,8 @@ enum UserEvent {
     Media(u64, media_host::Event),
     /// it was installed or removed, or that failed
     Installed(Installs, Result<(), String>),
+    /// others can connect now, or that failed
+    FirewallOpened(Result<(), String>),
     /// ask the daemon about its connections
     Poll,
     /// the answer to a dialog opened during `session`
@@ -191,6 +193,8 @@ pub fn run() {
                 let _ = media_proxy.send_event(UserEvent::Media(id, event));
             },
         ),
+        lets_others_in: platform::lets_others_in(),
+        opening_firewall: false,
         proxy,
         log_dir,
         state: State::default(),
@@ -268,6 +272,10 @@ struct App {
     window: WindowHost,
     files: FilesHost,
     media: MediaHost,
+    /// see [`platform::lets_others_in`]
+    lets_others_in: bool,
+    /// the user is asked about it
+    opening_firewall: bool,
     log_dir: PathBuf,
     state: State,
     tray: Option<Tray>,
@@ -336,12 +344,7 @@ impl App {
         self.media.set_driver(platform::virtual_microphone());
         let virtual_camera = platform::virtual_camera();
         self.media.set_virtual_camera(virtual_camera);
-        // it was no choice of its own before
-        let was_shared = self.settings.camera.offered_to != Access::NoOne
-            || cfg!(windows) && virtual_camera.is_installed();
-        self.set_camera(|camera| {
-            camera.shared.get_or_insert(was_shared);
-        });
+        self.set_camera(|camera| camera.settle(virtual_camera));
         #[cfg(target_os = "macos")]
         self.watch_permissions();
         self.watch_login_item();
@@ -508,10 +511,14 @@ impl App {
     }
 
     fn window_status(&self) -> perry_tray::control::Status {
+        let is_needed = self.media.is_needed() || self.files.is_needed();
         self.state.window_status(
             self.settled(),
             &self.settings,
             Shared {
+                firewall: (!self.lets_others_in && is_needed).then_some(Firewall {
+                    busy: self.opening_firewall,
+                }),
                 files: FILES_AVAILABLE.then(|| self.files.status()),
                 sound: SOUND_AVAILABLE.then(|| self.media.status()),
                 camera: SOUND_AVAILABLE.then(|| self.media.camera()),
@@ -588,9 +595,11 @@ impl App {
             ToApp::PlaySoundOf { device, on } => self.media.choose(device, on),
             ToApp::OfferMicrophone(access) => self.set_sound(|sound| sound.microphone = access),
             ToApp::UseMicrophoneOf(device) => {
-                self.set_sound(|sound| sound.microphone_of = Some(device));
+                self.set_sound(|sound| sound.use_microphone_of(device));
             }
-            ToApp::StopMicrophoneOf(device) => self.media.stop_microphone_of(device),
+            ToApp::StopMicrophoneOf(device) => {
+                self.set_sound(|sound| sound.stop_microphone_of(device));
+            }
             ToApp::InstallVirtualMicrophone => self.install(Installs::Microphone, true),
             ToApp::RemoveVirtualMicrophone => self.install(Installs::Microphone, false),
             ToApp::ShareCamera(shared) => {
@@ -598,15 +607,18 @@ impl App {
             }
             ToApp::OfferCamera(access) => self.set_camera(|camera| camera.offered_to = access),
             ToApp::UseCameraOf(device) => {
-                self.set_camera(|camera| camera.camera_of = Some(device));
+                self.set_camera(|camera| camera.use_camera_of(device));
             }
-            ToApp::StopCameraOf(device) => self.media.stop_camera_of(device),
+            ToApp::StopCameraOf(device) => {
+                self.set_camera(|camera| camera.stop_camera_of(device));
+            }
             ToApp::InstallVirtualCamera => self.install(Installs::Camera, true),
             ToApp::RemoveVirtualCamera => self.install(Installs::Camera, false),
             ToApp::SetLaunchAtLogin(enabled) => self.set_launch_at_login(enabled),
             ToApp::OpenLoginItems => autostart::open_approval_settings(),
             ToApp::InstallUacHelper => self.change_uac_helper(Command::Install),
             ToApp::RemoveUacHelper => self.change_uac_helper(Command::Uninstall),
+            ToApp::OpenFirewall => self.open_firewall(),
             ToApp::GrantAccessibility => platform::open_accessibility_settings(),
             ToApp::GrantInputMonitoring => platform::open_input_monitoring_settings(),
             ToApp::GrantClipboard => platform::open_clipboard_settings(),
@@ -701,6 +713,27 @@ impl App {
     fn set_camera(&mut self, change: impl FnOnce(&mut CameraSettings)) {
         self.change_settings(|settings| change(&mut settings.camera));
         self.media.set_camera(self.settings.camera.clone());
+    }
+
+    /// Let other computers connect. Windows asks for permission, which is waited for on another
+    /// thread.
+    fn open_firewall(&mut self) {
+        if std::mem::replace(&mut self.opening_firewall, true) {
+            return;
+        }
+        let proxy = self.proxy.clone();
+        thread::spawn(move || {
+            let _ = proxy.send_event(UserEvent::FirewallOpened(platform::open_firewall()));
+        });
+    }
+
+    /// The helpers only look at it when they start.
+    fn look_at_firewall(&mut self) {
+        let lets_others_in = platform::lets_others_in();
+        if std::mem::replace(&mut self.lets_others_in, lets_others_in) != lets_others_in {
+            self.files.restart();
+            self.media.restart();
+        }
     }
 
     /// Install or remove it. The system asks for permission, which is waited for on another
@@ -813,27 +846,27 @@ impl App {
             } => self.decide(session, fingerprint, decision),
             UserEvent::Error(error) => self.report_error(error),
             UserEvent::Files(id, event) => self.files.event(id, event),
-            UserEvent::Media(id, event) => match self.media.event(id, event) {
-                Some(Changed::Output(output)) => {
+            UserEvent::Media(id, event) => {
+                if let Some(output) = self.media.event(id, event) {
                     log::info!("another device chose where the sound is played");
                     self.set_sound(|sound| sound.output = output);
                 }
-                Some(Changed::MicrophoneStopped) => {
-                    log::info!("another device does not want the microphone any more");
-                    self.set_sound(|sound| sound.microphone = Access::NoOne);
-                }
-                Some(Changed::CameraStopped) => {
-                    log::info!("another device does not want the camera any more");
-                    self.set_camera(|camera| camera.offered_to = Access::NoOne);
-                }
-                None => {}
-            },
+            }
             UserEvent::Installed(what, done) => {
                 *self.media.changing(what) = false;
                 match what {
                     Installs::Microphone => self.media.set_driver(platform::virtual_microphone()),
                     Installs::Camera => self.media.set_virtual_camera(platform::virtual_camera()),
                 }
+                // the driver for the microphone comes with a rule for it
+                self.look_at_firewall();
+                if let Err(e) = done {
+                    self.report_error(e);
+                }
+            }
+            UserEvent::FirewallOpened(done) => {
+                self.opening_firewall = false;
+                self.look_at_firewall();
                 if let Err(e) = done {
                     self.report_error(e);
                 }

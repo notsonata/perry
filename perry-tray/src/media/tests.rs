@@ -322,8 +322,6 @@ struct Device {
     problem: Option<String>,
     /// for this device, on another one
     chosen: Option<Output>,
-    /// its microphone or camera is not wanted any more
-    stopped: bool,
     cameras: Vec<CameraLink>,
     system: FakeSystem,
     port: u16,
@@ -368,7 +366,6 @@ impl Device {
             links: Vec::new(),
             problem: None,
             chosen: None,
-            stopped: false,
             cameras: Vec::new(),
             system,
             port: 0,
@@ -468,7 +465,6 @@ impl Device {
             FromMedia::Sound(links) => self.links = links,
             FromMedia::Problem(problem) => self.problem = problem,
             FromMedia::Chosen(output) => self.chosen = Some(output),
-            FromMedia::MicrophoneStopped | FromMedia::CameraStopped => self.stopped = true,
             FromMedia::VirtualMicrophone(_) | FromMedia::CamerasHere(_) => {}
             FromMedia::Cameras(cameras) => self.cameras = cameras,
             FromMedia::CameraProblem(problem) => assert_eq!(problem, None),
@@ -479,7 +475,7 @@ impl Device {
         self.cameras(CameraSettings {
             shared: Some(true),
             offered_to: only(to),
-            camera_of: None,
+            ..Default::default()
         });
     }
 
@@ -761,21 +757,47 @@ async fn a_locked_computer_does_not_listen_and_does_not_begin_again_by_itself() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_other_device_can_stop_a_microphone_but_not_start_it() {
-    let (mut pc, mac) = pair().await;
-    let is_on = || pc.system.is(|s| &s.listening);
-    let stop = ToMedia::StopMicrophoneOf(pc.fingerprint.clone());
-    pc.offer_microphone(Some(&mac));
+async fn a_microphone_is_not_used_where_it_is_unwanted_until_it_is_wanted_again() {
+    let (mut pc, mut mac) = pair().await;
+    let listening = pc.system.clone();
+    let is_on = || listening.is(|s| &s.listening);
+    let device = pc.fingerprint.clone();
     mac.system.0.program.store(true, Relaxed);
-    until("on", is_on).await;
-    mac.events.send(Event::App(stop));
-    until("off", || !is_on()).await;
-    // for the app
-    let told =
-        async { while !matches!(pc.app.recv().await, Some(FromMedia::MicrophoneStopped)) {} };
-    timeout(Duration::from_secs(5), told).await.expect("told");
-    sleep(Duration::from_millis(200)).await;
-    assert!(!pc.system.is(|s| &s.listening));
+    let everyone = SoundSettings {
+        shared: true,
+        microphone: Access::Everyone,
+        ..Default::default()
+    };
+    let mut settings = SoundSettings {
+        shared: true,
+        ..Default::default()
+    };
+    // it can be taken back however it is offered
+    for offer in [only(Some(&mac)), Access::Everyone] {
+        let sound = SoundSettings {
+            microphone: offer,
+            ..everyone.clone()
+        };
+        pc.events.send(Event::App(ToMedia::Sound(sound)));
+        until("on", is_on).await;
+        settings.stop_microphone_of(device.clone());
+        mac.events
+            .send(Event::App(ToMedia::Sound(settings.clone())));
+        until("off", || !is_on()).await;
+        // so that it can be used again
+        mac.link("still offered", |link| {
+            let link = link.unwrap();
+            link.microphone == Offer::Offered && !link.is_chosen
+        })
+        .await;
+        pc.link("not used", |link| !link.unwrap().listens).await;
+        sleep(Duration::from_millis(200)).await;
+        assert!(!is_on());
+        settings.use_microphone_of(device.clone());
+        mac.events
+            .send(Event::App(ToMedia::Sound(settings.clone())));
+        until("on again", is_on).await;
+    }
 }
 
 /// The Mac has the camera, and neither shares sound.
@@ -880,8 +902,8 @@ async fn a_camera_is_on_only_while_a_program_of_the_chosen_device_uses_it() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_locked_computer_does_not_film_and_the_other_device_can_stop_it() {
-    let (mut pc, mut mac) = with_camera().await;
+async fn a_locked_computer_does_not_film_and_an_unwanted_camera_is_off() {
+    let (mut pc, mac) = with_camera().await;
     let filming = mac.system.clone();
     let is_on = || filming.is(|s| &s.filming);
     pc.view(Some(Size::ALL[0]));
@@ -900,16 +922,23 @@ async fn a_locked_computer_does_not_film_and_the_other_device_can_stop_it() {
     pc.view(Some(Size::ALL[0]));
     until("on", is_on).await;
 
-    let stop = ToMedia::StopCameraOf(mac.fingerprint.clone());
-    pc.events.send(Event::App(stop));
-    until("off", || !is_on()).await;
-    mac.stopped = false;
-    let told = async {
-        while !mac.stopped {
-            mac.hear().await;
-        }
+    let mut settings = CameraSettings {
+        shared: Some(true),
+        ..Default::default()
     };
-    timeout(Duration::from_secs(5), told).await.expect("told");
+    settings.stop_camera_of(mac.fingerprint.clone());
+    pc.cameras(settings.clone());
+    until("off", || !is_on()).await;
+    // at once, and not only after a while
+    until("gone", || !pc.system.is(|s| &s.shown)).await;
+    pc.camera("still offered", |link| {
+        let link = link.unwrap();
+        link.camera == Offer::Offered && !link.is_chosen
+    })
+    .await;
+    settings.use_camera_of(mac.fingerprint.clone());
+    pc.cameras(settings);
+    until("on again", is_on).await;
 }
 
 /// The other device was gone while this one was locked, or since then.
@@ -1037,7 +1066,7 @@ async fn several_devices_use_the_camera_and_the_microphone_of_one() {
     let everyone = CameraSettings {
         shared: Some(true),
         offered_to: Access::Everyone,
-        camera_of: None,
+        ..Default::default()
     };
     one.cameras(everyone.clone());
     let gets = async |device: &Device, size: Size| {
@@ -1062,11 +1091,18 @@ async fn several_devices_use_the_camera_and_the_microphone_of_one() {
 
     // one of them does not want it any more
     let device = one.fingerprint.clone();
-    let stop = ToMedia::StopCameraOf(device.clone());
-    three.events.send(Event::App(stop));
-    three
-        .events
-        .send(Event::App(ToMedia::StopMicrophoneOf(device)));
+    let mut camera = CameraSettings {
+        shared: Some(true),
+        ..Default::default()
+    };
+    camera.stop_camera_of(device.clone());
+    three.cameras(camera.clone());
+    let mut sound = SoundSettings {
+        shared: true,
+        ..Default::default()
+    };
+    sound.stop_microphone_of(device.clone());
+    three.events.send(Event::App(ToMedia::Sound(sound)));
     until("not shown", || !three.system.is(|s| &s.shown)).await;
     until("not heard", || !three.system.is(|s| &s.speaking)).await;
     sleep(Duration::from_millis(300)).await;
@@ -1084,11 +1120,8 @@ async fn several_devices_use_the_camera_and_the_microphone_of_one() {
     one.cameras(everyone);
     sleep(Duration::from_millis(200)).await;
     assert!(two.system.is(|s| &s.filming), "it stays the same");
-    three.cameras(CameraSettings {
-        shared: Some(true),
-        offered_to: Access::NoOne,
-        camera_of: Some(one.fingerprint.clone()),
-    });
+    camera.use_camera_of(device);
+    three.cameras(camera);
     until("off", || !two.system.is(|s| &s.filming)).await;
     until("on", || one.system.is(|s| &s.filming)).await;
     // those of the other camera, whose numbers are its own
@@ -1120,7 +1153,7 @@ async fn a_camera_is_not_used_after_sharing_is_turned_off() {
         let off = CameraSettings {
             shared: Some(false),
             offered_to: only(Some(&pc)),
-            camera_of: None,
+            ..Default::default()
         };
         let device = if on_the_pc { &pc } else { &mac };
         device.cameras(off);

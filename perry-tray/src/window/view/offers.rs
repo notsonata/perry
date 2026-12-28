@@ -126,8 +126,7 @@ impl View {
                         name: Some(called), ..
                     }) => format!("On {name}, choose “{called}”."),
                     Some(_) => {
-                        let what = thing.what;
-                        format!("{name} needs a virtual {what} first. Perry there installs it.")
+                        format!("Programs on {name} cannot use it yet. Look in Perry there.")
                     }
                 }
             }
@@ -141,17 +140,17 @@ impl View {
         let note = match other.offer {
             Offer::Private => format!("Not shared. Turn it on in Perry on {name}."),
             Offer::Nothing => format!("It has no {}.", thing.what),
+            _ if !other.is_chosen => format!("Not used on {}.", self.model.os.computer()),
             Offer::InUse => format!("On: a program here is {}", thing.doing),
             Offer::Locked => LOCKED.to_owned(),
             Offer::Offered => match other.name {
                 None => format!("Needs the virtual {}", thing.what),
-                Some(_) if !other.is_chosen => "Programs here use another one.".to_owned(),
                 Some(called) => format!("Ready. In a program, choose “{called}”."),
             },
         };
         let button = match other.offer {
             Offer::Private | Offer::Nothing => None,
-            _ if other.is_chosen || other.name.is_none() => Some((STOP, Clicked::Stop)),
+            _ if other.is_chosen => Some((STOP, Clicked::Stop)),
             _ => Some((USE, Clicked::Use)),
         };
         let width = button.as_ref().map_or(0., |b| theme::button_width(ui, b.0));
@@ -181,6 +180,16 @@ impl View {
                 }
             });
         });
+    }
+
+    /// Why no other device is there. `what`: "audio"
+    pub fn nobody(&self, what: &str) -> String {
+        let status = self.model.status.as_ref();
+        let more = match status.is_some_and(|status| status.firewall.is_some()) {
+            true => " With another PC, see “Connect to other PCs” under General as well.",
+            false => "",
+        };
+        format!("No other device that shares {what} is connected. Turn this on there, too.{more}")
     }
 
     pub fn device_name(&self, fingerprint: &str) -> String {

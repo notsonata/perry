@@ -63,6 +63,10 @@ mod tests {
                                 false => Access::Everyone,
                             },
                             microphone_of: drag_files.then(|| "aa:bb".to_owned()),
+                            microphone_unwanted: stopped
+                                .then(|| "cc:dd".to_owned())
+                                .into_iter()
+                                .collect(),
                         },
                         camera: CameraSettings {
                             shared: stopped.then_some(detailed_logs),
@@ -71,6 +75,10 @@ mod tests {
                                 false => Access::NoOne,
                             },
                             camera_of: stopped.then(|| "aa:bb".to_owned()),
+                            camera_unwanted: drag_files
+                                .then(|| "cc:dd".to_owned())
+                                .into_iter()
+                                .collect(),
                         },
                     };
                     assert_eq!(Settings::decode(&settings.encode()), Some(settings));

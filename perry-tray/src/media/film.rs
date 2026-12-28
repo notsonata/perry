@@ -167,6 +167,8 @@ pub trait Encode: Sized {
 pub struct Encoders<E> {
     audience: Arc<Audience>,
     all: Vec<One<E>>,
+    /// Those for which none could be started, in that size. Another size or program begins anew.
+    broken: Vec<(Arc<Film>, Size)>,
 }
 
 struct One<E> {
@@ -178,35 +180,61 @@ struct One<E> {
 
 impl<E: Encode> Encoders<E> {
     pub fn new(audience: Arc<Audience>) -> Self {
-        let all = Vec::new();
-        Self { audience, all }
+        Self {
+            audience,
+            all: Vec::new(),
+            broken: Vec::new(),
+        }
     }
 
-    /// For each picture of the camera. It is an error if none can be encoded at all.
+    /// For each picture of the camera. It is an error if none can be encoded for anybody.
     pub fn encode(&mut self, picture: &E::Picture) -> Result<(), String> {
         let films = self.audience.films();
         self.all.retain(|one| {
             let mut films = films.iter();
             films.any(|film| Arc::ptr_eq(film, &one.film) && film.size() == one.size)
         });
-        for film in films {
+        let is_known = |known: &(Arc<Film>, Size), film: &Arc<Film>| {
+            Arc::ptr_eq(&known.0, film) && known.1 == film.size()
+        };
+        (self.broken).retain(|known| films.iter().any(|film| is_known(known, film)));
+        for film in &films {
+            if self.broken.iter().any(|known| is_known(known, film)) {
+                continue;
+            }
             let Some(take) = film.take() else {
                 continue;
             };
-            let known = (self.all.iter()).position(|one| Arc::ptr_eq(&one.film, &film));
+            let known = (self.all.iter()).position(|one| Arc::ptr_eq(&one.film, film));
             let at = match known {
                 Some(at) => at,
                 None => {
-                    self.all.push(One::start(film, take.bits_per_second)?);
+                    let size = film.size();
+                    match One::start(film.clone(), take.bits_per_second) {
+                        Ok(one) => self.all.push(one),
+                        Err(e) => {
+                            self.broken.push((film.clone(), size));
+                            // the others still get theirs
+                            if self.broken.len() == films.len() {
+                                return Err(e);
+                            }
+                            log::warn!("one device does not get the camera: {e}");
+                            continue;
+                        }
+                    }
                     self.all.len() - 1
                 }
             };
             if !self.all[at].encode(picture, take) {
-                // the next picture gets a new one, and if that cannot begin, it is an error
+                // the next picture gets a new one
                 self.all.swap_remove(at);
             }
         }
-        Ok(())
+        // the others are gone meanwhile
+        match !films.is_empty() && self.broken.len() == films.len() {
+            true => Err("its pictures cannot be encoded".to_owned()),
+            false => Ok(()),
+        }
     }
 }
 
@@ -238,3 +266,6 @@ impl<E: Encode> One<E> {
         encoded.inspect_err(|e| log::warn!("{e}")).is_ok()
     }
 }
+
+#[cfg(test)]
+pub mod tests;

@@ -10,6 +10,7 @@ pub mod menu_text;
 pub mod orphan;
 pub mod paths;
 pub mod permissions;
+pub mod powershell;
 pub mod run_value;
 pub mod settings;
 pub mod state;

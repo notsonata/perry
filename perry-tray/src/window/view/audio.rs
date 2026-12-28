@@ -41,9 +41,7 @@ impl View {
         let on = sound.settings.shared;
         let title = "Share audio";
         let note = match on {
-            true if sound.links.is_empty() => {
-                "No other device that shares audio is connected. Turn this on there, too."
-            }
+            true if sound.links.is_empty() => &self.nobody("audio"),
             true => "",
             false => {
                 "Hear one computer on another, and use its microphone there. Turn this on on both."
@@ -145,8 +143,8 @@ impl View {
             let request = ToApp::InstallVirtualMicrophone;
             let needed = Needed::driver(sound.driver, missing, request);
             // before that, there is nothing to use it for
-            let is_offered = sound.links.iter().any(|l| l.microphone.is_there());
-            if let Some(needed) = needed.filter(|_| is_offered) {
+            let is_wanted = sound.links.iter().any(|l| l.is_chosen);
+            if let Some(needed) = needed.filter(|_| is_wanted) {
                 self.needed(ui, &MICROPHONE, needed, sound.busy);
                 theme::line(ui);
             }

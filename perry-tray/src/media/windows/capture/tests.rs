@@ -1,7 +1,7 @@
-use std::{collections::HashSet, sync::atomic::AtomicU32};
+use std::sync::atomic::AtomicU32;
 
 use camera_stream::{HEADER, MOST_BYTES, Order, Picture};
-use peer_link::{Config, Connection, Endpoint, Identity, Traffic};
+use peer_link::Connection;
 use windows_core::GUID;
 
 use super::{
@@ -9,7 +9,7 @@ use super::{
     *,
 };
 use crate::media::{
-    film::{Done, Encode, Film},
+    film::{Film, tests::connected},
     system::{Running, run},
     windows::{
         decoder::Decoder,
@@ -464,30 +464,6 @@ fn what_windows_says_is_put_into_words() {
     assert!(of(MF_E_INVALIDMEDIATYPE).starts_with("it cannot be used ("));
 }
 
-/// two devices that are connected, here and there
-async fn connected() -> ([Endpoint; 2], [Connection; 2]) {
-    let certificate = || {
-        let new = webrtc_dtls::crypto::Certificate::generate_self_signed(["ignored".to_owned()]);
-        Identity::from_pem(&new.unwrap().serialize_pem()).unwrap()
-    };
-    let (one, other) = (certificate(), certificate());
-    let known = [other.fingerprint(), one.fingerprint()];
-    let mut allowed = known.into_iter();
-    let [one, other] = [one, other].map(|identity| {
-        let config = Config {
-            listen: "127.0.0.1:0".parse().unwrap(),
-            identity,
-            allowed: HashSet::from([allowed.next().unwrap()]),
-            traffic: Traffic::Background,
-        };
-        Endpoint::new(config).unwrap()
-    });
-    let address = other.local_addr().unwrap();
-    let here = one.dial(address, other.fingerprint()).await.unwrap();
-    let there = other.accept().await.unwrap();
-    ([one, other], [here, there])
-}
-
 /// cameras of Media Foundation that are made up
 #[derive(Clone)]
 struct OfSource {
@@ -609,48 +585,6 @@ async fn two_devices_get_pictures_of_different_sizes_from_one_camera() {
             assert!(is_same, "{size:?}: {seen:?}");
         }
     }
-}
-
-static BEGUN: AtomicU32 = AtomicU32::new(0);
-
-/// The first one fails with its second picture, and the third one does not begin.
-struct Failing(u32);
-
-impl Encode for Failing {
-    type Picture = ();
-
-    fn start(_: Size, _: u32, _: Done) -> Outcome<Self> {
-        match BEGUN.fetch_add(1, Relaxed) {
-            2 => Err("it cannot".to_owned()),
-            _ => Ok(Self(0)),
-        }
-    }
-
-    fn set_rate(&mut self, _: u32) -> Outcome<()> {
-        Ok(())
-    }
-
-    fn encode(&mut self, (): &(), _: bool) -> Outcome<()> {
-        self.0 += 1;
-        match self.0 {
-            2 => Err("it broke".to_owned()),
-            _ => Ok(()),
-        }
-    }
-}
-
-#[tokio::test]
-async fn an_encoder_that_fails_is_replaced_and_told_if_that_fails_too() {
-    let (_ends, [to, _there]) = connected().await;
-    let audience = Arc::<Audience>::default();
-    audience.set(vec![Arc::new(Film::new(to, Arc::default(), SMALL))]);
-    let mut encoders = Encoders::<Failing>::new(audience);
-    let begun = [1, 1, 2, 2].map(|expected| {
-        encoders.encode(&()).unwrap();
-        (BEGUN.load(Relaxed), expected)
-    });
-    assert!(begun.iter().all(|(begun, expected)| begun == expected));
-    assert_eq!(encoders.encode(&()), Err("it cannot".to_owned()));
 }
 
 /// Prints what comes, for a PC that has one. Nothing is kept.

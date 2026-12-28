@@ -10,7 +10,6 @@ use std::{
 
 use perry_tray::{
     control::Driver,
-    uac_helper::Ran,
     usb_driver::{self, Found},
 };
 use sha2::{Digest, Sha256};
@@ -22,6 +21,7 @@ use crate::media;
 /// what [`Found`] borrows
 struct Texts {
     installed: Option<String>,
+    date: Option<String>,
     by_perry: Option<String>,
     installer: PathBuf,
 }
@@ -30,6 +30,7 @@ impl Texts {
     fn read() -> io::Result<Self> {
         Ok(Self {
             installed: registry::text(usb_driver::APP, "DisplayVersion"),
+            date: registry::text(usb_driver::APP, "InstallDate"),
             by_perry: registry::text(usb_driver::MARK, usb_driver::MARK_NAME),
             installer: std::env::current_exe()?.with_file_name(usb_driver::INSTALLER),
         })
@@ -38,6 +39,7 @@ impl Texts {
     fn found(&self) -> Found<'_> {
         Found {
             installed: self.installed.as_deref(),
+            date: self.date.as_deref(),
             by_perry: self.by_perry.as_deref(),
             installer: self.installer.is_file(),
         }
@@ -86,13 +88,7 @@ pub fn change(install: bool) -> Result<(), String> {
 
 /// returns whether the user has allowed it
 fn run(install: bool, script: &str) -> Result<bool, String> {
-    let ran = match uac::system_folder() {
-        Ok(folder) => {
-            let powershell = folder.join(r"WindowsPowerShell\v1.0\powershell.exe");
-            uac::run_elevated(&powershell, &usb_driver::arguments(script))
-        }
-        Err(e) => Ran::WindowsError(e.raw_os_error().unwrap_or(0) as u32),
-    };
+    let ran = uac::run_script(script);
     log::info!("installing the virtual microphone ({install}): {ran:?}");
     usb_driver::outcome(install, ran)
 }

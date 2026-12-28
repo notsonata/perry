@@ -13,6 +13,7 @@ use std::{
 };
 
 use perry_tray::{
+    powershell,
     state::UacHelper,
     uac_helper::{self, Command, Ran},
 };
@@ -179,6 +180,17 @@ pub fn system_folder() -> io::Result<PathBuf> {
 /// Blocks: call it from a thread of its own.
 pub fn run(command: Command, program: &Path) -> Ran {
     run_elevated(program, command.arg())
+}
+
+/// Run a script of [`powershell`] elevated.
+pub fn run_script(script: &str) -> Ran {
+    match system_folder() {
+        Ok(folder) => run_elevated(
+            &folder.join(r"WindowsPowerShell\v1.0\powershell.exe"),
+            &powershell::arguments(script),
+        ),
+        Err(e) => Ran::WindowsError(e.raw_os_error().unwrap_or(0) as u32),
+    }
 }
 
 /// like [`run`], with these arguments

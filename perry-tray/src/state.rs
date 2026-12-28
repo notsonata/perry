@@ -152,6 +152,7 @@ impl Peer {
 /// what the helpers do, for the window
 #[derive(Default)]
 pub struct Shared {
+    pub firewall: Option<control::Firewall>,
     pub files: Option<control::Files>,
     pub sound: Option<control::Sound>,
     pub camera: Option<control::Camera>,
@@ -474,6 +475,7 @@ impl State {
                 running: helper.running,
                 busy: self.uac_helper_busy,
             }),
+            firewall: shared.firewall,
             permissions: self.permissions,
             pending: self.pending.clone(),
             error: self.error().map(str::to_owned),
@@ -1042,6 +1044,7 @@ mod tests {
                 running: false,
                 busy: true,
             }),
+            firewall: None,
             permissions: None,
             pending: vec!["aa".to_owned()],
             error: Some("boom".to_owned()),

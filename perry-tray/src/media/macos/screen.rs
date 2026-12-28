@@ -29,7 +29,7 @@ const LOOK: Duration = Duration::from_millis(100);
 const LOOK_CLOSELY: Duration = Duration::from_millis(10);
 /// how often to find out whether a program still uses it
 const ASK: Duration = Duration::from_secs(4);
-/// how long the system may take to say that nobody does
+/// how long the system may take to say that nobody does, if it was not slower before
 const ANSWER: Duration = Duration::from_millis(300);
 /// how long it may take to start
 const START: Duration = Duration::from_secs(2);
@@ -81,6 +81,8 @@ struct Viewers {
     is_prompt: bool,
     /// whether that was tried since a program used it
     was_tried: bool,
+    /// at least [`ANSWER`], and longer where the system has taken longer
+    answer: Duration,
     /// [`Sink::changes`] before the sink was started, or stopped for a moment
     changes: u64,
     /// when to ask next
@@ -98,6 +100,7 @@ impl Viewers {
             is_on: false,
             is_prompt: false,
             was_tried: false,
+            answer: ANSWER,
             changes: 0,
             ask: now,
             shown: now,
@@ -184,8 +187,16 @@ impl Viewers {
                     self.restart(sink)?;
                 }
             }
-            State::Asking(_) if !runs => self.is_unused(),
-            State::Asking(since) if now - since < ANSWER => {}
+            State::Asking(since) if !runs => {
+                let took = now - since;
+                log::debug!("the virtual camera was off after {took:?}");
+                self.answer = self.answer.max(took * 2).min(START);
+                self.is_unused();
+            }
+            State::Asking(since) if self.is_used && now - since < self.answer => {}
+            // Nobody has used it before it was tried out. It must not turn on the other camera
+            // only because the system is slow.
+            State::Asking(since) if !self.is_used && now - since < START => {}
             State::Asking(_) => (self.state, self.is_used) = (State::Used, true),
         }
         Ok(self.is_used)
@@ -331,6 +342,10 @@ mod tests {
         changes: u64,
         /// changes that nobody else ends are not reported
         is_silent: bool,
+        /// after how many looks it is said that it does not run any more
+        slowness: u32,
+        /// how many are left
+        slow: u32,
         is_gone: bool,
         has_obs: bool,
         starts: u32,
@@ -370,7 +385,15 @@ mod tests {
         type Picture = Number;
 
         fn runs(&self) -> Result<bool, String> {
-            let inside = self.inside();
+            let mut inside = self.inside();
+            match inside.slow {
+                0 => {}
+                1 => {
+                    inside.slow = 0;
+                    inside.update();
+                }
+                _ => inside.slow -= 1,
+            }
             match inside.is_gone {
                 true => Err("gone".to_owned()),
                 false => Ok(inside.runs),
@@ -389,6 +412,7 @@ mod tests {
             let mut inside = self.inside();
             assert!(!inside.is_on);
             inside.is_on = true;
+            inside.slow = 0;
             inside.starts += 1;
             inside.update();
             Ok(())
@@ -397,7 +421,10 @@ mod tests {
         fn stop(&mut self) {
             let mut inside = self.inside();
             inside.is_on = false;
-            inside.update();
+            inside.slow = inside.slowness;
+            if inside.slow == 0 {
+                inside.update();
+            }
         }
 
         fn show(&mut self, picture: &Number) -> Result<(), String> {
@@ -544,10 +571,25 @@ mod tests {
         time.step().unwrap();
         assert!(matches!(time.viewers.state, State::Starting(_)));
         time.fake.programs(1);
-        time.until(true, SECOND);
+        time.until(true, START + SECOND);
         time.stays(true, 30 * SECOND);
         time.fake.programs(0);
         time.until(false, 5 * SECOND);
+    }
+
+    #[test]
+    fn a_slow_system_does_not_turn_on_the_other_camera() {
+        let mut time = Time::new(|inside| inside.slowness = 50);
+        time.has_pictures = true;
+        time.stays(false, 60 * SECOND);
+        for _ in 0..2 {
+            time.fake.programs(1);
+            time.until(true, SECOND);
+            time.stays(true, 30 * SECOND);
+            time.fake.programs(0);
+            time.until(false, 6 * SECOND);
+            time.stays(false, 60 * SECOND);
+        }
     }
 
     #[test]

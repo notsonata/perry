@@ -45,13 +45,6 @@ pub enum Installs {
     Camera,
 }
 
-/// what another device has changed about [`SoundSettings`] or the camera
-pub enum Changed {
-    Output(Output),
-    MicrophoneStopped,
-    CameraStopped,
-}
-
 impl MediaHost {
     pub fn new(
         command: impl Fn() -> io::Result<Command> + 'static,
@@ -133,7 +126,7 @@ impl MediaHost {
 
     /// It runs while sound or cameras are shared.
     fn changed(&mut self, tell: impl FnOnce(&mut Pending, &Self)) {
-        let enabled = self.settings.shared || self.camera.is_shared();
+        let enabled = self.is_needed();
         let first = Pending::first(&self.settings, &self.camera);
         if self.host.set_enabled(enabled, || first) {
             self.stopped();
@@ -157,14 +150,17 @@ impl MediaHost {
             .tell(|pending| pending.choice = Some((device, on)));
     }
 
-    /// do not use the microphone of the device any more
-    pub fn stop_microphone_of(&self, device: String) {
-        self.host.tell(|pending| pending.stop = Some(device));
+    /// whether anything is shared
+    pub fn is_needed(&self) -> bool {
+        self.settings.shared || self.camera.is_shared()
     }
 
-    /// do not use the camera of the device any more
-    pub fn stop_camera_of(&self, device: String) {
-        self.host.tell(|pending| pending.stop_camera = Some(device));
+    /// what it looked up when it was started has changed
+    pub fn restart(&mut self) {
+        let first = Pending::first(&self.settings, &self.camera);
+        if self.host.restart(|| first) {
+            self.stopped();
+        }
     }
 
     /// the service was started
@@ -172,21 +168,17 @@ impl MediaHost {
         self.host.tell(|pending| pending.connect = true);
     }
 
-    /// Returns what was chosen on another device.
-    pub fn event(&mut self, id: u64, event: Event) -> Option<Changed> {
+    /// Returns where the sound of this computer is played if that was chosen on another device.
+    pub fn event(&mut self, id: u64, event: Event) -> Option<Output> {
         let first = || Pending::first(&self.settings, &self.camera);
         match self.host.event(id, event, first) {
             Happened::Nothing => {}
             Happened::Said(FromMedia::Sound(links)) => self.links = links,
             Happened::Said(FromMedia::Problem(problem)) => self.problem = problem,
-            Happened::Said(FromMedia::Chosen(output)) => return Some(Changed::Output(output)),
-            Happened::Said(FromMedia::MicrophoneStopped) => {
-                return Some(Changed::MicrophoneStopped);
-            }
+            Happened::Said(FromMedia::Chosen(output)) => return Some(output),
             Happened::Said(FromMedia::VirtualMicrophone(there)) => self.virtual_microphone = there,
             Happened::Said(FromMedia::Cameras(cameras)) => self.cameras = cameras,
             Happened::Said(FromMedia::CameraProblem(problem)) => self.camera_problem = problem,
-            Happened::Said(FromMedia::CameraStopped) => return Some(Changed::CameraStopped),
             Happened::Said(FromMedia::CamerasHere(here)) => self.here = Some(here),
             Happened::Stopped => self.stopped(),
         }
@@ -210,11 +202,7 @@ struct Pending {
     /// the last ones count
     settings: Option<SoundSettings>,
     choice: Option<(String, Place)>,
-    /// whose microphone is not to be used
-    stop: Option<String>,
     camera: Option<CameraSettings>,
-    /// whose camera is not to be used
-    stop_camera: Option<String>,
     connect: bool,
 }
 
@@ -223,9 +211,7 @@ impl Pending {
         Self {
             settings: Some(settings.clone()),
             choice: None,
-            stop: None,
             camera: Some(camera.clone()),
-            stop_camera: None,
             connect: true,
         }
     }
@@ -241,14 +227,8 @@ impl child::Pending for Pending {
         if let Some((device, on)) = self.choice.take() {
             return Some(ToMedia::Choose { device, on });
         }
-        if let Some(device) = self.stop.take() {
-            return Some(ToMedia::StopMicrophoneOf(device));
-        }
         if let Some(settings) = self.camera.take() {
             return Some(ToMedia::Camera(settings));
-        }
-        if let Some(device) = self.stop_camera.take() {
-            return Some(ToMedia::StopCameraOf(device));
         }
         std::mem::take(&mut self.connect).then_some(ToMedia::Connect)
     }

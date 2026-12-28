@@ -12,7 +12,7 @@ use std::{
 use camera_stream::Size;
 use peer_link::Fingerprint;
 use perry_tray::control::{
-    Access, CameraLink, CameraSettings, CamerasHere, FromMedia, Offer, VirtualCamera,
+    CameraLink, CameraSettings, CamerasHere, FromMedia, Offer, VirtualCamera,
 };
 
 use super::{Any, Engine, Event, Given, Link, Part, RESTORE, STAY, is_over, trouble};
@@ -31,7 +31,6 @@ const NOTHING: u8 = 0x63;
 const IDLE: u8 = 0x70;
 const WANTED: [(u8, Size); 2] = [(0x71, Size::ALL[0]), (0x72, Size::ALL[1])];
 pub const WHOLE: u8 = 0x73;
-const UNWANTED: u8 = 0x80;
 /// the virtual camera
 const VIRTUAL: [(u8, VirtualCamera); 4] = [
     (0x90, VirtualCamera::Unavailable),
@@ -106,7 +105,6 @@ impl Other {
                 return Some(Told::Unused);
             }
             WHOLE => return Some(Told::NeedsWhole),
-            UNWANTED => return Some(Told::Unwanted),
             _ => {
                 let wanted = WANTED.iter().find(|(there, _)| *there == byte);
                 let there = VIRTUAL.iter().find(|(there, _)| *there == byte);
@@ -126,7 +124,6 @@ pub enum Told {
     /// no program there uses the camera
     Unused,
     NeedsWhole,
-    Unwanted,
 }
 
 impl Engine {
@@ -162,13 +159,6 @@ impl Engine {
         }
     }
 
-    pub(super) fn stop_camera_of(&self, device: &str) {
-        let device = device.parse().ok();
-        if let Some(link) = device.and_then(|device: Fingerprint| self.links.get(&device)) {
-            let _ = link.tell.send(UNWANTED);
-        }
-    }
-
     pub(super) fn told_about_camera(&mut self, device: Fingerprint, told: Told) {
         match told {
             Told::Changed => {}
@@ -184,18 +174,6 @@ impl Engine {
                         .for_each(|film| film.needs_whole());
                 }
             }
-            Told::Unwanted => {
-                if self.is_camera_offered(device) {
-                    log::info!("{} does not want the camera any more", device.short());
-                    if self.cameras.settings.offered_to == Access::Everyone {
-                        self.cameras.given.declined.insert(device);
-                    } else {
-                        self.cameras.settings.offered_to = Access::NoOne;
-                        // which keeps it
-                        (self.app)(FromMedia::CameraStopped);
-                    }
-                }
-            }
         }
     }
 
@@ -209,12 +187,8 @@ impl Engine {
     }
 
     fn is_camera_offered(&self, device: Fingerprint) -> bool {
-        let Cameras {
-            settings, given, ..
-        } = &self.cameras;
-        settings.is_shared()
-            && settings.offered_to.includes(&device.to_string())
-            && !given.declined.contains(&device)
+        let settings = &self.cameras.settings;
+        settings.is_shared() && settings.offered_to.includes(&device.to_string())
     }
 
     /// the size in which that device is to get the camera of this computer now
@@ -239,7 +213,8 @@ impl Engine {
     fn filmer(&self) -> Option<Fingerprint> {
         let now = self.cameras.screen.as_ref().map(|screen| screen.of);
         let settings = &self.cameras.settings;
-        self.choose_one(&settings.camera_of, now, |link| link.camera.offers())
+        let (chosen, unwanted) = (&settings.camera_of, &settings.camera_unwanted);
+        self.choose_one(chosen, unwanted, now, |link| link.camera.offers())
             .filter(|_| settings.is_shared())
     }
 
@@ -316,8 +291,9 @@ impl Engine {
         let is_installed = here.virtual_camera.is_installed();
         if let Some(screen) = &mut self.cameras.screen {
             let of = self.links.get(&screen.of);
-            let is_withdrawn =
-                of.is_some_and(|l| l.camera.offer.is_some_and(|offer| !offer.is_there()));
+            let unwanted = &self.cameras.settings.camera_unwanted;
+            let is_withdrawn = unwanted.contains(&screen.of.to_string())
+                || of.is_some_and(|l| l.camera.offer.is_some_and(|offer| !offer.is_there()));
             let now = Instant::now();
             screen.until = match filmer {
                 Some(_) => None,

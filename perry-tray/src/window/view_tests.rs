@@ -13,8 +13,8 @@ use lan_mouse_ipc::{
 };
 use perry_tray::{
     control::{
-        Access, Camera, CameraLink, Driver, Files, LaunchAtLogin, Offer, Output, Page, Place,
-        Service, Sound, SoundLink, SoundSettings, ToApp, Transfer, TransferState, Trouble,
+        Access, Camera, CameraLink, Driver, Files, Firewall, LaunchAtLogin, Offer, Output, Page,
+        Place, Service, Sound, SoundLink, SoundSettings, ToApp, Transfer, TransferState, Trouble,
         UacHelper, VirtualCamera, VirtualMicrophone,
     },
     permissions::Permissions,
@@ -1378,6 +1378,32 @@ fn the_uac_helper() {
 }
 
 #[test]
+fn other_pcs_can_be_let_in() {
+    let button = "Connect to other PCs: Allow…";
+    let window = on_page(Os::Windows, Page::General);
+    assert!(!shows(&window, button), "they are");
+    for busy in [false, true] {
+        let mut sound = Sound::default();
+        sound.settings.shared = true;
+        let mut model = ready(Os::Windows);
+        model.app(with_status(Os::Windows, |status| {
+            status.firewall = Some(Firewall { busy });
+            status.sound = Some(sound);
+        }));
+        model.page = Page::Audio;
+        let mut window = open(model);
+        assert!(contains(
+            &window,
+            "see “Connect to other PCs” under General"
+        ));
+        click(&mut window, "General");
+        click(&mut window, button);
+        let request = (!busy).then_some(Effect::App(ToApp::OpenFirewall));
+        assert_eq!(sent(&mut window), Vec::from_iter(request));
+    }
+}
+
+#[test]
 fn a_problem_comes_with_its_solution() {
     let mut model = ready(Os::Mac);
     model.app(with_status(Os::Mac, |s| s.error = Some("It broke".into())));
@@ -1500,7 +1526,7 @@ fn microphones_are_offered_where_they_are_and_stopped_from_both_sides() {
 
     sound.settings.microphone = device;
     let window = with_sound(Os::Mac, &sound);
-    assert!(contains(&window, "Office PC needs a virtual microphone"));
+    assert!(contains(&window, "Programs on Office PC cannot use it yet"));
     sound.links[0].virtual_microphone = Some(VirtualMicrophone::Steam);
     let window = with_sound(Os::Mac, &sound);
     assert!(contains(&window, "Steam Streaming Microphone"));
@@ -1558,10 +1584,21 @@ fn microphones_are_offered_where_they_are_and_stopped_from_both_sides() {
     // the programs here get that of another device
     sound.links[0].is_chosen = false;
     let mut window = with_sound(Os::Mac, &sound);
-    assert!(shows(&window, "Programs here use another one."));
+    assert!(shows(&window, "Not used on this Mac."));
     click(&mut window, "Use the microphone of Office PC");
     let request = ToApp::UseMicrophoneOf(FP_PC.to_owned());
     assert_eq!(sent(&mut window), [Effect::App(request)]);
+    // nor is another one needed for it
+    sound.driver = Driver::Missing;
+    sound.virtual_microphone = None;
+    let mut window = with_sound(Os::Mac, &sound);
+    assert!(!shows(&window, "Virtual microphone: Install…"));
+    click(&mut window, "Use the microphone of Office PC");
+    let request = ToApp::UseMicrophoneOf(FP_PC.to_owned());
+    assert_eq!(sent(&mut window), [Effect::App(request)]);
+    sound.driver = Driver::Installed;
+    sound.virtual_microphone = Some(VirtualMicrophone::Perry);
+    let mut window = with_sound(Os::Mac, &sound);
     let remove = "Remove the virtual microphone…";
     click(&mut window, "General");
     click(&mut window, remove);
@@ -1644,7 +1681,10 @@ fn the_camera_of_every_computer_can_be_offered() {
 
         camera.settings.offered_to = device;
         let window = with_camera(os, &camera);
-        assert!(contains(&window, "needs a virtual camera first"));
+        assert!(contains(
+            &window,
+            "Programs on DESKTOP-4F7K2 cannot use it yet"
+        ));
         for (there, name) in [
             (VirtualCamera::Perry, "Perry Camera"),
             (VirtualCamera::Obs, "OBS Virtual Camera"),
@@ -1909,6 +1949,7 @@ fn shared_shots() {
             model.app(with_status(os, |status| {
                 (status.sound, status.camera) = (Some(sound), Some(camera));
                 status.files = Some(Files::default());
+                status.firewall = (!is_mac).then_some(Firewall { busy: false });
             }));
             model.page = page;
             let look = Look {

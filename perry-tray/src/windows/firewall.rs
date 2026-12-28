@@ -2,7 +2,7 @@
 
 use perry_tray::firewall;
 
-use super::registry;
+use super::{registry, uac};
 
 /// Whether other devices can connect to this very program without a question of Windows.
 pub fn lets_others_in() -> bool {
@@ -11,6 +11,16 @@ pub fn lets_others_in() -> bool {
     };
     let rules = registry::texts(firewall::KEY);
     firewall::lets_others_in(rules.iter().map(String::as_str), &program.to_string_lossy())
+}
+
+/// Make the rule that is missing, which Windows asks an administrator about. Blocks: call it from
+/// a thread of its own.
+pub fn open() -> Result<(), String> {
+    let perry = std::env::current_exe().map_err(|e| e.to_string())?;
+    let perry = (perry.to_str()).ok_or("the path of Perry is not valid Unicode")?;
+    let ran = uac::run_script(&firewall::open(perry));
+    log::info!("letting other computers connect: {ran:?}");
+    firewall::outcome(ran, lets_others_in())
 }
 
 #[cfg(test)]

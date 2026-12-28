@@ -2,6 +2,11 @@
 //! user as soon as a program without a rule listens, so without one they only connect to
 //! others. Only decisions live here; the Windows calls are in `windows/firewall.rs`.
 
+use crate::{
+    powershell::{FAILED, literal, script},
+    uac_helper::{ERROR_CANCELLED, Ran},
+};
+
 /// `scripts/windows/setup.ps1` makes and removes the same rule
 pub const RULE: &str = "Perry-App-UDP-In";
 
@@ -85,9 +90,53 @@ pub fn allow(program: &str) -> String {
     )
 }
 
+/// Only makes the rule. `perry`: this very program
+pub fn open(perry: &str) -> String {
+    script(&[&allow(&literal(perry))])
+}
+
+/// Why [`open`] did not work. A "No" is a decision, and no error. `is_open`: what
+/// [`lets_others_in`] says afterwards
+pub fn outcome(ran: Ran, is_open: bool) -> Result<(), String> {
+    let why = match ran {
+        Ran::Exited(0) if is_open => return Ok(()),
+        Ran::Exited(0) => "another rule of the firewall blocks Perry".to_owned(),
+        Ran::WindowsError(ERROR_CANCELLED) => return Ok(()),
+        Ran::Exited(FAILED) => "Windows refused it".to_owned(),
+        Ran::Exited(code) => format!("exit code {code}"),
+        Ran::WindowsError(code) => format!("Windows error {code}"),
+    };
+    Err(format!("other PCs cannot connect: {why}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_no_is_not_an_error() {
+        assert_eq!(outcome(Ran::Exited(0), true), Ok(()));
+        assert_eq!(outcome(Ran::WindowsError(1223), false), Ok(()));
+        for (ran, is_open, why) in [
+            (Ran::Exited(0), false, "blocks Perry"),
+            (Ran::Exited(100), false, "refused"),
+            (Ran::Exited(1), false, "exit code 1"),
+            (Ran::WindowsError(5), false, "Windows error 5"),
+        ] {
+            let failed = outcome(ran, is_open).unwrap_err();
+            assert!(failed.contains(why), "{failed}");
+            assert!(failed.len() <= 90, "the menu cuts longer errors");
+        }
+    }
+
+    #[test]
+    fn only_the_rule_for_this_program_is_made() {
+        let script = open(PERRY);
+        println!("{script}");
+        assert!(script.contains(&format!("-Program '{PERRY}'")));
+        assert!(script.contains("-RemoteAddress LocalSubnet"));
+        assert_eq!(script.matches("NetFirewallRule").count(), 2);
+    }
 
     const PERRY: &str = r"C:\Users\me\AppData\Local\Programs\Perry\perry.exe";
 

@@ -74,6 +74,19 @@ impl FilesHost {
         }
     }
 
+    /// whether anything is shared
+    pub fn is_needed(&self) -> bool {
+        self.drag || self.clipboard
+    }
+
+    /// what it looked up when it was started has changed
+    pub fn restart(&mut self) {
+        let drag = self.drag;
+        if self.host.restart(|| Pending::first(drag)) {
+            self.end_transfers(|at| TransferState::Cancelled { at });
+        }
+    }
+
     /// the service was started
     pub fn connect(&self) {
         self.tell(ToFiles::Connect);
@@ -242,6 +255,24 @@ mod tests {
         host.set_clipboard(false);
         assert_eq!(next(&mut host, &events), (1, true));
         host.finish();
+    }
+
+    #[test]
+    fn it_is_replaced_when_it_has_to_look_again() {
+        let (mut host, events) = host(format!("read first; echo '{}'; cat >&2", copying()));
+        host.restart();
+        assert!(!host.host.is_running(), "it is not needed");
+        host.set_drag(true);
+        next(&mut host, &events);
+        host.restart();
+        let state = host.status().transfers[0].state.clone();
+        assert!(matches!(state, TransferState::Cancelled { .. }));
+        // the first one has to end before
+        while !host.status().transfers.iter().any(Transfer::is_running) {
+            next(&mut host, &events);
+        }
+        assert_eq!(host.host.last_id(), 2);
+        assert_eq!(host.status().problem, None);
     }
 
     #[test]

@@ -184,6 +184,7 @@ mod tests {
             detailed_logs: false,
             launch_at_login: None,
             uac_helper: None,
+            firewall: None,
             permissions: None,
             pending: vec![],
             error: None,

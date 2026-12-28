@@ -36,9 +36,7 @@ impl View {
         let on = camera.settings.is_shared();
         let title = "Share cameras";
         let note = match on {
-            true if camera.links.is_empty() => {
-                "No other device that shares cameras is connected. Turn this on there, too."
-            }
+            true if camera.links.is_empty() => &self.nobody("cameras"),
             true => "",
             false => "Use the camera of one computer on another. Turn this on on both.",
         };
@@ -66,8 +64,8 @@ impl View {
                 }
             };
             // before that, there is nothing to use it for
-            let is_offered = camera.links.iter().any(|l| l.camera.is_there());
-            if let Some(needed) = self.needed_for_cameras(camera).filter(|_| is_offered) {
+            let is_wanted = camera.links.iter().any(|l| l.is_chosen);
+            if let Some(needed) = self.needed_for_cameras(camera).filter(|_| is_wanted) {
                 line(ui);
                 self.needed(ui, &CAMERA, needed, camera.busy);
             }

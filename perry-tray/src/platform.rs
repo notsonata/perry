@@ -301,6 +301,15 @@ pub fn lets_others_in() -> bool {
     true
 }
 
+/// Only of use if [`lets_others_in`] says no, which is only on Windows. Blocks while the user is
+/// asked, whose "No" is not an error.
+pub fn open_firewall() -> Result<(), String> {
+    #[cfg(windows)]
+    return crate::windows::firewall::open();
+    #[cfg(not(windows))]
+    Ok(())
+}
+
 /// whether Perry's own virtual microphone is installed
 pub fn virtual_microphone() -> Driver {
     #[cfg(target_os = "macos")]
