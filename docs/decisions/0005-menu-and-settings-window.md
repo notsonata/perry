@@ -31,6 +31,10 @@
    - Pages: Devices, Audio & camera, Mouse & keyboard, General. Logs belong to General. Stop is on all of them, Restart in General and wherever something is wrong.
    - Devices is a grid like the desk. A device is chosen for a cell or dragged to it, and two devices change places. At first it had only the four places around this computer, which the user rejected on the same day because it does not work for three or more devices: now it has no end ([ADR 0014](0014-arrangement.md)). Below is all about the one that is selected, once. A device that is not used has no place.
    - A computer shows only what it can use or decide. Permissions appear while one is missing, the camera once another device can use it, and the virtual camera once a camera is offered.
+10. **The menu stays native, with symbols and a limited width** (2026-12-29). A long device name made it too wide. Asked for: two lines, moving sideways if that is not enough, and symbols.
+   - The items are still those of the system, so keys, highlighting and check marks are too. A menu drawn by Perry itself could do more on Windows (two lines in every entry, moving smoothly), but would have to imitate all of that.
+   - macOS 27 hides the images of menu items unless an item asks for them (`preferredImageVisibility`), and does not draw an image in a title after a line break, or in a disabled item. So a moving text is one image with both lines, and the status is an entry that can be clicked: it opens the fitting page.
+   - Items of Windows have one line. A long one is split into two with the same action; one with a check mark or a submenu cannot be, and moves by whole characters.
 
 ## Consequences
 

@@ -27,6 +27,8 @@ mod instance;
 mod ipc;
 #[cfg(any(target_os = "macos", windows))]
 mod logging;
+#[cfg(any(target_os = "macos", windows))]
+mod look;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(any(target_os = "macos", windows))]

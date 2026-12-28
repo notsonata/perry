@@ -1,6 +1,6 @@
 //! Turns the menu model into a native tray icon and menu.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, time::Duration};
 
 use perry_tray::{
     icon::{self, IconState},
@@ -14,7 +14,10 @@ use tray_icon::{
     },
 };
 
-use crate::platform;
+use crate::{
+    look::{self, Look},
+    platform,
+};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -24,6 +27,8 @@ pub struct Tray {
     icon_state: IconState,
     /// model of the menu currently shown
     shown: Option<Vec<Entry>>,
+    /// symbols and long texts of that menu
+    look: Option<Look>,
     /// the native items of that menu, in model order
     items: Vec<Item>,
     /// actions of the menu currently shown
@@ -49,6 +54,7 @@ impl Tray {
             icon: builder.build()?,
             icon_state: state,
             shown: None,
+            look: None,
             items: Vec::new(),
             actions: HashMap::new(),
             retired: HashMap::new(),
@@ -86,12 +92,16 @@ impl Tray {
     /// Show `model`, changing items in place where possible. Returns `false` if
     /// the menu has to be replaced but is open: call again later.
     pub fn update(&mut self, model: Vec<Entry>) -> Result<bool> {
+        let model = look::prepared(model);
         match menu_update(self.shown.as_deref(), &model) {
             Update::Keep => {}
             Update::InPlace => {
                 let shown = self.shown.take().unwrap_or_default();
                 self.actions.clear();
                 apply(&self.items, &shown, &model, &mut self.actions);
+                if let Some(look) = &mut self.look {
+                    look.dress(&model);
+                }
                 self.shown = Some(model);
             }
             Update::Replace if platform::menu_open() => return Ok(false),
@@ -104,6 +114,18 @@ impl Tray {
     pub fn reapply(&mut self) {
         if let Some(shown) = &self.shown {
             apply(&self.items, shown, shown, &mut self.actions);
+        }
+    }
+
+    /// whether a text of the menu moves while it is open
+    pub fn moves(&self) -> bool {
+        self.look.as_ref().is_some_and(Look::moves)
+    }
+
+    /// how long the menu has been open
+    pub fn set_open(&mut self, open: Duration) {
+        if let Some(look) = &mut self.look {
+            look.set_open(open);
         }
     }
 
@@ -120,6 +142,7 @@ impl Tray {
             menu.append(item.native())?;
             items.push(item);
         }
+        self.look = Some(Look::new(&menu, &model));
         self.icon.set_menu(Some(Box::new(menu)));
         self.items = items;
         self.shown = Some(model);
@@ -163,7 +186,6 @@ fn text(label: &str) -> String {
 }
 
 enum Item {
-    /// labels and clickable items
     Plain(MenuItem),
     Check(CheckMenuItem),
     Submenu(Submenu, Vec<Item>),
@@ -186,51 +208,32 @@ impl Item {
 fn apply(items: &[Item], old: &[Entry], new: &[Entry], actions: &mut HashMap<MenuId, Action>) {
     for ((item, old), new) in items.iter().zip(old).zip(new) {
         match (item, old, new) {
-            (Item::Plain(item), Entry::Label(old), Entry::Label(new)) => {
-                if old != new {
-                    item.set_text(text(new));
-                }
-            }
             (
                 Item::Plain(item),
                 Entry::Item {
-                    label: old_label,
-                    enabled: was_enabled,
-                    ..
+                    label: old_label, ..
                 },
-                Entry::Item {
-                    label,
-                    enabled,
-                    action,
-                },
+                Entry::Item { label, action, .. },
             ) => {
                 if old_label != label {
                     item.set_text(text(label));
-                }
-                if was_enabled != enabled {
-                    item.set_enabled(*enabled);
                 }
                 actions.insert(item.id().clone(), action.clone());
             }
             (
                 Item::Check(item),
                 Entry::Check {
-                    label: old_label,
-                    enabled: was_enabled,
-                    ..
+                    label: old_label, ..
                 },
                 Entry::Check {
                     label,
                     checked,
-                    enabled,
                     action,
+                    ..
                 },
             ) => {
                 if old_label != label {
                     item.set_text(text(label));
-                }
-                if was_enabled != enabled {
-                    item.set_enabled(*enabled);
                 }
                 // always: a click has toggled the native mark
                 item.set_checked(*checked);
@@ -241,10 +244,12 @@ fn apply(items: &[Item], old: &[Entry], new: &[Entry], actions: &mut HashMap<Men
                 Entry::Submenu {
                     label: old_label,
                     entries: old,
+                    ..
                 },
                 Entry::Submenu {
                     label,
                     entries: new,
+                    ..
                 },
             ) => {
                 if old_label != label {
@@ -271,28 +276,20 @@ impl Ids {
 
     fn item(&mut self, entry: &Entry) -> Result<Item> {
         Ok(match entry {
-            Entry::Label(label) => {
-                Item::Plain(MenuItem::new(text(label), false, None::<Accelerator>))
-            }
-            Entry::Item { label, enabled, .. } => Item::Plain(MenuItem::with_id(
+            Entry::Item { label, .. } => Item::Plain(MenuItem::with_id(
                 self.id(),
                 text(label),
-                *enabled,
+                true,
                 None::<Accelerator>,
             )),
-            Entry::Check {
-                label,
-                checked,
-                enabled,
-                ..
-            } => Item::Check(CheckMenuItem::with_id(
+            Entry::Check { label, checked, .. } => Item::Check(CheckMenuItem::with_id(
                 self.id(),
                 text(label),
-                *enabled,
+                true,
                 *checked,
                 None::<Accelerator>,
             )),
-            Entry::Submenu { label, entries } => {
+            Entry::Submenu { label, entries, .. } => {
                 let submenu = Submenu::new(text(label), true);
                 let mut items = Vec::with_capacity(entries.len());
                 for entry in entries {

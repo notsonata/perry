@@ -5,6 +5,7 @@ pub mod backoff;
 pub mod control;
 pub mod icon;
 pub mod menu;
+pub mod menu_text;
 pub mod orphan;
 pub mod paths;
 pub mod permissions;

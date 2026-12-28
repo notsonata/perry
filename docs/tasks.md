@@ -307,6 +307,15 @@ Known: the volume keys change the volume of the computer in control, also when i
 - **Files**: input-event/src/media.rs, input-capture/src/macos/media_keys.rs, input-capture/src/windows/event_thread.rs, input-emulation/src/{macos,windows}.rs
 - **Status**: Being tested
 
+### [P1] Symbols, two lines and moving texts in the menu
+
+Asked for 2026-12-29: the menu is too wide with a long device name. Design: ADR 0005, decision 10.
+
+Seen on the Mac in a test menu, light and dark: symbols, two lines, a moving name, highlighting, the submenu. To check on both machines: the menu with the real names; a click on the status opens the settings window; on Windows the symbols in light and dark, and a long name in "Sound".
+
+- **Files**: perry-tray/src/{menu,menu_text,tray,app,platform}.rs, perry-tray/src/look/
+- **Status**: Being tested
+
 ### [P1] Three or more devices, in a grid without an end
 
 Asked for 2026-12-29: MacBook, desktop, and another desktop to the right of that. The plus with four places could not show it. Design: [ADR 0014](decisions/0014-arrangement.md).

@@ -28,10 +28,7 @@ use tao::{
     event::{Event, StartCause},
     event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy},
 };
-use tray_icon::{
-    TrayIconEvent,
-    menu::{MenuEvent, MenuId},
-};
+use tray_icon::menu::{MenuEvent, MenuId};
 
 #[cfg(target_os = "macos")]
 use crate::macos::{privacy, process};
@@ -42,7 +39,7 @@ use crate::{
     cover::{self, Cover},
     files,
     files_host::{self, FilesHost},
-    instance, ipc, logging,
+    instance, ipc, logging, look,
     media_host::{self, Changed, MediaHost},
     platform::{self, Decision},
     supervisor::{self, Supervisor},
@@ -84,6 +81,10 @@ enum UserEvent {
     Refresh,
     /// see [`Cover::again`]
     Cover,
+    /// the menu opens
+    MenuOpened,
+    /// draw the texts that move in the open menu
+    MenuFrame,
     /// try again to replace a menu that was open
     MenuRetry,
     Error(String),
@@ -106,6 +107,9 @@ const POLL: Duration = Duration::from_secs(5);
 
 /// how soon to try again to replace an open menu
 const MENU_RETRY: Duration = Duration::from_millis(200);
+
+/// after this time a menu that was announced is open
+const MENU_OPENS: Duration = Duration::from_millis(500);
 
 pub fn run() {
     let env = |key: &str| std::env::var(key).ok();
@@ -148,7 +152,12 @@ pub fn run() {
         let _ = menu_proxy.send_event(UserEvent::Menu(event.id));
     })));
     // the menu opens by itself; without a handler these events pile up
-    TrayIconEvent::set_event_handler(Some(|_| {}));
+    #[cfg(target_os = "macos")]
+    tray_icon::TrayIconEvent::set_event_handler(Some(|_| {}));
+    let menu_proxy = proxy.clone();
+    platform::on_menu(move || {
+        let _ = menu_proxy.send_event(UserEvent::MenuOpened);
+    });
     #[cfg(target_os = "macos")]
     {
         let quit_proxy = proxy.clone();
@@ -192,6 +201,8 @@ pub fn run() {
         settle: Settle::default(),
         asking: false,
         retrying_menu: false,
+        menu_opened: None,
+        frame_due: false,
     };
 
     event_loop.run(move |event, _, control_flow| {
@@ -270,6 +281,10 @@ struct App {
     asking: bool,
     /// a [`UserEvent::MenuRetry`] is on its way
     retrying_menu: bool,
+    /// when, if it still is
+    menu_opened: Option<Instant>,
+    /// a [`UserEvent::MenuFrame`] is on its way
+    frame_due: bool,
 }
 
 impl App {
@@ -461,6 +476,7 @@ impl App {
             Ok(false) => self.retry_menu_later(),
             Err(e) => log::error!("cannot update the menu: {e}"),
         }
+        self.draw_menu();
     }
 
     /// programs here must not take the pointer that was left behind for one that rests on them
@@ -705,6 +721,31 @@ impl App {
         self.state.set_login_item(autostart::item());
     }
 
+    /// Move the long texts of the menu for as long as it is open.
+    fn draw_menu(&mut self) {
+        let Some(tray) = &mut self.tray else { return };
+        let Some(opened) = self.menu_opened else {
+            return;
+        };
+        let open = opened.elapsed();
+        // on Windows it is announced a moment before
+        if open > MENU_OPENS && !platform::menu_shown() {
+            self.menu_opened = None;
+            // the next time, they start at the beginning
+            tray.set_open(Duration::ZERO);
+            return;
+        }
+        tray.set_open(open);
+        if tray.moves() && !self.frame_due {
+            self.frame_due = true;
+            let proxy = self.proxy.clone();
+            thread::spawn(move || {
+                thread::sleep(look::FRAME);
+                let _ = proxy.send_event(UserEvent::MenuFrame);
+            });
+        }
+    }
+
     fn retry_menu_later(&mut self) {
         if self.retrying_menu {
             return;
@@ -775,6 +816,11 @@ impl App {
                 }
             }
             UserEvent::MenuRetry => self.retrying_menu = false,
+            UserEvent::MenuOpened => self.menu_opened = Some(Instant::now()),
+            UserEvent::MenuFrame => {
+                self.frame_due = false;
+                return self.draw_menu();
+            }
             UserEvent::Poll => {
                 if self.writer.is_some() {
                     self.request(FrontendRequest::Enumerate());

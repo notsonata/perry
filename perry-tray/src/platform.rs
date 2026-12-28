@@ -2,6 +2,8 @@
 //! front, termination signals, the native dialog, open-menu detection and the
 //! hooks into [`crate::macos`].
 
+#[cfg(target_os = "macos")]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{path::Path, process::Command, thread};
 
 use perry_tray::{control::VirtualCamera, state::two_lines};
@@ -196,6 +198,55 @@ pub fn menu_open() -> bool {
 #[cfg(target_os = "macos")]
 pub fn menu_open() -> bool {
     false
+}
+
+/// `opened` is called when the menu of the icon opens.
+#[cfg(target_os = "macos")]
+pub fn on_menu(opened: impl Fn() + 'static) {
+    use objc2_app_kit::{NSMenuDidBeginTrackingNotification, NSMenuDidEndTrackingNotification};
+    use objc2_foundation::NSNotificationCenter;
+
+    let center = NSNotificationCenter::defaultCenter();
+    let began = block2::RcBlock::new(move |_| {
+        MENU_SHOWN.store(true, Ordering::Relaxed);
+        opened();
+    });
+    let ended = block2::RcBlock::new(|_| MENU_SHOWN.store(false, Ordering::Relaxed));
+    // SAFETY: Menus are tracked on the main thread, where this is called as well. Nobody ends
+    // the observation, so the returned objects are not needed.
+    unsafe {
+        let began_name = NSMenuDidBeginTrackingNotification;
+        center.addObserverForName_object_queue_usingBlock(Some(began_name), None, None, &began);
+        let ended_name = NSMenuDidEndTrackingNotification;
+        center.addObserverForName_object_queue_usingBlock(Some(ended_name), None, None, &ended);
+    }
+}
+
+/// `opened` is called when the menu of the icon is about to open.
+#[cfg(windows)]
+pub fn on_menu(opened: impl Fn() + Send + Sync + 'static) {
+    use tray_icon::{MouseButtonState, TrayIconEvent};
+    TrayIconEvent::set_event_handler(Some(move |event| {
+        let up = MouseButtonState::Up;
+        if matches!(event, TrayIconEvent::Click { button_state, .. } if button_state == up) {
+            opened();
+        }
+    }));
+}
+
+#[cfg(target_os = "macos")]
+static MENU_SHOWN: AtomicBool = AtomicBool::new(false);
+
+/// whether the user is looking at the menu
+#[cfg(target_os = "macos")]
+pub fn menu_shown() -> bool {
+    MENU_SHOWN.load(Ordering::Relaxed)
+}
+
+/// whether the user is looking at the menu
+#[cfg(windows)]
+pub fn menu_shown() -> bool {
+    menu_open()
 }
 
 /// an accessory app has to activate itself, or its dialog opens behind other

@@ -53,7 +53,7 @@ The same on both systems, from one model (`src/menu.rs`); see
 
 - One status line: "Controlling …", "Connected to …", "Not connected to …", or what is wrong.
   The daemon does not report when its own connections begin or end, so it is asked for the
-  device list every 5 s.
+  device list every 5 s. A click opens the page of the settings window that has more about it.
 - When needed: the last problem, missing permissions, "Relaunch Perry", access to the
   clipboard, "Approve new device …", and "Try again" for a daemon Perry cannot restart.
 - While a microphone or camera is used: which, by whom, and "Stop sharing …".
@@ -62,6 +62,17 @@ The same on both systems, from one model (`src/menu.rs`); see
 - "Sound": where the sound of all devices is played, while audio is shared.
 - "Settings…", "Start" or "Stop" (neither for a daemon Perry did not start), "Quit Perry".
   "Restart" and "Logs…" only while something is wrong.
+
+Each entry has a symbol, and none makes the menu wider than 190 points. A longer text gets two
+lines, and its second line moves sideways while the menu is open if that is not enough
+(`src/menu_text.rs`, `src/look/`). Entries of Windows have one line only: there a long text
+becomes two entries with the same action, and one with a check mark or a submenu moves by whole
+characters. The symbols are those of the system: SF Symbols, and the icon font of Windows, which
+can be looked at on Windows with
+
+```sh
+PERRY_SHOTS=<dir> cargo test -p perry-tray symbol_shots -- --ignored
+```
 
 Everything else is in the settings window. A setting is in one of the two, not in both; only
 the sound is, as one choice for all here and for each device there.
@@ -255,12 +266,12 @@ To try by hand, with the switch on for both devices:
 
 ## Code
 
-`src/lib.rs` holds the UI-free, unit-tested parts (`state`, `menu`, `paths`,
+`src/lib.rs` holds the UI-free, unit-tested parts (`state`, `menu`, `menu_text`, `paths`,
 `permissions`, `orphan`, `backoff`, `icon`, `control`, `settings`, `run_value`). The binary adds the `tao` event loop (`app`), the IPC
 connection, reader and writer threads (`ipc`), the child process (`supervisor`),
 the processes of the settings window and of the helper for files (`window_host`, `files_host`,
 `child`), the single-instance guard (`instance`),
-native menu items (`tray`), launch at login (`autostart`), the logs and their size
+native menu items (`tray`), their symbols and long texts (`look`), launch at login (`autostart`), the logs and their size
 (`logging`), small files (`files`), per-OS calls (`platform`), the macOS privacy, process and
 relaunch calls (`macos/`), and the Job Object, `Run` key and UAC helper calls (`windows/`).
 
