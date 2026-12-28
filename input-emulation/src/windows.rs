@@ -229,7 +229,8 @@ impl Emulation for WindowsEmulation {
                         },
                     );
                     // only repeat a key the OS actually accepted
-                    if state == 1 && outcome == Outcome::Sent {
+                    let repeats = !input_event::media::acts_once(key);
+                    if state == 1 && outcome == Outcome::Sent && repeats {
                         self.spawn_repeat_task(handle, key);
                     }
                 }

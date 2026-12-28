@@ -941,6 +941,10 @@ fn pointer() -> Option<(i32, i32)> {
 
 /// The evdev code of a key, if it has one.
 fn to_key(key: &KBDLLHOOKSTRUCT) -> Option<u32> {
+    /* many keyboards send these without a scan code */
+    if let Some(key) = input_event::media::from_virtual_key(key.vkCode) {
+        return Some(key as u32);
+    }
     let mut scan_code = key.scanCode;
     log::trace!("scan_code: {scan_code}");
     if key.flags.contains(LLKHF_EXTENDED) {
@@ -1053,6 +1057,20 @@ mod tests {
             button,
             state,
         }
+    }
+
+    #[test]
+    fn media_keys_need_no_scan_code() {
+        // "play", as many keyboards send it
+        let mut key = KBDLLHOOKSTRUCT {
+            vkCode: 0xB3,
+            ..Default::default()
+        };
+        assert_eq!(to_key(&key), Some(Linux::KeyPlayPause as u32));
+        // and as others do
+        key.scanCode = 0x22;
+        key.flags = LLKHF_EXTENDED;
+        assert_eq!(to_key(&key), Some(Linux::KeyPlayPause as u32));
     }
 
     #[test]

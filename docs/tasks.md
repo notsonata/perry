@@ -296,6 +296,17 @@ To check on both machines: a button of the taskbar and its preview, a link or a 
 - **Files**: perry-tray/src/{cover/,app.rs}, input-capture/src/macos.rs
 - **Status**: Done, confirmed by the user on 2026-12-27
 
+### [P1] Media and volume keys on the computer in control
+
+Asked for 2026-12-29: F7 to F12 of the Mac's keyboard (previous, play, next, mute, quieter, louder) act on the PC while the pointer is there, and the same the other way round. A Mac reports them as "system defined" events, which have an event tap of their own (`input-capture/src/macos/media_keys.rs`), and are posted as such on a Mac. The keys for the brightness and the other functions stay with the Mac.
+
+To check on the machines: each of the six keys from the Mac on the PC, and that the Mac does nothing then; the volume while the key is held; the same keys on the Mac when the pointer is back; media keys of a PC keyboard on the Mac.
+
+Known: the volume keys change the volume of the computer in control, also when its sound is played on the other one ("Sound" in the menu). A PC whose sound is only played on the Mac is muted by Perry, and "louder" turns its own speakers on again.
+
+- **Files**: input-event/src/media.rs, input-capture/src/macos/media_keys.rs, input-capture/src/windows/event_thread.rs, input-emulation/src/{macos,windows}.rs
+- **Status**: Being tested
+
 ### [P1] A short menu, and settings with an order
 
 Asked for 2026-12-29: the menu was still too full, and the settings repeated it without an order. Design: [ADR 0005](decisions/0005-menu-and-settings-window.md), item 9.

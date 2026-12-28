@@ -17,12 +17,15 @@ use core_graphics::event::{
     ScrollEventUnit,
 };
 use core_graphics::event_source::{CGEventSource, CGEventSourceRef, CGEventSourceStateID};
+use core_graphics::sys::CGEventRef;
+use foreign_types::ForeignType;
 use input_event::{
     BTN_BACK, BTN_FORWARD, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, Event, KeyboardEvent, PointerEvent,
-    scancode,
+    media, scancode,
 };
 use keycode::{KeyMap, KeyMapping};
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -54,6 +57,44 @@ pub(crate) struct MacOSEmulation {
     natural_scroll_key: CFString,
     /// accumulates high-resolution scroll into whole lines
     scroll_accumulator: Scroll120Accumulator,
+    /// the media keys that are down: a keyboard on Windows repeats their presses
+    media_keys: HashSet<u32>,
+}
+
+/// how a key is posted
+#[derive(Clone, Copy)]
+enum Code {
+    Key(CGKeyCode),
+    /// for media or volume
+    Media(scancode::Linux),
+}
+
+fn post(event_source: CGEventSource, code: Code, state: u8, modifiers: XMods, repeated: bool) {
+    match code {
+        Code::Key(key) => key_event(event_source, key, state, modifiers),
+        Code::Media(key) => match media_event(event_source, key, state != 0, repeated) {
+            Some(event) => event.post(CGEventTapLocation::HID),
+            None => log::warn!("unable to create a media key event"),
+        },
+    }
+}
+
+/// These keys are no key events on a Mac, but events of a type that `core-graphics` lacks.
+fn media_event(
+    event_source: CGEventSource,
+    key: scancode::Linux,
+    down: bool,
+    repeated: bool,
+) -> Option<CGEvent> {
+    let (data1, flags) = media::to_mac(key, down, repeated)?;
+    let event = CGEvent::new(event_source).ok()?;
+    // SAFETY: the event is valid, and the type is one of the system
+    unsafe { CGEventSetType(event.as_ptr(), media::SYSTEM_DEFINED) };
+    event.set_flags(CGEventFlags::from_bits_retain(flags));
+    event.set_integer_value_field(media::SUBTYPE_FIELD, media::AUX_BUTTONS);
+    event.set_integer_value_field(media::DATA1_FIELD, data1);
+    event.set_integer_value_field(media::DATA2_FIELD, -1);
+    Some(event)
 }
 
 /// Maps an evdev button code to the CGEventType used for drag events.
@@ -183,15 +224,17 @@ impl MacOSEmulation {
             modifier_state: Rc::new(Cell::new(XMods::empty())),
             natural_scroll_key: CFString::new("com.apple.swipescrolldirection"),
             scroll_accumulator: Scroll120Accumulator::new(120 / LINES_PER_STEP),
+            media_keys: HashSet::new(),
         })
     }
 
-    async fn spawn_repeat_task(&mut self, key: u16) {
+    async fn spawn_repeat_task(&mut self, key: Code) {
         // there can only be one repeating key and it's
         // always the last to be pressed
         self.cancel_repeat_task().await;
         // initial key event
-        key_event(self.event_source.clone(), key, 1, self.modifier_state.get());
+        let modifiers = self.modifier_state.get();
+        post(self.event_source.clone(), key, 1, modifiers, false);
         // repeat task
         let event_source = self.event_source.clone();
         let notify = self.notify_repeat_task.clone();
@@ -203,7 +246,7 @@ impl MacOSEmulation {
             };
             if !stop {
                 loop {
-                    key_event(event_source.clone(), key, 1, modifiers.get());
+                    post(event_source.clone(), key, 1, modifiers.get(), true);
                     tokio::select! {
                         _ = tokio::time::sleep(DEFAULT_REPEAT_INTERVAL) => {},
                         _ = notify.notified() => break,
@@ -223,9 +266,31 @@ impl MacOSEmulation {
             // is owned by the main consume() loop, which already calls
             // update_modifiers with the correct Linux scancode on the real key
             // release event from the client.
-            key_event(event_source.clone(), key, 0, modifiers.get());
+            post(event_source.clone(), key, 0, modifiers.get(), false);
         });
         self.repeat_task = Some(repeat_task);
+    }
+
+    async fn media_key(&mut self, key: scancode::Linux, state: u8) {
+        let is_down = state != 0;
+        let changed = match is_down {
+            true => self.media_keys.insert(key as u32),
+            false => self.media_keys.remove(&(key as u32)),
+        };
+        if !changed {
+            return;
+        }
+        if media::acts_once(key as u32) {
+            self.cancel_repeat_task().await;
+            let modifiers = self.modifier_state.get();
+            let source = self.event_source.clone();
+            post(source, Code::Media(key), state, modifiers, false);
+        } else if is_down {
+            self.spawn_repeat_task(Code::Media(key)).await;
+        } else {
+            // it releases the key
+            self.cancel_repeat_task().await;
+        }
     }
 
     async fn cancel_repeat_task(&mut self) {
@@ -265,6 +330,7 @@ fn request_input_control_permission() -> bool {
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
     fn CGPreflightPostEventAccess() -> bool;
+    fn CGEventSetType(event: CGEventRef, event_type: u32);
     fn CGEventSourceSetLocalEventsFilterDuringSuppressionState(
         source: *const c_void,
         filter: u32,
@@ -701,6 +767,13 @@ impl Emulation for MacOSEmulation {
                     key,
                     state,
                 } => {
+                    let media = scancode::Linux::try_from(key)
+                        .ok()
+                        .filter(|key| media::to_mac(*key, true, false).is_some());
+                    if let Some(media) = media {
+                        self.media_key(media, state).await;
+                        return Ok(());
+                    }
                     // Fallback table for Linux evdev keys that have no macOS CGKeyCode in
                     // the keycode crate's Chromium-derived table. F13/F14/F15 are the
                     // conventional macOS stand-ins for Print Screen / Scroll Lock / Pause,
@@ -733,7 +806,7 @@ impl Emulation for MacOSEmulation {
                     } else {
                         match state {
                             // pressed
-                            1 => self.spawn_repeat_task(code).await,
+                            1 => self.spawn_repeat_task(Code::Key(code)).await,
                             _ => self.cancel_repeat_task().await,
                         }
                     }
@@ -874,6 +947,32 @@ mod tests {
             to: (100.75, 50.25),
             delta: (3, -2),
         }
+    }
+
+    /// The fields are not documented, so AppKit has to read them as they were meant.
+    #[test]
+    fn media_keys_are_what_the_system_expects() {
+        use objc2_app_kit::{NSEvent, NSEventType};
+        use objc2_core_graphics::CGEvent as SystemEvent;
+
+        for (key, down, repeated) in [
+            (scancode::Linux::KeyPlayPause, true, false),
+            (scancode::Linux::KeyVolumeUp, true, true),
+            (scancode::Linux::KeyMute, false, false),
+        ] {
+            let event = media_event(source(), key, down, repeated).unwrap();
+            // SAFETY: both are a `CGEventRef`
+            let system: &SystemEvent = unsafe { &*event.as_ptr().cast() };
+            let read = NSEvent::eventWithCGEvent(system).unwrap();
+            assert_eq!(read.r#type(), NSEventType::SystemDefined);
+            assert_eq!(i64::from(read.subtype().0), media::AUX_BUTTONS);
+            let press = media::from_mac(read.data1() as i64).unwrap();
+            assert_eq!(
+                (press.key, press.down, press.repeated),
+                (key, down, repeated)
+            );
+        }
+        assert!(media_event(source(), scancode::Linux::KeyA, true, false).is_none());
     }
 
     #[test]

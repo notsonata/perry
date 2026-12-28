@@ -1,4 +1,5 @@
 mod caps_lock;
+mod media_keys;
 
 use self::caps_lock::{CapsLock, Meaning};
 use super::{
@@ -932,6 +933,7 @@ fn event_tap_thread(
 ) {
     // Clone now: create_event_tap consumes notify_tx into its closure.
     let display_notify_tx = notify_tx.clone();
+    let for_media = (client_state.clone(), event_tx.clone());
 
     let _tap = match create_event_tap(client_state, notify_tx, event_tx) {
         Err(e) => {
@@ -944,6 +946,8 @@ fn event_tap_thread(
             tap
         }
     };
+
+    let media_keys = media_keys::MediaKeyTap::new(for_media.0, for_media.1);
 
     // Register a Quartz display-reconfiguration callback so the
     // capture state's bounds get refreshed when the user plugs in a
@@ -962,6 +966,7 @@ fn event_tap_thread(
     log::debug!("running CFRunLoop...");
     CFRunLoop::run_current();
     log::debug!("event tap thread exiting!...");
+    drop(media_keys);
 
     unsafe {
         CGDisplayRemoveReconfigurationCallback(display_reconfiguration_callback, display_user_info);

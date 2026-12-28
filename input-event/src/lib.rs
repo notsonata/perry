@@ -1,6 +1,7 @@
 use std::fmt::{self, Display};
 
 pub mod error;
+pub mod media;
 pub mod rhythm;
 pub mod scancode;
 
