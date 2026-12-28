@@ -12,8 +12,9 @@ use camera_stream::{Encoded, Pace, Picture, Size};
 use peer_link::Connection;
 use tokio::runtime::Handle;
 
-/// after this time another encoder is tried for a device for which none could be started
-const RETRY: Duration = Duration::from_secs(10);
+/// After this time another encoder is tried for a device for which none could be started. Not
+/// sooner, as the others wait for it, on Windows for up to 5 s.
+const RETRY: Duration = Duration::from_secs(60);
 /// sound and what the helpers tell each other go first
 const PRIORITY: i32 = -1;
 

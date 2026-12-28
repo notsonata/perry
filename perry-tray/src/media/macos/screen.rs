@@ -10,10 +10,13 @@
 //!   all there was, the camera ceases to run in between, and the system reports the change.
 //!   Whether it does so on this Mac is tried out beforehand, while nobody uses the camera.
 //! - Where it does not, writing pauses until it is certain, which programs may see as a flicker.
+//! - What was found out is kept for the next time. Only if a program was there before all of
+//!   this, nothing is known, and a slow system looks just like that program. Then writing pauses
+//!   for longer, but ever more rarely.
 //! - What another program writes looks just the same, so nothing is shown while OBS runs.
 
 use std::{
-    sync::{atomic::Ordering::Relaxed, mpsc::RecvTimeoutError},
+    sync::{Mutex, atomic::Ordering::Relaxed, mpsc::RecvTimeoutError},
     time::{Duration, Instant},
 };
 
@@ -32,8 +35,11 @@ const ASK: Duration = Duration::from_secs(4);
 /// how long the system may take to say that nobody does, unless it is known to be slower
 const ANSWER: Duration = Duration::from_millis(300);
 /// While it is not known how slow the system is, as a program was always there, it gets as long
-/// as [`START`] so often. Programs may see that as a short stop.
+/// as [`START`] after this time, and then after twice the time before. Programs may see that as
+/// a short stop.
 const ASK_PATIENTLY: Duration = Duration::from_secs(60);
+/// but at least so often, as the other camera is on until then if nobody uses it any more
+const ASK_PATIENTLY_AT_LEAST: Duration = Duration::from_secs(600);
 /// how long it may take to start
 const START: Duration = Duration::from_secs(2);
 /// without a new picture for so long, the last one is not shown any more
@@ -75,20 +81,34 @@ enum State {
     Asking(Instant, Duration),
 }
 
+/// what was found out about the system
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Known {
+    /// it reports each change, so that a short stop is enough
+    is_prompt: bool,
+    /// How long it is waited for an answer: at least [`ANSWER`], and longer where the system has
+    /// taken longer. `None`: it has not yet said that nobody uses the camera.
+    answer: Option<Duration>,
+}
+
+/// for the next time, as a program may be there first then
+static KNOWN: Mutex<Known> = Mutex::new(Known {
+    is_prompt: false,
+    answer: None,
+});
+
 /// finds out whether a program uses the virtual camera
 struct Viewers {
     state: State,
     /// what was found out last
     is_used: bool,
     is_on: bool,
-    /// the system reports each change, so that a short stop is enough
-    is_prompt: bool,
-    /// whether that was tried since a program used it
+    known: Known,
+    /// whether it was tried out since a program used it
     was_tried: bool,
-    /// At least [`ANSWER`], and longer where the system has taken longer. `None`: it has not yet
-    /// said that nobody uses it.
-    answer: Option<Duration>,
     ask_patiently: Instant,
+    /// how long after that again
+    ask_patiently_after: Duration,
     /// [`Sink::changes`] before the sink was started, or stopped for a moment
     changes: u64,
     /// when to ask next
@@ -99,15 +119,15 @@ struct Viewers {
 }
 
 impl Viewers {
-    fn new(now: Instant) -> Self {
+    fn new(now: Instant, known: Known) -> Self {
         Self {
             state: State::Unused,
             is_used: false,
             is_on: false,
-            is_prompt: false,
+            known,
             was_tried: false,
-            answer: None,
-            ask_patiently: now + ASK_PATIENTLY,
+            ask_patiently: now,
+            ask_patiently_after: ASK_PATIENTLY,
             changes: 0,
             ask: now,
             shown: now,
@@ -137,13 +157,15 @@ impl Viewers {
 
     fn ask(&mut self, now: Instant, sink: &mut impl Sink) {
         self.stop(sink);
-        let patience = match self.answer {
+        let patience = match self.known.answer {
             // Nobody has used it before it was tried out. It must not turn on the other camera
             // only because the system is slow.
             _ if !self.is_used => START,
             Some(answer) => answer,
             None if now >= self.ask_patiently => {
-                self.ask_patiently = now + ASK_PATIENTLY;
+                let twice = self.ask_patiently_after * 2;
+                self.ask_patiently_after = twice.min(ASK_PATIENTLY_AT_LEAST);
+                self.ask_patiently = now + self.ask_patiently_after;
                 START
             }
             None => ANSWER,
@@ -169,8 +191,10 @@ impl Viewers {
             State::Unused if runs => {
                 self.others(now, sink)?;
                 (self.state, self.is_used) = (State::Used, true);
+                self.ask_patiently_after = ASK_PATIENTLY;
+                self.ask_patiently = now + ASK_PATIENTLY;
             }
-            State::Unused if !self.is_prompt && !self.was_tried => {
+            State::Unused if !self.known.is_prompt && !self.was_tried => {
                 self.was_tried = true;
                 self.start(sink)?;
                 self.state = State::Starting(now);
@@ -186,8 +210,8 @@ impl Viewers {
             State::Trying(since) if now - since < ANSWER => {}
             State::Trying(_) => {
                 // off, and on again
-                self.is_prompt = sink.changes() - self.changes >= 2;
-                log::debug!("short stops are reported: {}", self.is_prompt);
+                self.known.is_prompt = sink.changes() - self.changes >= 2;
+                log::debug!("short stops are reported: {}", self.known.is_prompt);
                 self.ask(now, sink);
             }
             State::Used if !self.is_on => {
@@ -199,7 +223,7 @@ impl Viewers {
             State::Used => {
                 let is_still = now - self.shown >= STILL;
                 let has_changed = !runs || sink.changes() != self.changes;
-                if is_still || has_changed || (now >= self.ask && !self.is_prompt) {
+                if is_still || has_changed || (now >= self.ask && !self.known.is_prompt) {
                     self.ask(now, sink);
                 } else if now >= self.ask {
                     self.ask = now + ASK;
@@ -209,8 +233,8 @@ impl Viewers {
             State::Asking(since, _) if !runs => {
                 let took = now - since;
                 log::debug!("the virtual camera was off after {took:?}");
-                let answer = self.answer.unwrap_or(ANSWER);
-                self.answer = Some(answer.max(took * 2).min(START));
+                let answer = self.known.answer.unwrap_or(ANSWER);
+                self.known.answer = Some(answer.max(took * 2).min(START));
                 self.is_unused();
             }
             State::Asking(since, patience) if now - since < patience => {}
@@ -291,7 +315,16 @@ pub fn show(show: &Show, control: &Control) -> Result<(), String> {
             Ok(None)
         }
     };
-    pass_on(show, &mut feed, wanted(form.height), decode, control)
+    let mut known = *KNOWN.lock().unwrap();
+    let size = wanted(form.height);
+    let result = pass_on(show, &mut feed, size, &mut known, decode, control);
+    // it may be another version of the extension next time
+    *KNOWN.lock().unwrap() = if result.is_ok() {
+        known
+    } else {
+        Known::default()
+    };
+    result
 }
 
 /// `decode` is given `None` when there were no pictures for a while.
@@ -299,10 +332,11 @@ fn pass_on<S: Sink, P: AsRef<S::Picture>>(
     show: &Show,
     sink: &mut S,
     size: Size,
+    known: &mut Known,
     mut decode: impl FnMut(Option<&Picture>) -> Result<Option<P>, String>,
     control: &Control,
 ) -> Result<(), String> {
-    let mut viewers = Viewers::new(Instant::now());
+    let mut viewers = Viewers::new(Instant::now(), *known);
     let mut told = Told { show, last: None };
     let mut last = Some(Instant::now());
     // before it is said that it works
@@ -316,6 +350,7 @@ fn pass_on<S: Sink, P: AsRef<S::Picture>>(
         };
         let now = Instant::now();
         let is_used = viewers.look(now, sink)?;
+        *known = viewers.known;
         told.tell(is_used.then_some(size));
         if let Some(picture) = picture {
             last = Some(now);
@@ -470,6 +505,8 @@ mod tests {
         steps: u32,
         /// for how long in a row the sink was off at most, while pictures came
         pause: Duration,
+        /// how often it was off for longer than a short question takes
+        long_pauses: u32,
     }
 
     impl Time {
@@ -480,10 +517,11 @@ mod tests {
             Self {
                 now,
                 fake,
-                viewers: Viewers::new(now),
+                viewers: Viewers::new(now, Known::default()),
                 has_pictures: false,
                 steps: 0,
                 pause: Duration::ZERO,
+                long_pauses: 0,
             }
         }
 
@@ -518,6 +556,8 @@ mod tests {
                     false => off + Duration::from_millis(10),
                 };
                 self.pause = self.pause.max(off);
+                let just_long = ANSWER + LOOK + Duration::from_millis(10);
+                self.long_pauses += u32::from(off == just_long);
             }
         }
     }
@@ -529,7 +569,7 @@ mod tests {
         let mut time = Time::new(|_| {});
         // the sink is started to try it out, which must not count
         time.stays(false, 60 * SECOND);
-        assert!(time.viewers.is_prompt && !time.fake.is_on());
+        assert!(time.viewers.known.is_prompt && !time.fake.is_on());
         assert_eq!(time.fake.inside().starts, 2);
         for _ in 0..3 {
             time.fake.programs(1);
@@ -560,7 +600,7 @@ mod tests {
     fn it_also_ends_where_changes_are_not_reported() {
         let mut time = Time::new(|inside| inside.is_silent = true);
         time.stays(false, 10 * SECOND);
-        assert!(!time.viewers.is_prompt);
+        assert!(!time.viewers.known.is_prompt);
         time.has_pictures = true;
         time.fake.programs(1);
         time.until(true, SECOND);
@@ -613,14 +653,14 @@ mod tests {
     #[test]
     fn a_slow_system_does_not_keep_the_other_camera_on() {
         for slowness in [0, 20, 40, 50, 100, 150] {
-            for used in [1, 31, 33, 65] {
+            for used in [1, 31, 33, 65, 200] {
                 let mut time = Time::new(|inside| inside.slowness = slowness);
                 time.fake.programs(1);
                 time.has_pictures = true;
                 time.until(true, SECOND);
                 time.stays(true, used * SECOND);
                 time.fake.programs(0);
-                time.until(false, ASK_PATIENTLY + 6 * SECOND);
+                time.until(false, (used * SECOND).max(ASK_PATIENTLY) * 2 + 6 * SECOND);
                 time.stays(false, 60 * SECOND);
                 // now it is known
                 time.fake.programs(1);
@@ -629,6 +669,38 @@ mod tests {
                 time.fake.programs(0);
                 time.until(false, 8 * SECOND);
             }
+        }
+    }
+
+    /// A program that was there first looks like a slow system, however fast that is.
+    #[test]
+    fn a_program_that_was_there_first_is_rarely_interrupted() {
+        for slowness in [0, 50] {
+            let mut time = Time::new(|inside| inside.slowness = slowness);
+            time.fake.programs(1);
+            time.has_pictures = true;
+            time.until(true, SECOND);
+            // the picture starts
+            time.stays(true, SECOND);
+            time.long_pauses = 0;
+            time.stays(true, 3600 * SECOND);
+            assert!((3..=9).contains(&time.long_pauses), "{}", time.long_pauses);
+            // the other camera is not on for much longer than that
+            time.fake.programs(0);
+            time.until(false, ASK_PATIENTLY_AT_LEAST + 6 * SECOND);
+            time.stays(false, 60 * SECOND);
+            // the next time a program is there first, it is known
+            time.viewers = Viewers::new(time.now, time.viewers.known);
+            time.fake.programs(1);
+            time.until(true, SECOND);
+            time.stays(true, SECOND);
+            (time.long_pauses, time.pause) = (0, Duration::ZERO);
+            time.stays(true, 3600 * SECOND);
+            if slowness == 0 {
+                assert_eq!(time.pause, Duration::ZERO);
+            }
+            time.fake.programs(0);
+            time.until(false, 8 * SECOND);
         }
     }
 
@@ -761,7 +833,8 @@ mod tests {
         let trouble = Box::new(move |e| sender.send(e).unwrap());
         let mut sink = fake.clone();
         let running = run("test", trouble, move |control| {
-            pass_on(&show, &mut sink, Size::ALL[1], decode, control)
+            let mut known = Known::default();
+            pass_on(&show, &mut sink, Size::ALL[1], &mut known, decode, control)
         });
         let next = || viewed.recv_timeout(8 * SECOND).unwrap();
         assert_eq!(troubles.recv_timeout(SECOND), Ok(None));
